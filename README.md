@@ -19,6 +19,8 @@ It's a work in progress. We're still optimizing, and we update the numbers below
 
 At one worker we prove 4% to 12% faster than upstream on every workload. At 8 workers our mean is 3% to 13% lower on four of the five and the same on blobs32, though only the xmss1400 gap is larger than the run-to-run intervals. We use less memory on xmss1400 and sphincs500, and more on blobs32 and fibonacci2m.
 
+[jsign.github.io/leanVMbrrr](https://jsign.github.io/leanVMbrrr/) compares the two provers on leanvm.org's benchmarks, aggregation and recursion 16 to 1, at 4, 8 and all workers.
+
 We last measured on 2026-11-22, on an AMD Ryzen 7 3800XT (Zen 2, 8 cores, with AVX2 and PCLMULQDQ and without AVX-512) running Linux.
 
 Upstream's side is its experimental prover, `leanvm-bench` at the pinned commit, built with upstream's own flags (`target-cpu=native`, thin LTO). Our side is `zig build bench:prove`, which builds ReleaseFast for the host CPU. For each workload the two ran back to back, with 3 measured passes at 8 workers and 1 at one worker, after a discarded warm-up. Every proof of ours matched upstream's bytes.
@@ -77,6 +79,7 @@ zig build test -Doptimize=ReleaseSafe       # the same, plus the tests that prov
 zig build test -Dtest-filter=verifier       # the tests whose name contains "verifier"
 zig build vectors:check                     # every vector against vectors/manifest.zon
 zig build bench:prove -- xmss1400           # prove a workload and compare its bytes with upstream's
+zig build bench:site                        # site/benchmarks.json: the page's benchmarks, ours against upstream
 zig build leanvm-sidecar                    # zig-out/bin/leanvm-sidecar, the prover behind the bindings
 zig build lib:native                        # zig-out/lib/liblean_pq_native.a, for include/lean_pq_native.h
 ```

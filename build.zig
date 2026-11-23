@@ -60,7 +60,8 @@ pub fn build(b: *std.Build) void {
 
     build_vectors(b, .{ .target = target, .options = options_module });
     build_bench_kernels(b, .{ .options = options_module });
-    build_bench_prove(b, .{ .options = options_module });
+    const bench_prove = build_bench_prove(b, .{ .options = options_module });
+    build_bench_site(b, .{ .bench_prove = bench_prove, .test_step = test_step });
     build_bench_keccak_gkr(b, .{ .options = options_module });
     build_bench_pcs(b, .{ .options = options_module });
     build_native(b, .{ .target = target });
@@ -96,7 +97,7 @@ fn build_bench_kernels(b: *std.Build, context: struct {
 /// does, and prints upstream's report lines and each stage next to upstream's.
 fn build_bench_prove(b: *std.Build, context: struct {
     options: *std.Build.Module,
-}) void {
+}) *std.Build.Step.Compile {
     // `src/bench_prove.zig` is a thin root over `src/bench/prove.zig`, which imports the prover
     // by path. Built for this machine's CPU, as `bench:kernels` is, and as upstream's is.
     const module = b.createModule(.{
@@ -117,6 +118,41 @@ fn build_bench_prove(b: *std.Build, context: struct {
         "Prove a benchmark workload (-- <workload> [--threads n] [--repeat k] [--cooldown s])",
     );
     step.dependOn(&b.addInstallArtifact(bench, .{}).step);
+    step.dependOn(&run.step);
+    return bench;
+}
+
+/// `bench:site` measures the two benchmarks of `site/index.html` with upstream's `leanvm-bench`
+/// and our `bench-prove` back to back, and writes `site/benchmarks.json`.
+fn build_bench_site(b: *std.Build, context: struct {
+    bench_prove: *std.Build.Step.Compile,
+    test_step: *std.Build.Step,
+}) void {
+    const module = b.createModule(.{
+        .root_source_file = b.path("src/scripts/bench_site.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    // The tool takes `stdx` alone: it runs the benchmarks, it does not link them.
+    module.addImport("stdx", b.createModule(.{
+        .root_source_file = b.path("src/stdx.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    }));
+    const tool = b.addExecutable(.{ .name = "bench-site", .root_module = module });
+    // Its report parser has tests of its own, outside the `leanvm` module.
+    context.test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
+
+    const run = b.addRunArtifact(tool);
+    run.setCwd(b.path("."));
+    run.addArtifactArg(context.bench_prove);
+    run.addPassthruArgs();
+    // Every run is a measurement: never cached.
+    run.has_side_effects = true;
+    const step = b.step(
+        "bench:site",
+        "Measure site/index.html's benchmarks against upstream (-- [--repeat k] [--cooldown s])",
+    );
     step.dependOn(&run.step);
 }
 
