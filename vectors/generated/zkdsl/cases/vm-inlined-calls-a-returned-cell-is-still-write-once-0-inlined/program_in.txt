@@ -1,0 +1,1 @@
+vm/runs/inlined-calls-a-returned-cell-is-still-write-once-0-inlined/program.bin

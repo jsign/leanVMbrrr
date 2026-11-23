@@ -1,0 +1,1 @@
+line 4: heap index 9 out of bounds for `hb` (HeapBuf size 8)

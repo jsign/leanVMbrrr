@@ -1,0 +1,1 @@
+line 5: heap index is a plain integer naming cell 2, while the slice `buf[n:n + 1]` reads the same number as cell n. Write `buf[GEN ** 2]` and say which you mean

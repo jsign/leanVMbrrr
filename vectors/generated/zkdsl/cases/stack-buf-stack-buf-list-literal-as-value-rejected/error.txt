@@ -1,0 +1,1 @@
+line 2: a list literal must be bound to a name: `x = [a, b]`

@@ -1,0 +1,1 @@
+vm/runs/inlined-calls-match-joins-0-inlined/program.bin

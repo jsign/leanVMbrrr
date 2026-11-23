@@ -1,0 +1,1 @@
+vm/runs/constant-arguments-call/program.bin

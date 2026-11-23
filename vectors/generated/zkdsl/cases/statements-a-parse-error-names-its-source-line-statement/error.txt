@@ -1,0 +1,1 @@
+line 8: `x != y` is a comparison, not a statement: write `assert x != y`

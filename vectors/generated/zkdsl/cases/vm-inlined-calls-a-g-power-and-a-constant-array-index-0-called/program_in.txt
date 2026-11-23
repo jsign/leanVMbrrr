@@ -1,0 +1,1 @@
+vm/runs/inlined-calls-a-g-power-and-a-constant-array-index-0-called/program.bin

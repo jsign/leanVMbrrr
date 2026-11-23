@@ -1,0 +1,1 @@
+line 2: no function named `assert_in_k`. A builtin that writes into a destination (`keccak`, `assert_in_k`, a `hint_*`) is a statement and returns nothing, so it cannot be called for a value

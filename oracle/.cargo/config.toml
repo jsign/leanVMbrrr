@@ -1,0 +1,3 @@
+# As upstream builds: its kernels are selected at compile time from the CPU's features.
+[build]
+rustflags = ["-C", "target-cpu=native"]

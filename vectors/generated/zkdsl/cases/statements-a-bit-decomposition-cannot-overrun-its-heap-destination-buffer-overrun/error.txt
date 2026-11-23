@@ -1,0 +1,1 @@
+line 4: heap slice 0:8 out of bounds for `hb` (HeapBuf size 2)

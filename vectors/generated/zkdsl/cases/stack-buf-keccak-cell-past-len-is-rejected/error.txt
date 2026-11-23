@@ -1,0 +1,1 @@
+line 3: keccak len= 40 ends before message cell 3, which is not a literal 0

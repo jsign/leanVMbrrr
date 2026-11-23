@@ -1,0 +1,1 @@
+line 3: const(...) asks for a compile-time integer, and `Add(Var("w"), Lit(1))` is not one

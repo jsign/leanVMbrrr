@@ -1,0 +1,1 @@
+line 2: the `unroll` counter `i` is substituted as a literal into each copy of the body, so it cannot be rebound inside an `if` or an `unroll`; bind a new name

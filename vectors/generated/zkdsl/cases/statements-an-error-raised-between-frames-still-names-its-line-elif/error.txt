@@ -1,0 +1,1 @@
+line 6: an `if` condition must be `a == b` or `a != b`

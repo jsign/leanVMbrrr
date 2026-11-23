@@ -1,0 +1,1 @@
+line 4: mul_range stop bound `10` is not a power of GEN, so the multiplicative walk never reaches it: write `GEN ** k`

@@ -1,0 +1,1 @@
+line 3: `return` in `main` is allowed only as its last statement

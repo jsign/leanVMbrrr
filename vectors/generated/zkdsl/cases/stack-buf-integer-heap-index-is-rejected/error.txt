@@ -1,0 +1,1 @@
+line 8: heap index folds to the field constant 0x0:0x0, which is not a g-power up to g^65536, so it names no heap cell (did an integer index leak in from a StackBuf conversion?)

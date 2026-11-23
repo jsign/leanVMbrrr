@@ -1,0 +1,1 @@
+line 3: a range bound must be a power of GEN (`1`, `GEN`, or `GEN ** k`), got `Lit(5)`

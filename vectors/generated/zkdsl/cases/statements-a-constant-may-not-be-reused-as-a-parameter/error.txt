@@ -1,0 +1,1 @@
+line 3: `8` is not a valid parameter name: a name must be a plain identifier. A top-level constant's name is reserved, and is substituted before parsing, so a parameter or local may not reuse one.

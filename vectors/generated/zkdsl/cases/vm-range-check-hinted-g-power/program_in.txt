@@ -1,0 +1,1 @@
+vm/runs/range-check-hinted-g-power/program.bin

@@ -1,0 +1,1 @@
+line 2: `__next0`: a name may not begin with `__`, which is reserved for the names the compiler generates

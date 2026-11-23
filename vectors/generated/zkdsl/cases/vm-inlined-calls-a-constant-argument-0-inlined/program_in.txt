@@ -1,0 +1,1 @@
+vm/runs/inlined-calls-a-constant-argument-0-inlined/program.bin

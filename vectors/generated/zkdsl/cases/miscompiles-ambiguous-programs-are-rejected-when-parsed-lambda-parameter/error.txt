@@ -1,0 +1,1 @@
+line 7: `2` is not a valid lambda parameter: a name must be a plain identifier. A top-level constant's name is reserved, and is substituted before parsing, so a parameter or local may not reuse one.

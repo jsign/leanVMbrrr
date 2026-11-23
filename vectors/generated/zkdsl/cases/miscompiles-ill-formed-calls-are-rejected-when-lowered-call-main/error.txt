@@ -1,0 +1,1 @@
+line 2 in f: `main` is the entry point, so it cannot be called

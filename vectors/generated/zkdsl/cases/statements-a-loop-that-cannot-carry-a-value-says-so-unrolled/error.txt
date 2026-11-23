@@ -1,0 +1,1 @@
+line 5 in __loop0: unbound variable `t` in a `for` loop body. If `t` names a value from outside the loop that this body also assigns to, the loop cannot carry it: the helper threads its captures in, not out. Assign to a new name inside the body, or carry state through a `HeapBuf`.

@@ -1,0 +1,1 @@
+line 5: `f` parameter 0 is a StackBuf(2); pass one, got `GPow(1)`

@@ -1,0 +1,1 @@
+vm/runs/inlined-calls-a-constant-argument-takes-its-field-reading-0-called/program.bin

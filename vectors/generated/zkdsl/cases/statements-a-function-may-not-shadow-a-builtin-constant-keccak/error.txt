@@ -1,0 +1,1 @@
+line 1: `keccak` is a builtin, so a global constant of that name would be substituted into its own call sites. Rename it

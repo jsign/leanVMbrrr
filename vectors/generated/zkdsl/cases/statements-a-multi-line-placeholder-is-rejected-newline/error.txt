@@ -1,0 +1,1 @@
+placeholder `FOO` contains a newline, `#` or `"`, which would reshape the line

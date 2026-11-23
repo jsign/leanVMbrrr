@@ -1,0 +1,1 @@
+line 3: `log(x) * 2`: put the whole operand inside `log(…)`

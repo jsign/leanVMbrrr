@@ -1,0 +1,1 @@
+line 4: `x <= y` is a comparison, not a statement: `<=` is not a predicate: order facts come from `assert log x < k`

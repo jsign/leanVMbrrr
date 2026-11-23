@@ -1,0 +1,1 @@
+vm/runs/decompose-digits-exponent-runtime-start/program.bin

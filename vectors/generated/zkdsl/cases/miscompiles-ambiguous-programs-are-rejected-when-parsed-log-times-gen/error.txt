@@ -1,0 +1,1 @@
+line 2: `log(GEN) * GEN`: put the whole operand inside `log(…)`

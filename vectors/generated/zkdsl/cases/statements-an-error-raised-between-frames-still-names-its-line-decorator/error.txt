@@ -1,0 +1,1 @@
+line 3: expected `def`, got `de f(x):`

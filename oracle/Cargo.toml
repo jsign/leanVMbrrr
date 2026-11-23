@@ -1,0 +1,37 @@
+# The one place Rust lives in this repository: it runs upstream's code at the pinned commit and
+# writes what it computes as test vectors. Only `zig build vectors:generate` builds it.
+[package]
+name = "oracle"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Every file in `src/bin/` is one exporter: `cargo run --release --bin <name> -- <directory>`
+# writes `vectors/generated/<name>/`. `zig build vectors:generate` runs each of them, except the
+# ones named `bench_*`, which measure and write no vectors.
+[dependencies]
+verifier = { path = "../.upstream/leanVM/crates/verifier" }
+keccak256 = { path = "../.upstream/leanVM/crates/keccak256" }
+fiat_shamir_prover = { path = "../.upstream/leanVM/crates/fiat_shamir_prover" }
+isa = { path = "../.upstream/leanVM/crates/isa" }
+stable_parallel = { path = "../.upstream/leanVM/crates/stable_prover/parallel" }
+stable_primitives = { path = "../.upstream/leanVM/crates/stable_prover/primitives" }
+stable_pcs = { path = "../.upstream/leanVM/crates/stable_prover/pcs" }
+stable_keccak_gkr = { path = "../.upstream/leanVM/crates/stable_prover/keccak_gkr" }
+stable_lean_vm_core = { path = "../.upstream/leanVM/crates/stable_prover/lean_vm_core" }
+# The optimized tree's kernels, which `bench_kernels` measures.
+experimental_primitives = { path = "../.upstream/leanVM/crates/experimental_prover/primitives" }
+# `vm` compiles the test programs as upstream's export script does, and builds `stable_lean_vm_core`
+# again from its sources as an overlay (`build.rs`), which uses `tracing` as upstream's crate does.
+zkdsl_compiler = { path = "../.upstream/leanVM/crates/zkdsl_compiler" }
+tracing = "0.1.26"
+# `workloads` runs upstream's aggregation on the benchmark's inputs.
+aggregation = { path = "../.upstream/leanVM/crates/aggregation", features = ["signers-cache"] }
+lean_da = { path = "../.upstream/leanVM/crates/lean_da" }
+lean_xmss = { path = "../.upstream/leanVM/crates/lean_xmss" }
+lean_sphincs = { path = "../.upstream/leanVM/crates/lean_sphincs" }
+rand = "0.9"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
