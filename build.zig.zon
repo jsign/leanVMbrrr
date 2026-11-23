@@ -1,0 +1,13 @@
+.{
+    .name = .leanvm,
+    .version = "0.0.0",
+    .fingerprint = 0x1493236672694072,
+    .minimum_zig_version = "0.17.0",
+    // Zero dependencies, apart from the Zig toolchain.
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
