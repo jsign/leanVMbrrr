@@ -161,6 +161,7 @@ pub const What = enum {
     digits_exponent_value,
     digits_exponent_start,
     digits_exponent_pointer,
+    dispatch_selector,
 
     /// Upstream's text for it.
     pub fn text(what: What) []const u8 {
@@ -179,6 +180,7 @@ pub const What = enum {
             "hint_decompose_digits_exponent value",
             "hint_decompose_digits_exponent start",
             "hint_decompose_digits_exponent pointer",
+            "dispatch selector",
         };
         comptime assert(texts.len == @typeInfo(What).@"enum".field_names.len);
         assert(@backingInt(what) < texts.len);
@@ -234,7 +236,7 @@ pub const Fault = union(enum) {
     /// to a cell an instruction already read, unwritten, as zero. `hint` names the hint that
     /// wrote it, if one did.
     conflict: struct { cell: u32, had: E, new: E, hint: ?RHint.Kind },
-    /// A `DEREF` through a word that is no g-power below `cells_max`.
+    /// A `DEREF` whose address, the pointer times `g^o2`, is no g-power below `cells_max`.
     wild_pointer: struct { value: E },
     /// A word that has to be in K is not: a `JUMP` operand, or one a hint reads.
     not_in_k: struct { what: What, value: E },
@@ -787,12 +789,12 @@ const Machine = struct {
     }
 };
 
-/// Reserve `size` fresh cells for the region whose pointer is `cell`, unless it already points
-/// somewhere: write the region's base `g^next_free` there. Upstream: `alloc`.
+/// Reserve `size` fresh cells, the last below `cells_max`, for the region whose pointer is `cell`:
+/// write the region's base `g^next_free` there, once, a second value being a conflict.
+/// Upstream: `alloc`.
 fn alloc(machine: *Machine, cell: u32, size: u32) Failure!void {
-    if (machine.written(cell)) return;
     const base = machine.next_free;
-    machine.next_free = try machine.cell_at(base, size);
+    machine.next_free = try machine.run_at(.{ .base = base, .offset = size, .len = 0 });
     try machine.grow(machine.next_free);
     // The base is about to become a pointer in memory.
     try machine.note(base);
@@ -1051,10 +1053,9 @@ fn step_deref(machine: *Machine, at: *const Step, deref: Op.Deref) Failure!void 
     const read = try machine.read(a1);
     const pointer = read.word;
     if (pointer.c1 != 0) return machine.fail(.{ .wild_pointer = .{ .value = pointer } });
-    const base = try machine.log(.{ .word = pointer.c0 }) orelse {
+    const a2 = try deref_address(machine, .{ .word = pointer.c0 }, deref.o2) orelse {
         return machine.fail(.{ .wild_pointer = .{ .value = pointer } });
     };
-    const a2 = try machine.cell_at(base, deref.o2);
     const a3 = try machine.cell_at(at.fp, deref.o3);
     switch (deref.mode) {
         // `m[a2] = m[a3]`: carry a written side to the other (`put` checks it when both are), or
@@ -1087,6 +1088,19 @@ fn step_deref(machine: *Machine, at: *const Step, deref: Op.Deref) Failure!void 
     });
     assert(a1 < machine.used);
     assert(a2 < machine.used);
+}
+
+/// The cell a `DEREF` reads at offset `o2` from `pointer`. The AIR reads the cell at the product
+/// `pointer * g^o2`, so the pointer need be no address: the pointer's log plus `o2` when it has a
+/// log and the sum is in the address space (an allocation notes it), else the product's log.
+fn deref_address(machine: *Machine, pointer: K, o2: u32) Failure!?u32 {
+    if (try machine.log(pointer)) |base| {
+        const cell = @as(u64, base) + o2;
+        if (cell < cells_max) return @intCast(cell);
+    }
+    const result = try machine.log(pointer.multiply(primitives_field.g_pow(o2)));
+    if (result) |cell| assert(cell < cells_max);
+    return result;
 }
 
 /// The three cells are K-valued on every row, taken or not: the table commits one limb of each,
@@ -1219,6 +1233,12 @@ fn hint_apply(machine: *Machine, hint: *const RHint, fp: u32) Failure!void {
         .alloc => |h| try alloc(machine, try machine.cell_at(fp, h.ptr), h.size),
         .alloc_dyn => |h| try hint_alloc_dyn(machine, fp, h),
         .alloc_frames => |h| try hint_alloc_frames(machine, fp, h),
+        .alloc_arm => |h| try hint_alloc_arm(machine, fp, h),
+        .cell_address => |h| {
+            const cell = try machine.cell_at(fp, h.cell);
+            try machine.grow(cell);
+            try machine.put(try machine.cell_at(fp, h.ptr), machine.power(cell));
+        },
         // Upstream prints the cell to stderr, which changes nothing.
         .print => |h| _ = try machine.cell_at(fp, h.cell),
         .witness_stack => |h| try hint_witness_stack(machine, fp, h),
@@ -1254,11 +1274,27 @@ fn hint_alloc_frames(machine: *Machine, fp: u32, h: Payload(.alloc_frames)) Fail
     const frames = (if (span.word == 0) null else try machine.log(span)) orelse {
         return machine.fail(.{ .not_a_g_power = .{ .what = .loop_bound, .value = span } });
     };
-    const product = std.math.mul(u32, h.size, frames) catch return machine.fail(.out_of_memory);
-    const cells = std.math.add(u32, product, h.tail) catch return machine.fail(.out_of_memory);
+    // The frames of the loop's calls, and the final, untaken call's.
+    const count = std.math.add(u32, frames, 1) catch return machine.fail(.out_of_memory);
+    const cells = std.math.mul(u32, h.size, count) catch return machine.fail(.out_of_memory);
     try alloc(machine, try machine.cell_at(fp, h.ptr), cells);
     assert(frames < cells_max);
-    assert(cells >= h.tail);
+    assert(cells >= h.size);
+}
+
+/// A dispatched call's frame, sized by the arm `m[fp + sel] = g^k` selects.
+fn hint_alloc_arm(machine: *Machine, fp: u32, h: Payload(.alloc_arm)) Failure!void {
+    assert(h.sizes.len >= 1);
+    const what: What = .dispatch_selector;
+    const selector = try machine.in_k(what, machine.get(try machine.cell_at(fp, h.sel)));
+    const arm = try machine.log(selector) orelse {
+        return machine.fail(.{ .not_a_g_power = .{ .what = what, .value = selector } });
+    };
+    if (arm >= h.sizes.len) {
+        return machine.fail(.{ .not_a_g_power = .{ .what = what, .value = selector } });
+    }
+    try alloc(machine, try machine.cell_at(fp, h.ptr), h.sizes[arm]);
+    assert(arm < h.sizes.len);
 }
 
 /// Stream `name`'s next entry, of `len` values. Upstream: `Stream::pop`.

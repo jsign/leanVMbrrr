@@ -131,13 +131,18 @@ pub const BitsDest = union(enum) {
 pub const RHint = union(enum) {
     /// Announce a pointer into a reserved run of frames.
     frame_address: struct { offset: u32 },
-    /// Reserve `log_g(m[end] * start_inverse)` consecutive frames of `size` cells, then the
-    /// `tail` cells the final, untaken call writes of one more.
-    alloc_frames: struct { ptr: u32, size: u32, end: u32, start_inverse: K, tail: u32 },
+    /// Reserve `log_g(m[end] * start_inverse) + 1` consecutive frames of `size` cells, the last
+    /// the final, untaken call's.
+    alloc_frames: struct { ptr: u32, size: u32, end: u32, start_inverse: K },
     /// Allocate a fresh region of `size` cells and write `g^base` to the cell.
     alloc: struct { ptr: u32, size: u32 },
     /// `alloc` with the cell count read at run time as the g-power exponent of `m[fp + size]`.
     alloc_dyn: struct { ptr: u32, size: u32 },
+    /// `alloc` of `sizes[k]` cells, where `m[fp + sel] = g^k`: a dispatched call's frame, sized by
+    /// the arm it selects.
+    alloc_arm: struct { ptr: u32, sel: u32, sizes: []const u32 },
+    /// Write the address of frame cell `cell`, `g^(fp + cell)`, to `fp + ptr`.
+    cell_address: struct { ptr: u32, cell: u32 },
     /// Pop stream `name`'s next entry (`len` values) into frame cells `fp + base + k`.
     witness_stack: struct { name: u32, base: u32, len: u32 },
     /// Pop stream `name`'s next entry (`len` values) into heap cells `m[fp + ptr] * g^(lo + k)`.
@@ -177,10 +182,10 @@ pub const RHint = union(enum) {
     /// Upstream: `hint_name`.
     pub fn kind_name(kind: Kind) []const u8 {
         const names = [_][]const u8{
-            "FrameAddress",    "AllocFrames",       "Alloc",      "AllocDyn",
-            "WitnessStack",    "WitnessHeap",       "Log2Ceil",   "BitDecompose",
-            "BitDecomposeExp", "DigitDecomposeExp", "WindowsExp", "FieldLimbs",
-            "Inverse",         "Print",
+            "FrameAddress", "AllocFrames",  "Alloc",           "AllocDyn",
+            "AllocArm",     "CellAddress",  "WitnessStack",    "WitnessHeap",
+            "Log2Ceil",     "BitDecompose", "BitDecomposeExp", "DigitDecomposeExp",
+            "WindowsExp",   "FieldLimbs",   "Inverse",         "Print",
         };
         comptime assert(names.len == @typeInfo(RHint).@"union".field_names.len);
         const index = @backingInt(kind);
@@ -247,6 +252,8 @@ comptime {
 
 test "isa: the hint names and the output cells are upstream's" {
     try std.testing.expectEqualStrings("FrameAddress", RHint.kind_name(.frame_address));
+    try std.testing.expectEqualStrings("AllocArm", RHint.kind_name(.alloc_arm));
+    try std.testing.expectEqualStrings("CellAddress", RHint.kind_name(.cell_address));
     try std.testing.expectEqualStrings("Inverse", RHint.kind_name(.inverse));
     try std.testing.expectEqualStrings("Print", RHint.kind_name(.print));
     try std.testing.expectEqual(13, OutCells.all.cells());

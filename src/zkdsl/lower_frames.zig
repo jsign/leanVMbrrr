@@ -16,6 +16,7 @@ const exprs = @import("lower_exprs.zig");
 const stmts = @import("lower_stmts.zig");
 const calls = @import("lower_calls.zig");
 const builtins = @import("lower_builtins.zig");
+const hoist = @import("hoist.zig");
 const assert = stdx.assert;
 const Error = lower.Error;
 const Lowerer = lower.Lowerer;
@@ -25,7 +26,8 @@ const Binding = scope_file.Binding;
 pub const Frame = union(enum) {
     stmt: stmts.Stmt,
     block: stmts.Block,
-    /// After a scoped child: anchor a pending hint, and revert the scope. Upstream: `scoped`.
+    /// After a scoped child: anchor a pending hint, leave its arm, and revert the scope.
+    /// Upstream: `scoped`.
     scoped_end: scope_file.Mark,
     if_: stmts.If,
     unroll: stmts.Unroll,
@@ -81,6 +83,7 @@ fn step(l: *Lowerer, frame: *Frame) Error!void {
         .scoped_end => |mark| {
             // A hint pending at the end of a branch must not attach past the join.
             if (l.pending.count > 0) try l.anchor();
+            hoist.leave_arm(l);
             l.scope.restore(mark);
             finish(l);
         },
@@ -135,10 +138,14 @@ pub fn push(l: *Lowerer, child: Frame) Error!void {
     assert(l.frames.count == before + 1);
 }
 
-/// Call `child` with a branch-local scope. Upstream: `scoped`.
-pub fn push_scoped(l: *Lowerer, child: Frame) Error!void {
+/// An arm of a branch: upstream's `(branch, arm)`.
+pub const Arm = struct { branch: u32, index: u32 };
+
+/// Call `child` in an arm of a branch, with a branch-local scope. Upstream: `scoped`.
+pub fn push_scoped(l: *Lowerer, arm: Arm, child: Frame) Error!void {
     assert(l.code.count >= l.code_start);
     try l.frames.push(.{ .scoped_end = l.scope.mark() });
+    try hoist.enter_arm(l, .{ .branch = arm.branch, .index = arm.index });
     try l.frames.push(child);
     assert(l.frames.count >= 2);
 }

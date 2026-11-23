@@ -114,6 +114,7 @@ pub const Workload = struct {
             .hint_starts = try allocator.alloc(u32, prog_max + 1),
             .names = try allocator.alloc([]const u8, limits.names),
             .name_bytes = try allocator.alloc(u8, program_name_bytes_max),
+            .arm_sizes = try allocator.alloc(u32, isa.dump.arm_sizes_max),
         };
         target.streams_storage = .{
             .streams = try allocator.alloc(isa.Stream, limits.streams),

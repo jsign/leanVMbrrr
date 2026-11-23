@@ -78,6 +78,7 @@ pub const Harness = struct {
             .hint_starts = try arena.alloc(u32, prog_max + 1),
             .names = try arena.alloc([]const u8, limits.names),
             .name_bytes = try arena.alloc(u8, 1 << 14),
+            .arm_sizes = try arena.alloc(u32, isa.dump.arm_sizes_max),
         };
         harness.streams_storage = .{
             .streams = try arena.alloc(isa.Stream, limits.streams),

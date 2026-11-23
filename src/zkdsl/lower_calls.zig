@@ -16,6 +16,7 @@ const walks_file = @import("walks.zig");
 const subst_file = @import("subst.zig");
 const eval_file = @import("lower_eval.zig");
 const frames = @import("lower_frames.zig");
+const hoist = @import("hoist.zig");
 const builtins = @import("lower_builtins.zig");
 const assert = stdx.assert;
 const E = field.E;
@@ -641,6 +642,7 @@ pub fn lower_return_step(l: *Lowerer, f: *LowerReturn) Error!void {
         }
     }
     const one = try l.one();
+    try l.returns.push(l.here());
     try l.emit(.{ .jump = .{ .oc = one, .od = 0, .of = 1 } });
     return frames.finish(l);
 }
@@ -770,18 +772,12 @@ fn lower_call_emit(l: *Lowerer, f: *LowerCall, params: []const ast.Param) Error!
         const count: ir.LoopCount = if (bounds.hi) |hi| .{
             .constant = hi - bounds.lo + 1,
         } else .{ .bound = .{ .cell = pairs[3], .start = bounds.lo } };
-        try l.pending.push(
-            .{
-                .alloc_loop_frames = .{
-                    .ptr = nfp,
-                    .callee = f.target,
-                    .count = count,
-                    .tail = end + 1,
-                },
-            },
+        try hoist.reserve(
+            l,
+            .{ .alloc_loop_frames = .{ .ptr = nfp, .callee = f.target, .count = count } },
         );
     } else {
-        try l.pending.push(.{ .alloc_frame = .{ .ptr = nfp, .callee = f.target } });
+        try hoist.reserve(l, .{ .alloc_frame = .{ .ptr = nfp, .callee = f.target } });
     }
     var index: u32 = 0;
     while (index < pairs.len) : (index += 2) try l.deref(

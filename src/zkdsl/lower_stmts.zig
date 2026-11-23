@@ -17,6 +17,7 @@ const walks_file = @import("walks.zig");
 const subst_file = @import("subst.zig");
 const eval_file = @import("lower_eval.zig");
 const frames = @import("lower_frames.zig");
+const hoist = @import("hoist.zig");
 const assert = stdx.assert;
 const E = field.E;
 const K = field.K;
@@ -166,9 +167,12 @@ fn stmt_start(l: *Lowerer, f: *Stmt) Error!void {
     assert(l.frames.count > 0);
     assert(l.code.count >= l.code_start);
     const stmt = l.context.nodes.stmt(f.id);
+    // A chained `match`, entered from the arms of the one before, starts where its chain does.
+    if (l.path == hoist.root_node and l.chain_in == null) l.stmt_start = l.here();
     f.tail = l.tail_call;
     l.tail_call = false;
     l.cur_line = stmt.line;
+    l.let_name = if (stmt.kind == .let) stmt.kind.let.name else null;
     switch (stmt.kind) {
         .let => |let| return let_start(l, f, let.name, let.value),
         .let_tuple => |tuple| {
@@ -319,6 +323,7 @@ pub const If = struct {
     bset: u32 = 0,
     eset: u32 = 0,
     b_block: List = .{},
+    branch: u32 = 0,
 };
 
 pub fn if_step(l: *Lowerer, f: *If) Error!void {
@@ -344,7 +349,11 @@ pub fn if_step(l: *Lowerer, f: *If) Error!void {
             try l.emit(.{ .jump = .{ .oc = f.one, .od = edest, .of = f.sfp } });
             l.patch_local(f.bset, l.here());
             f.state = .after_b;
-            return frames.push_scoped(l, .{ .block = .{ .list = f.b_block } });
+            return frames.push_scoped(
+                l,
+                .{ .branch = f.branch, .index = 1 },
+                .{ .block = .{ .list = f.b_block } },
+            );
         },
         .after_b => {
             l.patch_local(f.eset, l.here());
@@ -414,8 +423,13 @@ fn if_dispatch(l: *Lowerer, f: *If, x: Off) Error!void {
     f.bset = l.here();
     try l.set(bdest, .{ .local = 0 });
     try l.emit(.{ .jump = .{ .oc = x, .od = bdest, .of = f.sfp } });
+    f.branch = try hoist.new_branch(l, 2);
     f.state = .after_a;
-    return frames.push_scoped(l, .{ .block = .{ .list = a_block } });
+    return frames.push_scoped(
+        l,
+        .{ .branch = f.branch, .index = 0 },
+        .{ .block = .{ .list = a_block } },
+    );
 }
 
 /// `assert a != b`. Upstream: `lower_assert_ne`.

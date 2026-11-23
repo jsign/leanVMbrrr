@@ -26,7 +26,7 @@ const Bytecode = verifier_bytecode.Bytecode;
 
 const fixtures_count = 12;
 const corpus_count = 76;
-const runs_count = 108;
+const runs_count = 114;
 const directories_max = 128;
 const name_bytes_max = 96;
 const limits = &vm.Limits.tests;
@@ -69,6 +69,7 @@ const Harness = struct {
             .hint_starts = try arena.alloc(u32, prog_max + 1),
             .names = try arena.alloc([]const u8, limits.names),
             .name_bytes = try arena.alloc(u8, 1 << 14),
+            .arm_sizes = try arena.alloc(u32, isa.dump.arm_sizes_max),
         };
         harness.streams_storage = .{
             .streams = try arena.alloc(isa.Stream, limits.streams),

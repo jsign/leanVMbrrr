@@ -1,4 +1,4 @@
 __jump_tables 0 3
 main 3 18
 geom 21 19
-__loop0 40 42
+__loop0_main 40 42

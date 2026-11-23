@@ -38,9 +38,10 @@ const Sets = struct {
 pub fn for_start(l: *Lowerer, f: *stmts.For) Error!void {
     assert(l.frames.count > 0);
     assert(l.code.count >= l.code_start);
+    // A function numbers its own loops: the helper of its `id`th is `__loop{id}_{fn_name}`.
     const id = l.loop_counter;
     l.loop_counter += 1;
-    f.loop_name = try l.context.symbols.intern_format("__loop{d}", .{id});
+    f.loop_name = try l.context.symbols.intern_format("__loop{d}_{s}", .{ id, l.text(l.fn_name) });
     const walks = l.walks;
     walks.reset();
     var sets: Sets = undefined;
@@ -59,7 +60,7 @@ pub fn for_start(l: *Lowerer, f: *stmts.For) Error!void {
             .{ .lo = f.lo, .hi = if (f.hi == .constant) f.hi.constant else null },
         );
     }
-    const bound_var = try l.context.symbols.intern_format("__bound{d}", .{id});
+    const bound_var = try l.context.symbols.intern_format("{s}__bound", .{l.text(f.loop_name)});
     f.captures = try captures(l, f, &sets);
     try queue_helper(
         l,
@@ -81,7 +82,10 @@ pub fn for_start(l: *Lowerer, f: *stmts.For) Error!void {
             // The entry test and the first call both read the bound, so one with a call or an
             // allocation in it is bound once first.
             if (try walks_file.calls_or_allocates(l.context, e)) {
-                const name = try l.context.symbols.intern_format("__entry{d}", .{id});
+                const name = try l.context.symbols.intern_format(
+                    "{s}__entry",
+                    .{l.text(f.loop_name)},
+                );
                 const let = try l.context.nodes.add_stmt(
                     .{ .line = l.cur_line, .kind = .{ .let = .{ .name = name, .value = e } } },
                 );
@@ -227,7 +231,7 @@ fn queue_helper(
         } else .scalar;
         try nodes.params.push(.{ .name = name, .constant = false, .shape = shape });
     }
-    const next_var = try l.context.symbols.intern_format("__next{d}", .{options.id});
+    const next_var = try l.context.symbols.intern_format("{s}__next", .{l.text(f.loop_name)});
     const counter = try nodes.add_expr(.{ .variable = f.variable });
     const gen = try nodes.add_expr(.gen);
     const advanced = try nodes.add_expr(.{ .mul = .{ .a = counter, .b = gen } });

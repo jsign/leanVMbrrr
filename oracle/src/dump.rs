@@ -83,7 +83,7 @@ pub fn bits_dest(dest: BitsDest) -> [u32; 2] {
     }
 }
 
-pub fn hint_record(pc: u32, hint: &RHint, names: &mut Vec<String>) -> [u32; 12] {
+pub fn hint_record(pc: u32, hint: &RHint, names: &mut Vec<String>, sizes: &mut Vec<u32>) -> [u32; 12] {
     let mut r = [0u32; 12];
     let words: Vec<u32> = match hint {
         RHint::FrameAddress { offset } => vec![0, *offset],
@@ -92,12 +92,17 @@ pub fn hint_record(pc: u32, hint: &RHint, names: &mut Vec<String>) -> [u32; 12] 
             size,
             end,
             start_inverse,
-            tail,
-        } => vec![1, *ptr, *size, *end, start_inverse.0 as u32, (start_inverse.0 >> 32) as u32, *tail],
+        } => vec![1, *ptr, *size, *end, start_inverse.0 as u32, (start_inverse.0 >> 32) as u32],
         RHint::Alloc { ptr, size } => vec![2, *ptr, *size],
         RHint::AllocDyn { ptr, size } => vec![3, *ptr, *size],
-        RHint::WitnessStack { name, base, len } => vec![4, intern(names, name), *base, *len],
-        RHint::WitnessHeap { name, ptr, lo, len } => vec![5, intern(names, name), *ptr, *lo, *len],
+        RHint::AllocArm { ptr, sel, sizes: arms } => {
+            let first = u32::try_from(sizes.len()).unwrap();
+            sizes.extend(arms);
+            vec![4, *ptr, *sel, u32::try_from(arms.len()).unwrap(), first]
+        }
+        RHint::CellAddress { ptr, cell } => vec![5, *ptr, *cell],
+        RHint::WitnessStack { name, base, len } => vec![6, intern(names, name), *base, *len],
+        RHint::WitnessHeap { name, ptr, lo, len } => vec![7, intern(names, name), *ptr, *lo, *len],
         RHint::Log2Ceil {
             bits,
             dst,
@@ -105,15 +110,15 @@ pub fn hint_record(pc: u32, hint: &RHint, names: &mut Vec<String>) -> [u32; 12] 
             floor,
         } => {
             let [kind, offset] = bits_dest(*bits);
-            vec![6, kind, offset, *dst, *nbits, *floor]
+            vec![8, kind, offset, *dst, *nbits, *floor]
         }
         RHint::BitDecompose { value, bits, nbits } => {
             let [kind, offset] = bits_dest(*bits);
-            vec![7, *value, kind, offset, *nbits]
+            vec![9, *value, kind, offset, *nbits]
         }
         RHint::BitDecomposeExp { value, bits, nbits } => {
             let [kind, offset] = bits_dest(*bits);
-            vec![8, *value, kind, offset, *nbits]
+            vec![10, *value, kind, offset, *nbits]
         }
         RHint::DigitDecomposeExp {
             value,
@@ -126,7 +131,7 @@ pub fn hint_record(pc: u32, hint: &RHint, names: &mut Vec<String>) -> [u32; 12] 
         } => {
             let [kind, offset] = bits_dest(*dst);
             let (given, cell) = start_cell.map_or((0, 0), |c| (1, c));
-            vec![9, *value, kind, offset, *nbits, *ndigits, *digit_bits, *start, given, cell]
+            vec![11, *value, kind, offset, *nbits, *ndigits, *digit_bits, *start, given, cell]
         }
         RHint::WindowsExp {
             value,
@@ -137,11 +142,11 @@ pub fn hint_record(pc: u32, hint: &RHint, names: &mut Vec<String>) -> [u32; 12] 
             count,
         } => {
             let [kind, offset] = bits_dest(*dest);
-            vec![10, *value, kind, offset, *at, *start, *width, *count]
+            vec![12, *value, kind, offset, *at, *start, *width, *count]
         }
-        RHint::FieldLimbs { value, base, len } => vec![11, *value, *base, *len],
-        RHint::Inverse { value, dst } => vec![12, *value, *dst],
-        RHint::Print { label, cell } => vec![13, intern(names, label), *cell],
+        RHint::FieldLimbs { value, base, len } => vec![13, *value, *base, *len],
+        RHint::Inverse { value, dst } => vec![14, *value, *dst],
+        RHint::Print { label, cell } => vec![15, intern(names, label), *cell],
     };
     r[0] = pc;
     r[1..1 + words.len()].copy_from_slice(&words);
@@ -153,9 +158,10 @@ pub fn program_bytes(program: &CompiledProgram) -> Vec<u8> {
     let mut pcs: Vec<u32> = program.hints.keys().copied().collect();
     pcs.sort_unstable();
     let mut hints = Vec::new();
+    let mut sizes = Vec::new();
     for pc in pcs {
         for hint in &program.hints[&pc] {
-            hints.push(hint_record(pc, hint, &mut names));
+            hints.push(hint_record(pc, hint, &mut names, &mut sizes));
         }
     }
     let mut out = Vec::new();
@@ -172,6 +178,8 @@ pub fn program_bytes(program: &CompiledProgram) -> Vec<u8> {
     for hint in &hints {
         hint.iter().for_each(|&w| put_u32(&mut out, w));
     }
+    put_u32(&mut out, u32::try_from(sizes.len()).unwrap());
+    sizes.iter().for_each(|&size| put_u32(&mut out, size));
     out
 }
 

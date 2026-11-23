@@ -15,7 +15,7 @@ const Io = std.Io;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 /// The upstream commit every generated vector comes from. `README.md` names the same one.
-const upstream_commit = "fdb317982286422300def1519931e090a5a3d32b";
+const upstream_commit = "68b4844b5e35571670eccc33059ba85110ba8289";
 const upstream_path = ".upstream/leanVM";
 const exporter_path = upstream_path ++ "/formal/lean_vm/scripts/export-rust.sh";
 const scratch_path = ".zig-cache/vectors-scratch";

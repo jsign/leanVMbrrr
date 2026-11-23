@@ -65,6 +65,10 @@ pub const Limits = struct {
     scope_journal_max: u32 = 1 << 14,
     heap_sizes_max: u32 = 1 << 10,
     jump_slots_max: u32 = 1 << 15,
+    /// One function's branches and the arms it enters, and its `return`s.
+    branches_max: u32 = 1 << 16,
+    /// The frame sizes of every dispatched call's arms.
+    arm_sizes_max: u32 = isa.dump.arm_sizes_max,
     /// The lowering's scratch lists: hints waiting for an instruction, call arguments, return
     /// cells, message cells, an `unroll`'s copies.
     lower_scratch_max: u32 = 1 << 14,
@@ -220,6 +224,7 @@ fn init_lowering(
             .heap_sizes_max = limits.heap_sizes_max,
             .slots_max = limits.jump_slots_max,
             .scratch_max = limits.lower_scratch_max,
+            .branches_max = limits.branches_max,
         },
     });
     const output = &target.output;
@@ -227,6 +232,7 @@ fn init_lowering(
     output.hints = try allocator.alloc(isa.RHint, limits.hints_max);
     output.hint_starts = try allocator.alloc(u32, limits.program_max + 1);
     output.names = try allocator.alloc([]const u8, limits.program_names_max);
+    output.arm_sizes = try allocator.alloc(u32, limits.arm_sizes_max);
     output.entries = try allocator.alloc(u32, lower.queue_max);
     try stack_init(
         &output.lowered,

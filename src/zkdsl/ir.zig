@@ -56,10 +56,12 @@ pub const LoopCount = union(enum) {
 /// an index into the program's names at assembly.
 pub const Hint = union(enum) {
     next_frame_address,
-    alloc_loop_frames: struct { ptr: Off, callee: Sym, count: LoopCount, tail: u32 },
+    /// Reserve the loop run, the final untaken call's frame included.
+    alloc_loop_frames: struct { ptr: Off, callee: Sym, count: LoopCount },
     alloc_frame: struct { ptr: Off, callee: Sym },
-    /// Sized to the largest of the callees, a run of the node items (symbols).
-    alloc_frame_max: struct { ptr: Off, callees: ast.List },
+    /// `alloc_frame` for a dispatched call: the frame of `callees[k]`, a run of the node items
+    /// (symbols), where `m[fp * g^sel] = g^k` selects the arm.
+    alloc_arm: struct { ptr: Off, sel: Off, callees: ast.List },
     alloc_buffer: struct { ptr: Off, size: u32 },
     alloc_buffer_dyn: struct { ptr: Off, size: Off },
     resolved: isa.RHint,

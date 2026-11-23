@@ -153,6 +153,7 @@ fn load_guest(allocator: std.mem.Allocator, bytes: []const u8) !*@import("guest.
             .hint_starts = try allocator.alloc(u32, instructions + 1),
             .names = try allocator.alloc([]const u8, 1 << 10),
             .name_bytes = try allocator.alloc(u8, 1 << 16),
+            .arm_sizes = try allocator.alloc(u32, isa.dump.arm_sizes_max),
         },
         .tables = tables,
         .stacked_bytecode = try allocator.alloc(u64, words),

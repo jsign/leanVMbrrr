@@ -24,6 +24,8 @@ const CompiledProgram = isa.CompiledProgram;
 pub const name_bytes_max = 256;
 /// The most bits a hinted exponent has. Upstream: `MAX_EXPONENT_BITS` of the compiler.
 pub const exponent_bits_max = 40;
+/// The most arm sizes a program's `alloc_arm` hints hold: the compiler's bound too.
+pub const arm_sizes_max = 1 << 15;
 /// The words of one instruction's record, and of one hint's.
 const record_words = 12;
 
@@ -72,6 +74,8 @@ pub const ProgramStorage = struct {
     hint_starts: []u32,
     names: [][]const u8,
     name_bytes: []u8,
+    /// The frame sizes of the `alloc_arm` hints' arms.
+    arm_sizes: []u32,
 };
 
 /// The program in `bytes`, its slices in `storage`.
@@ -105,7 +109,16 @@ pub fn load_program(
     for (ops) |*op| op.* = try op_decode(try record(&reader));
     const hints = storage.hints[0..hint_count];
     const starts = storage.hint_starts[0 .. prog_count + 1];
-    try hints_decode(&reader, .{ .hints = hints, .starts = starts, .name_count = name_count });
+    try hints_decode(&reader, .{
+        .hints = hints,
+        .starts = starts,
+        .name_count = name_count,
+        .arm_sizes = storage.arm_sizes,
+    });
+    const arm_sizes_count = try reader.word();
+    if (arm_sizes_count > storage.arm_sizes.len) return error.LimitExceeded;
+    for (storage.arm_sizes[0..arm_sizes_count]) |*size| size.* = try reader.word();
+    for (hints) |*hint| try arm_sizes_check(hint, storage.arm_sizes[0..arm_sizes_count]);
     if (!reader.done()) return error.ProgramDump;
     target.* = .{
         .prog = ops,
@@ -131,6 +144,7 @@ fn hints_decode(reader: *Reader, options: struct {
     hints: []RHint,
     starts: []u32,
     name_count: u32,
+    arm_sizes: []const u32,
 }) Error!void {
     const prog_count: u32 = @intCast(options.starts.len - 1);
     assert(prog_count >= 1);
@@ -141,7 +155,10 @@ fn hints_decode(reader: *Reader, options: struct {
         if (pc >= prog_count) return error.ProgramDump;
         if (pc + 1 < pc_next) return error.ProgramDump;
         while (pc_next <= pc) : (pc_next += 1) options.starts[pc_next] = @intCast(index);
-        hint.* = try hint_decode(fields[1..].*, options.name_count);
+        hint.* = try hint_decode(fields[1..].*, .{
+            .name_count = options.name_count,
+            .arm_sizes = options.arm_sizes,
+        });
     }
     while (pc_next <= prog_count) : (pc_next += 1) {
         options.starts[pc_next] = @intCast(options.hints.len);
@@ -217,7 +234,12 @@ fn bits_dest(kind: u32, offset: u32) Error!BitsDest {
     return result;
 }
 
-fn hint_decode(fields: [record_words - 1]u32, name_count: u32) Error!RHint {
+/// A hint's fields. An `alloc_arm`'s sizes are a slice of `arm_sizes`, which the dump fills after
+/// the hints: `arm_sizes_check` checks it then.
+fn hint_decode(fields: [record_words - 1]u32, context: struct {
+    name_count: u32,
+    arm_sizes: []const u32,
+}) Error!RHint {
     const f = fields[1..];
     const result: RHint, const used: u32 = switch (fields[0]) {
         0 => .{ .{ .frame_address = .{ .offset = f[0] } }, 1 },
@@ -226,30 +248,35 @@ fn hint_decode(fields: [record_words - 1]u32, name_count: u32) Error!RHint {
             .size = f[1],
             .end = f[2],
             .start_inverse = .{ .word = @as(u64, f[4]) << 32 | f[3] },
-            .tail = f[5],
-        } }, 6 },
+        } }, 5 },
         2 => .{ .{ .alloc = .{ .ptr = f[0], .size = f[1] } }, 2 },
         3 => .{ .{ .alloc_dyn = .{ .ptr = f[0], .size = f[1] } }, 2 },
-        4 => .{ .{ .witness_stack = .{ .name = f[0], .base = f[1], .len = f[2] } }, 3 },
-        5 => .{ .{ .witness_heap = .{ .name = f[0], .ptr = f[1], .lo = f[2], .len = f[3] } }, 4 },
-        6 => .{ .{ .log2_ceil = .{
+        4 => .{ .{ .alloc_arm = .{
+            .ptr = f[0],
+            .sel = f[1],
+            .sizes = try arm_sizes_of(context.arm_sizes, .{ .count = f[2], .first = f[3] }),
+        } }, 4 },
+        5 => .{ .{ .cell_address = .{ .ptr = f[0], .cell = f[1] } }, 2 },
+        6 => .{ .{ .witness_stack = .{ .name = f[0], .base = f[1], .len = f[2] } }, 3 },
+        7 => .{ .{ .witness_heap = .{ .name = f[0], .ptr = f[1], .lo = f[2], .len = f[3] } }, 4 },
+        8 => .{ .{ .log2_ceil = .{
             .bits = try bits_dest(f[0], f[1]),
             .dst = f[2],
             .nbits = f[3],
             .floor = f[4],
         } }, 5 },
-        7 => .{ .{ .bit_decompose = .{
+        9 => .{ .{ .bit_decompose = .{
             .value = f[0],
             .bits = try bits_dest(f[1], f[2]),
             .nbits = f[3],
         } }, 4 },
-        8 => .{ .{ .bit_decompose_exp = .{
+        10 => .{ .{ .bit_decompose_exp = .{
             .value = f[0],
             .bits = try bits_dest(f[1], f[2]),
             .nbits = f[3],
         } }, 4 },
-        9 => .{ try digits_decode(f), 9 },
-        10 => .{ .{ .windows_exp = .{
+        11 => .{ try digits_decode(f), 9 },
+        12 => .{ .{ .windows_exp = .{
             .value = f[0],
             .dest = try bits_dest(f[1], f[2]),
             .at = f[3],
@@ -257,16 +284,41 @@ fn hint_decode(fields: [record_words - 1]u32, name_count: u32) Error!RHint {
             .width = f[5],
             .count = f[6],
         } }, 7 },
-        11 => .{ .{ .field_limbs = .{ .value = f[0], .base = f[1], .len = f[2] } }, 3 },
-        12 => .{ .{ .inverse = .{ .value = f[0], .dst = f[1] } }, 2 },
-        13 => .{ .{ .print = .{ .label = f[0], .cell = f[1] } }, 2 },
+        13 => .{ .{ .field_limbs = .{ .value = f[0], .base = f[1], .len = f[2] } }, 3 },
+        14 => .{ .{ .inverse = .{ .value = f[0], .dst = f[1] } }, 2 },
+        15 => .{ .{ .print = .{ .label = f[0], .cell = f[1] } }, 2 },
         else => return error.ProgramDump,
     };
     try rest_zero(f, used);
-    try hint_check(&result, name_count);
+    try hint_check(&result, context.name_count);
     assert(@backingInt(std.meta.activeTag(result)) == fields[0]);
     assert(used <= record_words - 2);
     return result;
+}
+
+/// An `alloc_arm`'s sizes, `count` of them from `first`: a slice of the storage, which the dump
+/// fills after the hints.
+fn arm_sizes_of(arm_sizes: []const u32, run: struct { count: u32, first: u32 }) Error![]const u32 {
+    // Upstream's compiler dispatches over one arm at least.
+    if (run.count == 0) return error.ProgramDump;
+    const end = @as(u64, run.first) + run.count;
+    if (end > arm_sizes.len) return error.LimitExceeded;
+    const result = arm_sizes[run.first..@intCast(end)];
+    assert(result.len == run.count);
+    assert(result.len >= 1);
+    return result;
+}
+
+/// An `alloc_arm`'s sizes lie among the sizes the dump holds.
+fn arm_sizes_check(hint: *const RHint, arm_sizes: []const u32) Error!void {
+    const arm = switch (hint.*) {
+        .alloc_arm => |arm| arm,
+        else => return,
+    };
+    assert(arm.sizes.len >= 1);
+    const first = @intFromPtr(arm.sizes.ptr) - @intFromPtr(arm_sizes.ptr);
+    assert(first % @sizeOf(u32) == 0);
+    if (first / @sizeOf(u32) + arm.sizes.len > arm_sizes.len) return error.ProgramDump;
 }
 
 fn digits_decode(f: []const u32) Error!RHint {
@@ -353,8 +405,8 @@ pub fn load_streams(storage: *const StreamsStorage, bytes: []const u8) Error![]c
 
 /// The bytes of a dump of two instructions, `SET 2, 7` and the halt slot, and of `hints`, each a
 /// pc then its eleven fields, with one name.
-fn test_dump(target: []u8, hints: []const [record_words]u32) []u8 {
-    assert(target.len >= 256 + hints.len * 4 * record_words);
+fn test_dump(target: []u8, hints: []const [record_words]u32, arm_sizes: []const u32) []u8 {
+    assert(target.len >= 256 + (hints.len * record_words + arm_sizes.len) * 4);
     var writer: std.Io.Writer = .fixed(target);
     const words = [_]u32{ 2, 8, @intCast(hints.len), 1, 1 };
     for (words) |w| writer.writeInt(u32, w, .little) catch unreachable;
@@ -369,6 +421,8 @@ fn test_dump(target: []u8, hints: []const [record_words]u32) []u8 {
     for (hints) |hint| {
         for (hint) |w| writer.writeInt(u32, w, .little) catch unreachable;
     }
+    writer.writeInt(u32, @intCast(arm_sizes.len), .little) catch unreachable;
+    for (arm_sizes) |size| writer.writeInt(u32, size, .little) catch unreachable;
     assert(writer.end > 0);
     return writer.buffered();
 }
@@ -379,39 +433,47 @@ test "isa: a dump loads, and a malformed one is refused" {
     var hint_starts: [5]u32 = undefined;
     var names: [2][]const u8 = undefined;
     var name_bytes: [16]u8 = undefined;
+    var arm_sizes: [4]u32 = undefined;
     const storage: ProgramStorage = .{
         .ops = &ops,
         .hints = &hints,
         .hint_starts = &hint_starts,
         .names = &names,
         .name_bytes = &name_bytes,
+        .arm_sizes = &arm_sizes,
     };
     var buffer: [512]u8 = undefined;
     var compiled: CompiledProgram = undefined;
-    // A witness pop at pc 1 and an inverse at pc 0, in pc order.
-    const pop = [record_words]u32{ 1, 4, 0, 4, 2, 0, 0, 0, 0, 0, 0, 0 };
-    const inverse = [record_words]u32{ 0, 12, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0 };
-    try load_program(&compiled, &storage, test_dump(&buffer, &.{ inverse, pop }));
+    // A witness pop at pc 1, and an inverse and a dispatched frame at pc 0, in pc order.
+    const pop = [record_words]u32{ 1, 6, 0, 4, 2, 0, 0, 0, 0, 0, 0, 0 };
+    const inverse = [record_words]u32{ 0, 14, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const arm = [record_words]u32{ 0, 4, 5, 3, 2, 1, 0, 0, 0, 0, 0, 0 };
+    const loaded = test_dump(&buffer, &.{ inverse, arm, pop }, &.{ 4, 9, 6 });
+    try load_program(&compiled, &storage, loaded);
     try std.testing.expectEqual(2, compiled.prog.len);
     try std.testing.expectEqual(8, compiled.main_frame);
     try std.testing.expect(compiled.prog[0].set.k.equal(.{ .c0 = 7, .c1 = 0 }));
-    try std.testing.expectEqual(1, compiled.hints_at(0).len);
+    try std.testing.expectEqual(2, compiled.hints_at(0).len);
+    try std.testing.expectEqualSlices(u32, &.{ 9, 6 }, compiled.hints_at(0)[1].alloc_arm.sizes);
     const popped = compiled.hints_at(1)[0].witness_stack;
     try std.testing.expectEqualStrings("w", compiled.name(popped.name));
 
     const refused = [_][]const [record_words]u32{
         &.{ pop, inverse },
-        &.{.{ 0, 11, 2, 3, 3, 0, 0, 0, 0, 0, 0, 0 }},
-        &.{.{ 0, 4, 1, 4, 2, 0, 0, 0, 0, 0, 0, 0 }},
-        &.{.{ 0, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }},
-        &.{.{ 0, 8, 2, 0, 0, exponent_bits_max + 1, 0, 0, 0, 0, 0, 0 }},
-        &.{.{ 2, 12, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0 }},
+        &.{.{ 0, 13, 2, 3, 3, 0, 0, 0, 0, 0, 0, 0 }},
+        &.{.{ 0, 6, 1, 4, 2, 0, 0, 0, 0, 0, 0, 0 }},
+        &.{.{ 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }},
+        &.{.{ 0, 10, 2, 0, 0, exponent_bits_max + 1, 0, 0, 0, 0, 0, 0 }},
+        &.{.{ 2, 14, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0 }},
+        // A dispatch over no arm, and one past the sizes the dump holds.
+        &.{.{ 0, 4, 5, 3, 0, 0, 0, 0, 0, 0, 0, 0 }},
+        &.{.{ 0, 4, 5, 3, 2, 2, 0, 0, 0, 0, 0, 0 }},
     };
     for (refused) |bad| {
-        const bytes = test_dump(&buffer, bad);
+        const bytes = test_dump(&buffer, bad, &.{ 4, 9, 6 });
         try std.testing.expectError(error.ProgramDump, load_program(&compiled, &storage, bytes));
     }
-    const whole = test_dump(&buffer, &.{inverse});
+    const whole = test_dump(&buffer, &.{inverse}, &.{});
     const short = whole[0 .. whole.len - 1];
     try std.testing.expectError(error.ProgramDump, load_program(&compiled, &storage, short));
     const small: ProgramStorage = .{
@@ -420,6 +482,7 @@ test "isa: a dump loads, and a malformed one is refused" {
         .hint_starts = &hint_starts,
         .names = &names,
         .name_bytes = &name_bytes,
+        .arm_sizes = &arm_sizes,
     };
     try std.testing.expectError(error.LimitExceeded, load_program(&compiled, &small, whole));
 }

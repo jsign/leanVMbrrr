@@ -51,8 +51,9 @@
 //!
 //! `program.bin`: the instruction count (a power of two), `main_frame`, the hint count, the name
 //! count (`u32` each); the names, each a string; the instructions, each twelve `u32`; the hints,
-//! each twelve `u32`, by pc, and in their order at one pc. `fn_ranges` and `src_lines` are debug
-//! data and are not written.
+//! each twelve `u32`, by pc, and in their order at one pc; then the arm sizes the `AllocArm` hints
+//! index, their count and the sizes (`u32` each). `fn_ranges` and `src_lines` are debug data and
+//! are not written.
 //!
 //! An instruction is its opcode, then its operands, the rest zero:
 //! 0 `Xor` and 1 `Mul`: `a`, `b`, `c`. 2 `Set`: `o`, then `k` as four `u32`, the low half of `c0`
@@ -63,13 +64,15 @@
 //! A hint is its pc, its kind in `RHint`'s order, then its fields, the rest zero. A `BitsDest` is
 //! two fields, its kind (0 `Stack`, 1 `Heap`) and its offset. A name is its index among the names.
 //! 0 `FrameAddress`: `offset`. 1 `AllocFrames`: `ptr`, `size`, `end`, `start_inverse` as two
-//! `u32` (low first), `tail`. 2 `Alloc`: `ptr`, `size`. 3 `AllocDyn`: `ptr`, `size`.
-//! 4 `WitnessStack`: name, `base`, `len`. 5 `WitnessHeap`: name, `ptr`, `lo`, `len`.
-//! 6 `Log2Ceil`: `bits`, `dst`, `nbits`, `floor`. 7 `BitDecompose`: `value`, `bits`, `nbits`.
-//! 8 `BitDecomposeExp`: `value`, `bits`, `nbits`. 9 `DigitDecomposeExp`: `value`, `dst`,
-//! `nbits`, `ndigits`, `digit_bits`, `start`, whether `start_cell` is given (0 or 1), `start_cell`.
-//! 10 `WindowsExp`: `value`, `dest`, `at`, `start`, `width`, `count`. 11 `FieldLimbs`: `value`,
-//! `base`, `len`. 12 `Inverse`: `value`, `dst`. 13 `Print`: the label's name, `cell`.
+//! `u32` (low first). 2 `Alloc`: `ptr`, `size`. 3 `AllocDyn`: `ptr`, `size`. 4 `AllocArm`: `ptr`,
+//! `sel`, the count of `sizes` and the index of the first among the arm sizes. 5 `CellAddress`:
+//! `ptr`, `cell`. 6 `WitnessStack`: name, `base`, `len`. 7 `WitnessHeap`: name, `ptr`, `lo`,
+//! `len`. 8 `Log2Ceil`: `bits`, `dst`, `nbits`, `floor`. 9 `BitDecompose`: `value`, `bits`,
+//! `nbits`. 10 `BitDecomposeExp`: `value`, `bits`, `nbits`. 11 `DigitDecomposeExp`: `value`,
+//! `dst`, `nbits`, `ndigits`, `digit_bits`, `start`, whether `start_cell` is given (0 or 1),
+//! `start_cell`. 12 `WindowsExp`: `value`, `dest`, `at`, `start`, `width`, `count`.
+//! 13 `FieldLimbs`: `value`, `base`, `len`. 14 `Inverse`: `value`, `dst`. 15 `Print`: the label's
+//! name, `cell`.
 //!
 //! `streams.bin`: the stream count (`u32`), then per stream its name (a string), its entry count
 //! (`u32`), and per entry its value count (`u32`) and values (`E` each).
@@ -564,20 +567,34 @@ mod runs {
         let allocs = vec![
             (0, RHint::Alloc { ptr: 2, size: 5 }),
             (0, RHint::Alloc { ptr: 3, size: 3 }),
-            (1, RHint::Alloc { ptr: 2, size: 7 }),
             (1, RHint::AllocDyn { ptr: 4, size: 5 }),
         ];
         let alloc_program = assembled(vec![set(5, g(6)), set(6, w(0))], 8, allocs);
         add("alloc-reserves-in-order", alloc_program, vec![]);
+        // A pointer cell takes one base: a second reservation into it conflicts.
+        let twice = vec![(0, RHint::Alloc { ptr: 2, size: 5 }), (1, RHint::Alloc { ptr: 2, size: 7 })];
+        add("alloc-twice-conflicts", assembled(vec![set(5, w(0)), set(6, w(0))], 8, twice), vec![]);
         let frames = RHint::AllocFrames {
             ptr: 2,
             size: 4,
             end: 3,
             start_inverse: verifier::K(g_pow(1).0).inv(),
-            tail: 2,
         };
         let frames_program = assembled(vec![set(3, g(6)), set(4, w(0))], 8, vec![(1, frames)]);
         add("alloc-frames", frames_program, vec![]);
+        let arm = |pc| (pc, RHint::AllocArm { ptr: 2, sel: 3, sizes: vec![3, 9, 4] });
+        let arm_program = |k| assembled(vec![set(3, g(k)), set(4, w(0)), set(5, w(0))], 8, vec![arm(1), (2, RHint::Alloc { ptr: 4, size: 2 })]);
+        add("alloc-arm", arm_program(1), vec![]);
+        add("alloc-arm-selector-past-the-sizes", arm_program(3), vec![]);
+        let not_in_k = assembled(vec![set(3, F128::new(1, 1)), set(4, w(0))], 8, vec![arm(1)]);
+        add("alloc-arm-selector-outside-k", not_in_k, vec![]);
+        // The address of cell 5, written to cell 2, then a `DEREF` through it reads cell 5 back.
+        let address = (0, RHint::CellAddress { ptr: 2, cell: 5 });
+        let addressing = vec![set(5, w(9)), deref(2, 0, 6, DerefMode::Cell)];
+        add("cell-address", assembled(addressing, 8, vec![address]), vec![]);
+        // `g^-3`, no address, times `g^10`: the cell at `g^7`.
+        let product = vec![set(2, F128::from(g_pow(3).inv())), set(7, w(5)), deref(2, 10, 3, DerefMode::Cell)];
+        add("deref-through-the-product", assembled(product, 16, vec![]), vec![]);
         let print = RHint::Print { label: "x".into(), cell: 2 };
         let address = RHint::FrameAddress { offset: 40 };
         let printing = assembled(vec![set(2, w(3)), set(3, w(4))], 8, vec![(1, print), (1, address)]);

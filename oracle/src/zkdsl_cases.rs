@@ -94,6 +94,7 @@ pub fn all() -> Vec<Case> {
     hint_log2_ceil(&mut cases);
     inline_expr(&mut cases);
     inline_returns(&mut cases);
+    layout(&mut cases);
     loop_frames(&mut cases);
     miscompiles(&mut cases);
     pack64x2(&mut cases);
@@ -108,6 +109,7 @@ pub fn all() -> Vec<Case> {
     stack_buf_inline(&mut cases);
     stack_buf_bounds(&mut cases);
     statements_names(&mut cases);
+    statements_stream_names(&mut cases);
     statements_bindings(&mut cases);
     statements_hints(&mut cases);
     statements_loops(&mut cases);
@@ -709,6 +711,93 @@ fn inline_returns(cases: &mut Vec<Case>) {
     let in_place = inline_returns_constant_arguments("y = w * 6\n    s[0] = w * w");
     cases.push(parse(&format!("{name}-call"), &call, Expect::Ok));
     cases.push(parse(&format!("{name}-in-place"), &in_place, Expect::Ok));
+}
+
+fn layout(cases: &mut Vec<Case>) {
+    // layout.rs, heap_buf_after_a_call_precedes_the_callee_frame
+    let source = r#"
+def square(x):
+    return x * x
+
+def main():
+    public = 1
+    y = square(public[1])
+    buf = HeapBuf(2)
+    buf[1] = y
+    assert buf[1] == public[GEN]
+    return
+"#;
+    cases.push(parse("layout-heap-buf-after-a-call-precedes-the-callee-frame", source, Expect::Ok));
+    // layout.rs, heap_buf_around_a_call_in_a_branch
+    let head = "def sq(x):\n    return x * x\n\n@inline\ndef arm(v, k: Const, c: Const):\n    y = v * GEN ** k\n    if const(c == 1):\n        y = sq(v)\n    return y\n\n";
+    let main = "def main():\n    public = 1\n    f(public[1], public[GEN])\n    return\n";
+    for (i, body) in [
+        "def f(a, s):\n    if a == 1:\n        buf = HeapBuf(2)\n        buf[1] = a\n        b = sq(a)\n    return\n",
+        "def f(a, s):\n    if a == 1:\n        b = sq(a)\n    else:\n        buf = HeapBuf(2)\n        buf[1] = a\n    return\n",
+        "def f(a, s):\n    t = StackBuf(1)\n    t[0] = s\n    for i in unroll(0, 2):\n        r = match(log(t[0]), range(0, 2), lambda j: arm(a, j, i))\n    buf = HeapBuf(2)\n    buf[1] = r\n    return\n",
+        "def f(a, s):\n    n = match(log(s), range(0, 2), lambda j: arm(GEN, j + 1, 0))\n    b = sq(a)\n    buf = HeapBuf(n)\n    buf[1] = b\n    return\n",
+        "def f(a, s):\n    d = StackBuf(1)\n    hint_decompose_digits_exponent(d, GEN ** 2, 2, 1, 2, 0)\n    b = sq(a)\n    buf = HeapBuf(d[0])\n    buf[1] = b\n    return\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("layout-heap-buf-around-a-call-in-a-branch-{i}");
+        cases.push(parse(&name, &format!("{head}{body}\n{main}"), Expect::Ok));
+    }
+    // layout.rs, heap_bufs_keep_their_order_before_the_callee_frame
+    let head = "def sq(x):\n    return x * x\n\n";
+    let main = "def main():\n    public = 1\n    f(public[1])\n    return\n";
+    for (i, body) in [
+        "def f(a):\n    x = HeapBuf(11)\n    x[1] = a\n    b = sq(a)\n    y = HeapBuf(13)\n    y[1] = b\n    return\n",
+        "def f(a):\n    x = HeapBuf(11)\n    x[1] = a\n    if a == 1:\n        b = sq(a)\n    y = HeapBuf(13)\n    y[1] = a\n    return\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("layout-heap-bufs-keep-their-order-before-the-callee-frame-{i}");
+        cases.push(parse(&name, &format!("{head}{body}\n{main}"), Expect::Ok));
+    }
+    // layout.rs, heap_buf_passing_one_that_stays_fails
+    let late = "    late = HeapBuf(2)\n    late[1] = a\n    return\n";
+    for (i, body) in [
+        "def f(a):\n    if a == 1:\n        early = HeapBuf(2)\n        early[1] = a\n        b = sq(a)\n",
+        "def f(a):\n    if a == 1:\n        b = sq(a)\n    else:\n        early = HeapBuf(2)\n        early[1] = a\n",
+        "def f(a):\n    if a == 1:\n        b = sq(a)\n        return\n    early = HeapBuf(2)\n    early[1] = a\n    c = sq(a)\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("layout-heap-buf-passing-one-that-stays-fails-{i}");
+        let source = format!("{head}{body}{late}\n{main}");
+        cases.push(parse(&name, &source, Expect::CompileError("ahead of `HeapBuf` `early`")));
+    }
+    // layout.rs, heap_buf_not_sized_before_the_first_call_fails
+    for (i, source) in [
+        "def square(x):\n    return x * x\n\ndef main():\n    n = square(GEN)\n    late = HeapBuf(n)\n    late[1] = 1\n    return\n",
+        "def setbuf(b):\n    b[1] = GEN * GEN\n    return\n\ndef main():\n    buf = HeapBuf(2)\n    n = buf[1]\n    setbuf(buf)\n    late = HeapBuf(n)\n    late[1] = 1\n    return\n",
+        "def square(x):\n    return x * x\n\ndef main():\n    public = 1\n    n = public[1]\n    if n != 1:\n        late = HeapBuf(square(n))\n        late[1] = 1\n    return\n",
+        "def square(x):\n    return x * x\n\ndef main():\n    public = 1\n    n = public[1]\n    if n != 1:\n        m = square(n)\n    if n != 3:\n        late = HeapBuf(2)\n        late[1] = 1\n    return\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("layout-heap-buf-not-sized-before-the-first-call-fails-{i}");
+        cases.push(parse(&name, source, Expect::CompileError("computed before")));
+    }
+}
+
+fn statements_stream_names(cases: &mut Vec<Case>) {
+    // statements.rs, a_stream_name_has_no_whitespace
+    for (i, source) in [
+        "def main():\n    x = hint_witness(\"a b\")\n    return\n",
+        "def main():\n    rb = StackBuf(1)\n    hint_witness(rb[0:1], \"\")\n    return\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("statements-a-stream-name-has-no-whitespace-{i}");
+        cases.push(parse(&name, source, Expect::ParseError("no whitespace")));
+    }
 }
 
 fn loop_frames(cases: &mut Vec<Case>) {

@@ -236,6 +236,7 @@ fn load_guest(target: *Guest, allocator: std.mem.Allocator, gpa: std.mem.Allocat
             .hint_starts = try allocator.alloc(u32, instructions + 1),
             .names = try allocator.alloc([]const u8, limits.names),
             .name_bytes = try allocator.alloc(u8, 1 << 16),
+            .arm_sizes = try allocator.alloc(u32, isa.dump.arm_sizes_max),
         },
         .tables = tables,
         .stacked_bytecode = try allocator.alloc(u64, words),

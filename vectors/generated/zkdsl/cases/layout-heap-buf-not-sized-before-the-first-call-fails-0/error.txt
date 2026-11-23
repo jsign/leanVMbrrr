@@ -1,0 +1,1 @@
+line 6: `HeapBuf` `late` in `main` follows the function's first call (line 5): it must be allocated on every path, its size computed before that call

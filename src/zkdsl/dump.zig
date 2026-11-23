@@ -33,12 +33,30 @@ pub fn write_program(
     for (compiled.prog) |*op| {
         for (op_record(op)) |word| try put(writer, word);
     }
+    // The arm sizes follow the hints, each `alloc_arm`'s in pc order.
+    var arm_sizes: u32 = 0;
     for (0..compiled.prog.len) |pc| {
         for (compiled.hints_at(@intCast(pc))) |*hint| {
-            for (hint_record(@intCast(pc), hint)) |word| try put(writer, word);
+            for (hint_record(@intCast(pc), hint, arm_sizes)) |word| try put(writer, word);
+            if (hint.* == .alloc_arm) arm_sizes += @intCast(hint.alloc_arm.sizes.len);
         }
     }
+    try put(writer, arm_sizes);
+    for (compiled.hints) |*hint| {
+        if (hint.* != .alloc_arm) continue;
+        for (hint.alloc_arm.sizes) |size| try put(writer, size);
+    }
     assert(compiled.hint_starts.len == compiled.prog.len + 1);
+}
+
+/// The sizes of the `alloc_arm` hints' arms.
+fn arm_sizes_count(compiled: *const isa.CompiledProgram) u64 {
+    var result: u64 = 0;
+    for (compiled.hints) |*hint| {
+        if (hint.* == .alloc_arm) result += hint.alloc_arm.sizes.len;
+    }
+    assert(result <= std.math.maxInt(u32));
+    return result;
 }
 
 /// The size of `write_program`'s output.
@@ -46,6 +64,7 @@ pub fn program_bytes_count(compiled: *const isa.CompiledProgram) u64 {
     assert(compiled.hint_starts.len == compiled.prog.len + 1);
     var result: u64 = 16 + 4 * record_words * (@as(u64, compiled.prog.len) + compiled.hints.len);
     for (compiled.names) |name| result += 4 + name.len;
+    result += 4 + 4 * arm_sizes_count(compiled);
     assert(result >= 16);
     return result;
 }
@@ -90,61 +109,45 @@ fn bits(dest: isa.BitsDest) [2]u32 {
     };
 }
 
-fn hint_record(pc: u32, hint: *const isa.RHint) [record_words]u32 {
-    assert(@backingInt(std.meta.activeTag(hint.*)) <= 13);
+/// A hint's record: its pc, its kind (its tag, in upstream's `RHint` order), its fields. An
+/// `alloc_arm` names its sizes by count and by the index of the first, `arm_sizes` here.
+fn hint_record(pc: u32, hint: *const isa.RHint, arm_sizes: u32) [record_words]u32 {
+    const kind: u32 = @backingInt(std.meta.activeTag(hint.*));
+    assert(kind <= 15);
     var r: [record_words]u32 = @splat(0);
     r[0] = pc;
-    const f = r[1..];
+    r[1] = kind;
+    const f = r[2..];
     switch (hint.*) {
-        .frame_address => |h| f[0..2].* = .{ 0, h.offset },
-        .alloc_frames => |h| f[0..7].* = .{
-            1, h.ptr, h.size, h.end, low(h.start_inverse.word), high(h.start_inverse.word), h.tail,
+        .frame_address => |h| f[0] = h.offset,
+        .alloc_frames => |h| f[0..5].* = .{
+            h.ptr, h.size, h.end, low(h.start_inverse.word), high(h.start_inverse.word),
         },
-        .alloc => |h| f[0..3].* = .{ 2, h.ptr, h.size },
-        .alloc_dyn => |h| f[0..3].* = .{ 3, h.ptr, h.size },
-        .witness_stack => |h| f[0..4].* = .{ 4, h.name, h.base, h.len },
-        .witness_heap => |h| f[0..5].* = .{ 5, h.name, h.ptr, h.lo, h.len },
-        .log2_ceil => |h| f[0..6].* = .{
-            6,
-            bits(h.bits)[0],
-            bits(h.bits)[1],
-            h.dst,
-            h.nbits,
-            h.floor,
+        .alloc => |h| f[0..2].* = .{ h.ptr, h.size },
+        .alloc_dyn => |h| f[0..2].* = .{ h.ptr, h.size },
+        .alloc_arm => |h| f[0..4].* = .{ h.ptr, h.sel, @intCast(h.sizes.len), arm_sizes },
+        .cell_address => |h| f[0..2].* = .{ h.ptr, h.cell },
+        .witness_stack => |h| f[0..3].* = .{ h.name, h.base, h.len },
+        .witness_heap => |h| f[0..4].* = .{ h.name, h.ptr, h.lo, h.len },
+        .log2_ceil => |h| f[0..5].* = .{
+            bits(h.bits)[0], bits(h.bits)[1], h.dst, h.nbits, h.floor,
         },
-        .bit_decompose => |h| f[0..5].* = .{
-            7,
-            h.value,
-            bits(h.bits)[0],
-            bits(h.bits)[1],
-            h.nbits,
-        },
-        .bit_decompose_exp => |h| f[0..5].* = .{
-            8,
-            h.value,
-            bits(h.bits)[0],
-            bits(h.bits)[1],
-            h.nbits,
+        .bit_decompose => |h| f[0..4].* = .{ h.value, bits(h.bits)[0], bits(h.bits)[1], h.nbits },
+        .bit_decompose_exp => |h| f[0..4].* = .{
+            h.value, bits(h.bits)[0], bits(h.bits)[1], h.nbits,
         },
         .digit_decompose_exp => |h| {
-            f[0..4].* = .{ 9, h.value, bits(h.dst)[0], bits(h.dst)[1] };
-            f[4..8].* = .{ h.nbits, h.ndigits, h.digit_bits, h.start };
-            f[8..10].* = .{ @intFromBool(h.start_cell != null), h.start_cell orelse 0 };
+            f[0..3].* = .{ h.value, bits(h.dst)[0], bits(h.dst)[1] };
+            f[3..7].* = .{ h.nbits, h.ndigits, h.digit_bits, h.start };
+            f[7..9].* = .{ @intFromBool(h.start_cell != null), h.start_cell orelse 0 };
         },
-        .windows_exp => |h| f[0..8].* = .{
-            10,
-            h.value,
-            bits(h.dest)[0],
-            bits(h.dest)[1],
-            h.at,
-            h.start,
-            h.width,
-            h.count,
+        .windows_exp => |h| f[0..7].* = .{
+            h.value, bits(h.dest)[0], bits(h.dest)[1], h.at, h.start, h.width, h.count,
         },
-        .field_limbs => |h| f[0..4].* = .{ 11, h.value, h.base, h.len },
-        .inverse => |h| f[0..3].* = .{ 12, h.value, h.dst },
-        .print => |h| f[0..3].* = .{ 13, h.label, h.cell },
+        .field_limbs => |h| f[0..3].* = .{ h.value, h.base, h.len },
+        .inverse => |h| f[0..2].* = .{ h.value, h.dst },
+        .print => |h| f[0..2].* = .{ h.label, h.cell },
     }
-    assert(r[1] <= 13);
+    assert(r[1] == kind);
     return r;
 }

@@ -1,2 +1,2 @@
 main 0 25
-__loop0 25 24
+__loop0_main 25 24

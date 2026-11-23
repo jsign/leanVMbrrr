@@ -1,0 +1,1 @@
+line 9: `HeapBuf` `late` in `f` follows the function's first call (line 8), so it is allocated before the statement holding that call, which would put it ahead of `HeapBuf` `early` (line 6): allocate `early` before that statement, or move the code from it on into a function of its own

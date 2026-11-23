@@ -753,16 +753,16 @@ fn push_deferred(target: *DeferredClaim, scratch: *Scratch, options: *const Opti
     assert(target.point_count == options.guest.bytecode_vars);
 }
 
-/// The blobs' membership challenge, their count and their symbols, a column at a time. Padding
-/// rows are constants the guest bakes, so only the real rows' symbols ride the stream.
+/// The blobs' membership challenge, their count and their symbols, blob by blob. Padding rows are
+/// constants the guest bakes, so only the real rows' symbols ride the stream.
 fn push_blobs(hints: *Hints, matrix: *const da.BlobMatrix) void {
     const commitment = matrix.commitment();
     hints.push_one(.da_challenge, verifier.da.membership_challenge(&commitment));
     const blobs = matrix.blobs_count();
     assert(blobs <= da.da_max_rows);
     hints.push_one(.da_n_blobs, cells.count(blobs));
-    for (0..da.cells_per_row) |column| {
-        for (0..blobs) |blob| {
+    for (0..blobs) |blob| {
+        for (0..da.cells_per_row) |column| {
             const cell = matrix.cell(@intCast(blob), @intCast(column)).?;
             const slot = hints.reserve(.da_symbols, da.cell_symbols);
             for (slot, cell) |*value, symbol| {

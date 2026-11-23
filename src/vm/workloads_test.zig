@@ -45,6 +45,7 @@ const Storage = struct {
             .hint_starts = try arena.alloc(u32, prog_max + 1),
             .names = try arena.alloc([]const u8, limits.names),
             .name_bytes = try arena.alloc(u8, 1 << 16),
+            .arm_sizes = try arena.alloc(u32, isa.dump.arm_sizes_max),
         };
         target.streams = .{
             .streams = try arena.alloc(isa.Stream, limits.streams),

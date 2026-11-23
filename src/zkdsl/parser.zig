@@ -1049,10 +1049,49 @@ fn hint_witness_statement(
         "hint_witness(dest, \"name\") takes two arguments",
         .{},
     );
-    const name = text.string_literal(parts[1]) orelse
-        return context.fail("hint_witness's second argument is a string literal: \"name\"", .{});
     const dest = try parse_expr(context, &parser.expr, parts[0]);
+    const name = try stream_name(context, parts[1]);
     return .{ .hint_witness = .{ .dest = dest, .name = try context.intern(name) } };
+}
+
+/// A `hint_witness` stream name: a string literal, not empty and with no whitespace, since the
+/// hints' text form (upstream's `CompiledProgram::export_hints`) separates its fields with spaces.
+/// Upstream: `stream_name`.
+fn stream_name(context: *Context, source: []const u8) Error![]const u8 {
+    const name = text.string_literal(source) orelse
+        return context.fail("hint_witness's stream name is a string literal: \"name\"", .{});
+    if (name.len == 0 or has_whitespace(name)) return context.fail(
+        "hint_witness's stream name {s} must be non-empty, with no whitespace",
+        .{source},
+    );
+    assert(name.len <= source.len);
+    return name;
+}
+
+/// Whether `bytes` hold a character Rust's `char::is_whitespace` accepts: Unicode's
+/// `White_Space`. A byte that starts no UTF-8 character counts as itself.
+fn has_whitespace(bytes: []const u8) bool {
+    var index: u64 = 0;
+    while (index < bytes.len) {
+        const rest = bytes[@intCast(index)..];
+        const width: u64 = std.unicode.utf8ByteSequenceLength(rest[0]) catch 1;
+        const code: u21 = if (width > 1 and width <= rest.len)
+            std.unicode.utf8Decode(rest[0..@intCast(width)]) catch rest[0]
+        else
+            rest[0];
+        if (is_white_space(code)) return true;
+        index += if (code == rest[0]) 1 else width;
+    }
+    assert(index >= bytes.len);
+    return false;
+}
+
+fn is_white_space(code: u21) bool {
+    return switch (code) {
+        0x09...0x0d, 0x20, 0x85, 0xa0, 0x1680, 0x2000...0x200a => true,
+        0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => true,
+        else => false,
+    };
 }
 
 /// `assert a == b`, `assert a != b`, or a range check `assert log X < ...`.
@@ -1136,9 +1175,8 @@ fn assignment(context: *Context, parser: *Parser, halves: text.Halves) Error!ast
                     "a run, " ++
                     "write `hint_witness(dest, \"stream\")` as a statement", .{});
             }
-            const stream = text.string_literal(parts[0]) orelse
-                return context.fail("hint_witness's argument is a string literal: \"stream\"", .{});
             const name = try binding_name(context, lhs, "binding name");
+            const stream = try stream_name(context, parts[0]);
             return .{ .let_hint_witness = .{ .name = name, .stream = try context.intern(stream) } };
         }
     }

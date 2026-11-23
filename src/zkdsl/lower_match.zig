@@ -17,6 +17,7 @@ const walks_file = @import("walks.zig");
 const frames = @import("lower_frames.zig");
 const calls = @import("lower_calls.zig");
 const builtins = @import("lower_builtins.zig");
+const hoist = @import("hoist.zig");
 const assert = stdx.assert;
 const E = field.E;
 const Error = lower.Error;
@@ -45,6 +46,10 @@ pub const Match = struct {
     jset: u32 = 0,
     first: u32 = 0,
     next_first: ?u32 = null,
+    /// The cell every arm's jump into the next match's dispatch goes through: one arm runs, so
+    /// it is written once.
+    next_entry: ?Off = null,
+    branch: u32 = 0,
     arms_base: Off = 0,
     arms_end: Off = 0,
     j: u32 = 0,
@@ -61,7 +66,12 @@ pub fn match_step(l: *Lowerer, f: *Match) Error!void {
         },
         .arm => {
             if (f.next != null and f.next_first != null) {
-                try l.table_jump(f.next.?.xo, f.next_first.?, f.one, f.sfp);
+                try l.table_jump_via(f.next_entry.?, .{
+                    .xo = f.next.?.xo,
+                    .first = f.next_first.?,
+                    .one = f.one,
+                    .of = f.sfp,
+                });
             } else if (f.j + 1 != f.arms.len) {
                 try l.emit(.{ .jump = .{ .oc = f.one, .od = f.join, .of = f.sfp } });
             }
@@ -186,6 +196,7 @@ fn match_targets(l: *Lowerer, f: *Match) Error!void {
     );
     l.chain_next = f.saved_next;
     l.chain_in = f.saved_in;
+    f.branch = try hoist.new_branch(l, f.arms.len);
     return match_dispatch(l, f);
 }
 
@@ -224,6 +235,7 @@ fn match_dispatch(l: *Lowerer, f: *Match) Error!void {
         f.next_first = l.slots.count;
         for (0..next.n) |_| try l.slots.push(.{ .at = .{ .name = l.fn_name, .index = 0 } });
     }
+    f.next_entry = if (f.next != null) try l.fresh() else null;
     // One arm runs, so the arms allocate their locals over the same cells.
     f.arms_base = l.next;
     f.arms_end = f.arms_base;
@@ -249,9 +261,11 @@ fn match_arm(l: *Lowerer, f: *Match) Error!void {
     l.slots.items[f.first + f.j] = .{ .at = .{ .name = l.fn_name, .index = l.here() } };
     const arm = l.list(f.arms)[f.j];
     f.state = .arm;
+    const scoped: frames.Arm = .{ .branch = f.branch, .index = f.j };
     if (f.rcells.len == 1) {
         return frames.push_scoped(
             l,
+            scoped,
             .{ .expr_into = .{ .e = arm, .dst = l.offs.items[f.rcells.start] } },
         );
     }
@@ -262,6 +276,7 @@ fn match_arm(l: *Lowerer, f: *Match) Error!void {
     );
     return frames.push_scoped(
         l,
+        scoped,
         .{ .call_into = .{ .callee = node.call.name, .args = node.call.args, .dsts = f.rcells } },
     );
 }
@@ -376,7 +391,7 @@ fn dispatched_emit(l: *Lowerer, f: *DispatchedCall, xo: Off) Error!void {
     assert(l.code.count >= l.code_start);
     const one = try l.one();
     const nfp = try l.fresh();
-    try l.pending.push(.{ .alloc_frame_max = .{ .ptr = nfp, .callees = f.callees } });
+    try hoist.reserve(l, .{ .alloc_arm = .{ .ptr = nfp, .sel = xo, .callees = f.callees } });
     const args_start = f.rcells.start + f.rcells.len;
     for (l.offs.slice(args_start, f.rt_args.len), 0..) |ao, i| {
         try l.deref(nfp, try Abi.arg_scalar(l.context, @intCast(i)), ao, .cell);

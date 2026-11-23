@@ -24,7 +24,7 @@ const assert = stdx.assert;
 const Io = std.Io;
 
 /// The upstream commit the port follows. `src/scripts/vectors.zig` and `README.md` name it too.
-const upstream_commit = "fdb317982286422300def1519931e090a5a3d32b";
+const upstream_commit = "68b4844b5e35571670eccc33059ba85110ba8289";
 const upstream_path = ".upstream/leanVM";
 const upstream_bench_path = upstream_path ++ "/target/release/leanvm-bench";
 const output_path = "site/benchmarks.json";

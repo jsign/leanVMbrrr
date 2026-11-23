@@ -1,0 +1,1 @@
+line 2: hint_witness's stream name "a b" must be non-empty, with no whitespace

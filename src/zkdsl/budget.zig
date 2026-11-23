@@ -19,6 +19,7 @@ const lower = @import("lower.zig");
 const eval_file = @import("lower_eval.zig");
 const frames_file = @import("lower_frames.zig");
 const compile_file = @import("compile.zig");
+const hoist = @import("hoist.zig");
 const assert = stdx.assert;
 
 pub const Budget = struct {
@@ -113,6 +114,7 @@ pub fn lower_bytes(budget: *Budget, limits: anytype) void {
     budget.array(ast.Sym, limits.lower_scratch_max);
     budget.array(eval_file.Task, limits.lower_scratch_max);
     budget.array(eval_file.Known, limits.lower_scratch_max);
+    hoist_bytes(budget, limits);
     const scope: Budget.JournaledOptions = .{
         .count_max = limits.scope_entries_max,
         .journal_max = limits.scope_journal_max,
@@ -127,6 +129,22 @@ pub fn lower_bytes(budget: *Budget, limits: anytype) void {
     budget.array(isa.RHint, limits.hints_max);
     budget.array(u32, @as(u64, limits.program_max) + 1);
     budget.array([]const u8, limits.program_names_max);
+    budget.array(u32, limits.arm_sizes_max);
     budget.array(u32, lower.queue_max);
     budget.array(compile_file.Lowered, lower.queue_max);
+}
+
+/// The reservations' sites and the branches they lie in (`hoist.zig`).
+fn hoist_bytes(budget: *Budget, limits: anytype) void {
+    assert(budget.bytes < 1 << 48);
+    budget.array(hoist.PathNode, limits.branches_max);
+    budget.array(u32, limits.code_max);
+    budget.array(hoist.Branch, limits.branches_max);
+    budget.array(u32, limits.branches_max);
+    budget.array(u32, limits.branches_max);
+    budget.array(u8, limits.branches_max);
+    budget.array(hoist.Reservation, limits.hints_max);
+    budget.array(ir.Hint, limits.hints_max);
+    budget.map(u64, hoist.Site, limits.hints_max);
+    assert(limits.branches_max > 0);
 }

@@ -15,6 +15,7 @@ const lower = @import("lower.zig");
 const walks_file = @import("walks.zig");
 const frames = @import("lower_frames.zig");
 const parse_expr_file = @import("parse_expr.zig");
+const hoist = @import("hoist.zig");
 const assert = stdx.assert;
 const E = field.E;
 const K = field.K;
@@ -39,6 +40,8 @@ pub const Output = struct {
     hints: []isa.RHint,
     hint_starts: []u32,
     names: [][]const u8,
+    /// The frame sizes of the `alloc_arm` hints' arms.
+    arm_sizes: []u32,
     lowered: ast.Stack(Lowered),
     /// Each lowered function's entry pc, by its index in `lowered`.
     entries: []u32,
@@ -157,12 +160,13 @@ fn lower_func(l: *Lowerer, func: ast.Func) Error!Lowered {
     defer l.syms.truncate(own_start);
     for (0..queue_passes_max) |_| {
         const queued = l.queue.count;
-        const loops = l.loop_counter;
         const slots = l.slots.count;
         const code_start = l.code.count;
         const hints_start = l.hints.count;
         try begin_function(l, func, own_start);
         try lower_body(l, func);
+        // A pass that is abandoned below reports nothing of its own.
+        const hoisted = hoist.hoist_heap_bufs(l);
         const settled = l.syms.count;
         for (l.rebound.used()) |name| {
             if (std.mem.indexOfScalar(
@@ -174,6 +178,7 @@ fn lower_func(l: *Lowerer, func: ast.Func) Error!Lowered {
             }
         }
         if (l.syms.count == settled) {
+            try hoisted;
             return .{
                 .name = func.name,
                 .code_start = code_start,
@@ -187,7 +192,6 @@ fn lower_func(l: *Lowerer, func: ast.Func) Error!Lowered {
             _ = l.queued.remove(left.name);
         }
         l.queue.truncate(queued);
-        l.loop_counter = loops;
         l.slots.truncate(slots);
         var kept: u32 = 0;
         for (l.shared.used()) |table| {
@@ -218,6 +222,9 @@ fn begin_function(l: *Lowerer, func: ast.Func, own_start: u32) Error!void {
     l.chain_in = null;
     l.tail_call = false;
     l.cur_line = 0;
+    // Its loop numbers are the function's own, so an abandoned pass leaves them.
+    l.loop_counter = 0;
+    try l.hoist_reset();
     l.fn_name = func.name;
     l.params = func.params;
     l.return_shapes = func.return_shapes;
@@ -307,6 +314,7 @@ const Assembler = struct {
     pc: u32 = 0,
     hints_count: u32 = 0,
     names_count: u32 = 0,
+    arm_sizes_count: u32 = 0,
 
     /// One `SET` per jump-table slot, in `main`'s frame, before `main`.
     fn tables(assembler: *Assembler, frame_size: u32) Error!void {
@@ -424,14 +432,7 @@ const Assembler = struct {
             .alloc_frame => |a| .{
                 .alloc = .{ .ptr = a.ptr, .size = try assembler.frame_size_of(a.callee) },
             },
-            .alloc_frame_max => |a| blk: {
-                var size: u32 = 0;
-                for (assembler.l.list(a.callees)) |callee| size = @max(
-                    size,
-                    try assembler.frame_size_of(callee),
-                );
-                break :blk .{ .alloc = .{ .ptr = a.ptr, .size = size } };
-            },
+            .alloc_arm => |a| try assembler.arm(a),
             .alloc_buffer => |a| .{ .alloc = .{ .ptr = a.ptr, .size = a.size } },
             .alloc_buffer_dyn => |a| .{ .alloc_dyn = .{ .ptr = a.ptr, .size = a.size } },
             .resolved => |r| try assembler.named(r),
@@ -449,20 +450,11 @@ const Assembler = struct {
         const size = try assembler.frame_size_of(a.callee);
         switch (a.count) {
             .constant => |n| {
-                const frames_count = std.math.cast(
-                    u32,
-                    n - 1,
-                ) orelse return assembler.l.context.fail("loop range too large", .{});
-                const product = std.math.mul(
-                    u32,
-                    size,
-                    frames_count,
-                ) catch return assembler.l.context.fail("loop frames overflow", .{});
-                const total = std.math.add(
-                    u32,
-                    product,
-                    a.tail,
-                ) catch return assembler.l.context.fail("loop frames overflow", .{});
+                const overflow = "loop frames overflow";
+                const frames_count = std.math.cast(u32, n) orelse
+                    return assembler.l.context.fail(overflow, .{});
+                const total = std.math.mul(u32, size, frames_count) catch
+                    return assembler.l.context.fail(overflow, .{});
                 return .{ .alloc = .{ .ptr = a.ptr, .size = total } };
             },
             .bound => |b| return .{ .alloc_frames = .{
@@ -470,9 +462,25 @@ const Assembler = struct {
                 .size = size,
                 .end = b.cell,
                 .start_inverse = parse_expr_file.k_pow(K.generator, b.start).invert(),
-                .tail = a.tail,
             } },
         }
+    }
+
+    /// A dispatched call's frame: one size an arm, in the arms' order.
+    fn arm(assembler: *Assembler, a: anytype) Error!isa.RHint {
+        assert(assembler.pc <= assembler.output.ops.len);
+        const callees = assembler.l.list(a.callees);
+        assert(callees.len >= 1);
+        const first = assembler.arm_sizes_count;
+        if (assembler.output.arm_sizes.len - first < callees.len) {
+            return assembler.l.context.exhausted.fail("arm_sizes_max");
+        }
+        for (callees, assembler.output.arm_sizes[first..][0..callees.len]) |callee, *size| {
+            size.* = try assembler.frame_size_of(callee);
+        }
+        assembler.arm_sizes_count += @intCast(callees.len);
+        const sizes = assembler.output.arm_sizes[first..assembler.arm_sizes_count];
+        return .{ .alloc_arm = .{ .ptr = a.ptr, .sel = a.sel, .sizes = sizes } };
     }
 
     /// A witness stream's or print label's symbol as its index among the program's names.

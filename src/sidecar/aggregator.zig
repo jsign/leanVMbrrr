@@ -544,6 +544,7 @@ fn guest_install(target: *Guest, allocator: std.mem.Allocator, bytes: []const u8
             .hint_starts = try allocator.alloc(u32, @as(u64, instructions) + 1),
             .names = try allocator.alloc([]const u8, names_count),
             .name_bytes = try allocator.alloc(u8, names_count * isa.dump.name_bytes_max),
+            .arm_sizes = try allocator.alloc(u32, isa.dump.arm_sizes_max),
         },
         .tables = tables,
         .stacked_bytecode = try allocator.alloc(u64, words),

@@ -27,6 +27,7 @@ const context_file = @import("context.zig");
 const parse_expr_file = @import("parse_expr.zig");
 const eval_file = @import("lower_eval.zig");
 const frames_file = @import("lower_frames.zig");
+const hoist = @import("hoist.zig");
 const assert = stdx.assert;
 const E = field.E;
 const K = field.K;
@@ -82,6 +83,7 @@ pub const Limits = struct {
     heap_sizes_max: u32,
     slots_max: u32,
     scratch_max: u32,
+    branches_max: u32,
 };
 
 pub const Lowerer = struct {
@@ -130,6 +132,28 @@ pub const Lowerer = struct {
     tail_call: bool,
     rebound: ast.Stack(Sym),
 
+    // Where the function's reservations sit, for `hoist`. Upstream: `reservations`, `let_name`,
+    // `path`, `code_path`, `branches`, `stmt_start` and `returns` of `FnLower`.
+    /// The arm holding the code being emitted, a node of `paths`: the root outside every branch.
+    path: u32,
+    /// The arms this function entered, the root first.
+    paths: ast.Stack(hoist.PathNode),
+    /// The arm of each instruction of this function, by its index from `code_start`.
+    code_paths: ast.Stack(u32),
+    branches: ast.Stack(hoist.Branch),
+    arm_nodes: ast.Stack(u32),
+    /// Where the statement being lowered at depth `0` starts, or the chain of `match`es it ends.
+    stmt_start: u32,
+    /// The index of each `return` jump.
+    returns: ast.Stack(u32),
+    /// The name the statement being lowered binds, for a `HeapBuf`'s diagnostics.
+    let_name: ?Sym,
+    /// Where each frame and `HeapBuf` reservation sits, by pointer cell.
+    reservations: map_file.Map(u64, hoist.Site),
+    hoist_sites: ast.Stack(hoist.Reservation),
+    hoist_hints: ast.Stack(ir.Hint),
+    hoist_flags: ast.Stack(u8),
+
     // The machine: frames, the registers a finished frame leaves its result in, and the scratch
     // lists frames build (each frame's lists sit above its parent's).
     frames: ast.Stack(frames_file.Frame),
@@ -176,6 +200,7 @@ pub const Lowerer = struct {
         try stack(&target.pending, allocator, limits.scratch_max, "lower_scratch_max", exhausted);
         try stack(&target.inline_calls, allocator, lower_depth_max, "lower_depth_max", exhausted);
         try stack(&target.rebound, allocator, limits.scratch_max, "lower_scratch_max", exhausted);
+        try init_hoist(target, allocator, limits, exhausted);
         try stack(&target.frames, allocator, lower_depth_max, "lower_depth_max", exhausted);
         try stack(&target.offs, allocator, limits.scratch_max, "lower_scratch_max", exhausted);
         try stack(&target.bindings, allocator, limits.scratch_max, "lower_scratch_max", exhausted);
@@ -234,6 +259,48 @@ pub const Lowerer = struct {
         );
         assert(target.defs.count == 0);
         assert(target.queued.count == 0);
+    }
+
+    fn init_hoist(
+        target: *Lowerer,
+        allocator: std.mem.Allocator,
+        limits: Limits,
+        exhausted: *map_file.Exhausted,
+    ) error{OutOfMemory}!void {
+        const branches_max = limits.branches_max;
+        try stack(&target.paths, allocator, branches_max, "branches_max", exhausted);
+        try stack(&target.code_paths, allocator, limits.code_max, "code_max", exhausted);
+        try stack(&target.branches, allocator, branches_max, "branches_max", exhausted);
+        try stack(&target.arm_nodes, allocator, branches_max, "branches_max", exhausted);
+        try stack(&target.returns, allocator, branches_max, "branches_max", exhausted);
+        try stack(&target.hoist_flags, allocator, branches_max, "branches_max", exhausted);
+        try stack(&target.hoist_sites, allocator, limits.hints_max, "hints_max", exhausted);
+        try stack(&target.hoist_hints, allocator, limits.hints_max, "hints_max", exhausted);
+        try target.reservations.init(
+            allocator,
+            .{ .count_max = limits.hints_max, .limit = "hints_max", .exhausted = exhausted },
+        );
+        target.path = hoist.root_node;
+        target.stmt_start = 0;
+        target.let_name = null;
+        assert(target.paths.count == 0);
+        assert(target.reservations.count == 0);
+    }
+
+    /// Forget the branches and reservations of the function lowered before: the root arm only.
+    pub fn hoist_reset(l: *Lowerer) Error!void {
+        l.paths.truncate(0);
+        try l.paths.push(.{ .parent = hoist.root_node, .branch = 0, .arm = 0, .depth = 0 });
+        l.path = hoist.root_node;
+        l.code_paths.truncate(0);
+        l.branches.truncate(0);
+        l.arm_nodes.truncate(0);
+        l.returns.truncate(0);
+        l.reservations.clear();
+        l.stmt_start = 0;
+        l.let_name = null;
+        assert(l.paths.count == 1);
+        assert(l.code_paths.count == 0);
     }
 
     fn init_small_gpows(target: *Lowerer) error{OutOfMemory}!void {
@@ -349,6 +416,8 @@ pub const Lowerer = struct {
         try l.code.push(
             .{ .op = op, .line = l.cur_line, .hints_start = start, .hints_count = count },
         );
+        try l.code_paths.push(l.path);
+        assert(l.code_paths.count == l.here());
         assert(l.pending.count == 0);
         assert(l.code.count > l.code_start);
     }
@@ -453,10 +522,13 @@ pub const Lowerer = struct {
         assert(l.code.count >= l.code_start);
         if (l.is_main) return l.one();
         if (l.scope.self_fp_off) |o| return o;
+        // The ISA has no fp-read, so a `DEREF`-fp writes `fp` through a hinted address, that of
+        // the cell itself, and a `DEREF`-cell reads it back through the same address into the
+        // cell, which pins the cell to `fp` whatever address the hint gave.
         const q = try l.fresh();
-        try l.pending.push(.{ .alloc_buffer = .{ .ptr = q, .size = 1 } });
-        try l.deref(q, 0, 0, .fp);
         const o = try l.fresh();
+        try l.pending.push(.{ .resolved = .{ .cell_address = .{ .ptr = q, .cell = o } } });
+        try l.deref(q, 0, 0, .fp);
         try l.deref(q, 0, o, .cell);
         l.scope.self_fp_off = o;
         assert(o == q + 1);
@@ -482,6 +554,21 @@ pub const Lowerer = struct {
     pub fn table_jump(l: *Lowerer, xo: Off, first: u32, one_cell: Off, of: Off) Error!void {
         assert(l.code.count >= l.code_start);
         const entry = try l.fresh();
+        return l.table_jump_via(entry, .{ .xo = xo, .first = first, .one = one_cell, .of = of });
+    }
+
+    /// `table_jump` through the given `entry` cell. Upstream: `table_jump_via`.
+    pub fn table_jump_via(l: *Lowerer, entry: Off, jump: struct {
+        xo: Off,
+        first: u32,
+        one: Off,
+        of: Off,
+    }) Error!void {
+        assert(l.code.count >= l.code_start);
+        const xo = jump.xo;
+        const first = jump.first;
+        const one_cell = jump.one;
+        const of = jump.of;
         try l.emit(.{ .slot = .{ .x = xo, .first = first, .dst = entry } });
         try l.emit(.{ .jump = .{ .oc = one_cell, .od = entry, .of = of } });
         assert(first < l.slots.count or l.slots.count == 0);

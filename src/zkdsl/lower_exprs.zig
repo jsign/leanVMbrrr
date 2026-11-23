@@ -15,6 +15,7 @@ const scope_file = @import("scope.zig");
 const walks_file = @import("walks.zig");
 const eval_file = @import("lower_eval.zig");
 const frames = @import("lower_frames.zig");
+const hoist = @import("hoist.zig");
 const assert = stdx.assert;
 const E = field.E;
 const K = field.K;
@@ -45,6 +46,8 @@ pub const Expr = struct {
     la: Off = 0,
     nbits: u32 = 0,
     floor: u32 = 0,
+    /// The name the statement binds, which evaluating a `HeapBuf`'s size may change.
+    let_name: ?ast.Sym = null,
 };
 
 pub fn expr_step(l: *Lowerer, f: *Expr) Error!void {
@@ -91,8 +94,9 @@ pub fn expr_step(l: *Lowerer, f: *Expr) Error!void {
             return frames.ret_off(l, dst);
         },
         .heap_dyn => {
+            l.let_name = f.let_name;
             const arr = try l.fresh();
-            try l.pending.push(.{ .alloc_buffer_dyn = .{ .ptr = arr, .size = l.r_off } });
+            try hoist.reserve(l, .{ .alloc_buffer_dyn = .{ .ptr = arr, .size = l.r_off } });
             return frames.ret_off(l, arr);
         },
         .index_addr => return frames.ret_off(l, try load(l, l.r_pair)),
@@ -162,10 +166,14 @@ fn expr_start(l: *Lowerer, f: *Expr) Error!void {
         .heap_buf => |n| {
             const arr = try l.fresh();
             try l.heap_sizes.put(arr, n);
-            try l.pending.push(.{ .alloc_buffer = .{ .ptr = arr, .size = n } });
+            // Allocate before the next instruction reads the pointer.
+            try hoist.reserve(l, .{ .alloc_buffer = .{ .ptr = arr, .size = n } });
             return frames.ret_off(l, arr);
         },
         .heap_buf_dyn => |x| {
+            // Evaluate the size first (its cell must be written when the alloc hint fires),
+            // then allocate before the pointer is read.
+            f.let_name = l.let_name;
             f.state = .heap_dyn;
             return frames.push(l, .{ .expr = .{ .e = x } });
         },
