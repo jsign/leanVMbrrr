@@ -1,0 +1,1314 @@
+//! The write-once interpreter: run the program, with its hints, to the final memory image and the
+//! per-opcode `Trace`.
+//!
+//! Upstream: `crates/stable_prover/lean_vm_core/src/cpu/execute.rs`.
+//!
+//! Upstream grows its memory a page of `2^16` cells at a time, and its rows in vectors. Here the
+//! cells, the rows and the hints' state live in a `Storage` the caller sizes from `Limits`, and a
+//! run that needs more fails with `Fault.limit`, which is no fault of the program's. The cells
+//! past the ones a run touched are cleared as the run reaches them, so storage is reused from one
+//! run to the next without a pass over all of it. What upstream computes is computed here in the
+//! same order, so the image, the rows and the first fault are upstream's.
+//!
+//! Upstream's `print` hint writes to stderr, and its `DBG_PROF` profile counts steps per function.
+//! Neither changes a run, and neither is here: a `print` hint only checks its cell's address.
+
+const std = @import("std");
+const stdx = @import("../stdx.zig");
+const constants = @import("../constants.zig");
+const field = @import("../field.zig");
+const keccak = @import("../keccak.zig");
+const primitives_field = @import("../primitives/field.zig");
+const isa = @import("../isa/isa.zig");
+const hints_file = @import("hints.zig");
+const trace_file = @import("trace.zig");
+const vm_keccak = @import("keccak.zig");
+const tables = @import("tables.zig");
+const assert = stdx.assert;
+const E = field.E;
+const K = field.K;
+const Op = isa.Op;
+const RHint = isa.RHint;
+const BitsDest = isa.BitsDest;
+const Stream = isa.Stream;
+const CompiledProgram = isa.CompiledProgram;
+const GPow = hints_file.GPow;
+const Trace = trace_file.Trace;
+const Xrow = trace_file.Xrow;
+const Srow = trace_file.Srow;
+const Drow = trace_file.Drow;
+const Jrow = trace_file.Jrow;
+const Krow = trace_file.Krow;
+
+pub const cells_max = hints_file.cells_max;
+const tables_count = trace_file.tables_count;
+const row_cells = trace_file.row_cells;
+const state_cells = isa.state_cells;
+
+/// The longest run the interpreter executes, the longest a stack can commit: every step is a row
+/// of at least `min_committed_columns` committed columns. Upstream: `MAX_STEPS`.
+pub const steps_max: u64 = (1 << constants.stack_log_max) / tables.min_committed_columns;
+
+comptime {
+    // A row touches at most a `KECCAK` row's cells, so every access count fits a `u32`.
+    assert(row_cells * steps_max < std.math.maxInt(u32));
+    assert(cells_max <= 1 << 30);
+}
+
+/// A cell's write state. A cell not `written` holds zero; a `DEREF` between two unwritten cells
+/// links them, and a write to either reaches the other at once. Upstream: `State`.
+const CellState = enum(u2) { unwritten = 0, linked = 1, written = 2 };
+
+/// One cell: its word, its access count as an exponent (the column holds `g^count`), and in
+/// `meta` its write state (the low two bits) and the first link of the cells a `DEREF` linked it
+/// to (above them, an index into the link pool, zero for none). Upstream: `Cell`, whose links are
+/// a map beside the cells.
+pub const Cell = extern struct {
+    word: E,
+    count: u32,
+    meta: u32,
+
+    pub const unwritten: Cell = .{ .word = E.zero, .count = 0, .meta = 0 };
+
+    fn state(cell: *const Cell) CellState {
+        const bits: u2 = @truncate(cell.meta);
+        assert(bits <= 2);
+        const result: CellState = @fromBackingInt(@intCast(bits));
+        // An unwritten or a linked cell holds zero.
+        assert(result == .written or cell.word.equal(E.zero));
+        return result;
+    }
+
+    fn state_set(cell: *Cell, state_new: CellState) void {
+        // No cell goes back to unwritten.
+        assert(state_new != .unwritten);
+        cell.meta = (cell.meta & ~@as(u32, 3)) | @backingInt(state_new);
+        assert(cell.state() == state_new);
+    }
+
+    fn link_head(cell: *const Cell) u32 {
+        const head = cell.meta >> 2;
+        assert(head < 1 << 30);
+        // Linking a cell takes it out of the unwritten state.
+        assert(head == 0 or cell.state() != .unwritten);
+        return head;
+    }
+
+    fn link_head_set(cell: *Cell, head: u32) void {
+        assert(head < 1 << 30);
+        cell.meta = (cell.meta & 3) | (head << 2);
+        assert(cell.link_head() == head);
+    }
+};
+
+comptime {
+    assert(@sizeOf(Cell) == 24);
+}
+
+/// The write-once data memory: `len` cells, a power of two. Cells past the ones the run touched
+/// are unwritten and never accessed. Upstream: `Memory`.
+pub const Memory = struct {
+    cells: []const Cell,
+
+    pub fn len(memory: *const Memory) u64 {
+        assert(std.math.isPowerOfTwo(memory.cells.len));
+        assert(memory.cells.len <= cells_max);
+        return memory.cells.len;
+    }
+
+    pub fn word(memory: *const Memory, index: u64) E {
+        assert(index < memory.cells.len);
+        const result = memory.cells[@intCast(index)].word;
+        assert(memory.cells[@intCast(index)].state() != .unwritten or result.equal(E.zero));
+        return result;
+    }
+
+    pub fn cell(memory: *const Memory, index: u64) Cell {
+        assert(index < memory.cells.len);
+        const result = memory.cells[@intCast(index)];
+        assert(result.state() != .unwritten or result.word.equal(E.zero));
+        return result;
+    }
+};
+
+/// What a fault names: upstream's `what`, the role of the word it could not use.
+pub const What = enum {
+    jump_condition,
+    jump_target,
+    jump_fp,
+    heap_buf_size,
+    loop_bound,
+    witness_heap_pointer,
+    log2_ceil_pointer,
+    decompose_pointer,
+    bits_exponent_value,
+    bits_exponent_pointer,
+    windows_pointer,
+    digits_exponent_value,
+    digits_exponent_start,
+    digits_exponent_pointer,
+
+    /// Upstream's text for it.
+    pub fn text(what: What) []const u8 {
+        const texts = [_][]const u8{
+            "JUMP condition",
+            "JUMP target",
+            "JUMP fp",
+            "HeapBuf size",
+            "loop bound",
+            "hint_witness heap pointer",
+            "log2_ceil pointer",
+            "decompose pointer",
+            "hint_decompose_bits_exponent value",
+            "hint_decompose_bits_exponent pointer",
+            "windows pointer",
+            "hint_decompose_digits_exponent value",
+            "hint_decompose_digits_exponent start",
+            "hint_decompose_digits_exponent pointer",
+        };
+        comptime assert(texts.len == @typeInfo(What).@"enum".field_names.len);
+        assert(@backingInt(what) < texts.len);
+        return texts[@backingInt(what)];
+    }
+};
+
+/// The advice does not fit the program: a witness stream is missing, given twice or exhausted,
+/// or an entry has the wrong length.
+pub const WitnessFault = struct {
+    problem: enum { missing, given_twice, exhausted, length },
+    name: []const u8,
+    /// `exhausted`: the entry needed, counted from one. `length`: the entry, from zero.
+    entry: u64 = 0,
+    /// `exhausted`: the entries the stream has. `length`: the values the entry holds.
+    has: u64 = 0,
+    /// `length`: the destination's cells.
+    len: u32 = 0,
+
+    /// Upstream's message, `Fault::Witness`'s string.
+    pub fn message(fault: *const WitnessFault, buffer: []u8) []const u8 {
+        assert(buffer.len >= 2 * isa.dump.name_bytes_max);
+        assert(fault.name.len <= isa.dump.name_bytes_max);
+        const result = switch (fault.problem) {
+            .missing => std.fmt.bufPrint(buffer, "no witness stream `{s}`", .{fault.name}),
+            .given_twice => std.fmt.bufPrint(
+                buffer,
+                "witness stream `{s}` given twice",
+                .{fault.name},
+            ),
+            .exhausted => std.fmt.bufPrint(
+                buffer,
+                "witness stream `{s}` exhausted (needs entry {d}, has {d})",
+                .{ fault.name, fault.entry, fault.has },
+            ),
+            .length => std.fmt.bufPrint(
+                buffer,
+                "witness `{s}` entry {d} holds {d} values, the destination {d}",
+                .{ fault.name, fault.entry, fault.has, fault.len },
+            ),
+        };
+        return result catch unreachable;
+    }
+};
+
+/// The storage a run outgrew. Not upstream's: upstream grows until the protocol's own bounds.
+pub const Limit = enum { cells, powers, steps, rows, links, streams, names };
+
+/// What the run asked for that the machine cannot do. Upstream: `Fault`, whose variants these are,
+/// in its order, and `limit`, which is ours.
+pub const Fault = union(enum) {
+    /// A second value for a written cell: a failed `assert`, two writes that disagree, or a write
+    /// to a cell an instruction already read, unwritten, as zero. `hint` names the hint that
+    /// wrote it, if one did.
+    conflict: struct { cell: u32, had: E, new: E, hint: ?RHint.Kind },
+    /// A `DEREF` through a word that is no g-power below `cells_max`.
+    wild_pointer: struct { value: E },
+    /// A word that has to be in K is not: a `JUMP` operand, or one a hint reads.
+    not_in_k: struct { what: What, value: E },
+    /// A word that has to be an address or a count is not a g-power in its range.
+    not_a_g_power: struct { what: What, value: K },
+    /// A `MUL` asked to solve `a * x = c` for `x` with `a = 0`.
+    back_solve_through_zero,
+    witness: WitnessFault,
+    /// The program allocates or accesses a cell past `cells_max`.
+    out_of_memory,
+    /// The halt `pc` reached in a frame other than `main`'s.
+    halt_outside_main: struct { fp: u32 },
+    /// More than `steps_max` instructions: runaway recursion, or a loop that never ends.
+    step_limit,
+    /// The run needs more of something than its storage holds.
+    limit: Limit,
+};
+
+/// Why a run has no execution the interpreter can find. Upstream: `ExecError`, whose `site`, a
+/// function and source line, needs the debug data the dump leaves out.
+pub const ExecError = struct {
+    /// The instruction the run failed at, or whose hints it failed in.
+    pc: u32,
+    fault: Fault,
+};
+
+/// What a run's storage holds at most.
+pub const Limits = struct {
+    /// `log2` of the cells of memory, a power of two at most `cells_max`.
+    cells_log: u32,
+    /// The longest run, at most `steps_max`.
+    steps: u64,
+    /// The most rows of each table, in table order.
+    rows: [tables_count]u64,
+    /// The largest bytecode, as a log of its instructions.
+    bytecode_log: u32,
+    /// The most links between unwritten cells that `DEREF`s keep at once, each pair two.
+    links: u32,
+    /// The cells read unwritten that a run keeps. It counts all of them.
+    unconstrained_reads: u32,
+    /// The most witness streams a run takes, and the most names a program's hints carry.
+    streams: u32,
+    names: u32,
+    /// `log2` of the g-powers the `GPow` holds (`GPow.storage_counts`), which outlives a run:
+    /// more than the cells, and than the bytecode's return targets.
+    powers_log: u32,
+
+    /// The test vectors' programs: the corpus's largest run is `chain5000`, 175,051 cycles over
+    /// `2^18` cells.
+    pub const tests: Limits = .{
+        .cells_log = 18,
+        .steps = 1 << 18,
+        .rows = .{ 1 << 18, 1 << 18, 1 << 18, 1 << 18, 1 << 18, 1 << 12 },
+        .bytecode_log = 12,
+        .links = 1 << 16,
+        .unconstrained_reads = 1 << 10,
+        .streams = 64,
+        .names = 256,
+        .powers_log = 20,
+    };
+
+    /// The benchmark workloads: at most 2,755,841 cycles (sphincs500), a memory of `2^22` cells,
+    /// tables of at most `2^21` rows (MUL of fibonacci2m), `2^18` KECCAK rows (xmss1400), and an
+    /// aggregation bytecode of `2^19` instructions.
+    pub const workloads: Limits = .{
+        .cells_log = 22,
+        .steps = 1 << 22,
+        .rows = .{ 1 << 21, 1 << 21, 1 << 20, 1 << 20, 1 << 17, 1 << 18 },
+        .bytecode_log = 19,
+        .links = 1 << 20,
+        .unconstrained_reads = 1 << 10,
+        .streams = 256,
+        .names = 1024,
+        .powers_log = 23,
+    };
+
+    fn check(limits: *const Limits) void {
+        assert(@as(u64, 1) << @intCast(limits.cells_log) <= cells_max);
+        assert(limits.steps <= steps_max);
+        assert(limits.bytecode_log <= constants.bytecode_log_max);
+        assert(limits.links < 1 << 30);
+        assert(limits.powers_log > limits.cells_log);
+        assert(limits.powers_log > limits.bytecode_log);
+    }
+};
+
+/// A link between two unwritten cells: the cell at the other end, and the next link of the list
+/// it is on. A list's first link also knows its last, so a link appends in order.
+const Link = extern struct { cell: u32, next: u32, last: u32 };
+
+/// Where a run lives: every buffer sized from `Limits`, carved from one block of bytes.
+pub const Storage = struct {
+    limits: Limits,
+    cells: []Cell,
+    xor: []Xrow,
+    mul: []Xrow,
+    set: []Srow,
+    deref: []Drow,
+    jump: []Jrow,
+    keccak: []Krow,
+    bytecode_count: []u32,
+    /// The link pool, its first entry unused, so that zero is no link.
+    links: []Link,
+    /// The cells a write reaches through links, still to visit.
+    link_stack: []u32,
+    unconstrained_reads: []u32,
+    stream_next: []u32,
+    name_streams: []u32,
+
+    const alignment = 64;
+
+    /// How many of each buffer's entries `limits` asks for.
+    const Counts = struct {
+        cells: u64,
+        xor: u64,
+        mul: u64,
+        set: u64,
+        deref: u64,
+        jump: u64,
+        keccak: u64,
+        bytecode_count: u64,
+        links: u64,
+        link_stack: u64,
+        unconstrained_reads: u64,
+        stream_next: u64,
+        name_streams: u64,
+    };
+
+    fn counts(limits: *const Limits) Counts {
+        limits.check();
+        const result: Counts = .{
+            .cells = @as(u64, 1) << @intCast(limits.cells_log),
+            .xor = limits.rows[0],
+            .mul = limits.rows[1],
+            .set = limits.rows[2],
+            .deref = limits.rows[3],
+            .jump = limits.rows[4],
+            .keccak = limits.rows[5],
+            .bytecode_count = @as(u64, 1) << @intCast(limits.bytecode_log),
+            .links = @as(u64, limits.links) + 1,
+            .link_stack = @as(u64, limits.links) + 1,
+            .unconstrained_reads = limits.unconstrained_reads,
+            .stream_next = limits.streams,
+            .name_streams = limits.names,
+        };
+        assert(result.cells <= cells_max);
+        assert(result.links >= 1);
+        return result;
+    }
+
+    fn Element(comptime name: []const u8) type {
+        comptime assert(@hasField(Storage, name));
+        comptime assert(@typeInfo(@FieldType(Storage, name)).pointer.size == .slice);
+        return @typeInfo(@FieldType(Storage, name)).pointer.child;
+    }
+
+    /// The bytes of a storage for `limits`.
+    pub fn bytes(limits: *const Limits) u64 {
+        const count = counts(limits);
+        var total: u64 = 0;
+        inline for (@typeInfo(Counts).@"struct".field_names) |name| {
+            const size = @field(count, name) * @sizeOf(Element(name));
+            total += std.mem.alignForward(u64, size, alignment);
+        }
+        assert(total % alignment == 0);
+        assert(total > 0);
+        return total;
+    }
+
+    /// Slices `memory`, `bytes(limits)` of it, into the buffers.
+    pub fn init(target: *Storage, memory: []align(alignment) u8, limits: *const Limits) void {
+        const count = counts(limits);
+        assert(memory.len >= bytes(limits));
+        var offset: u64 = 0;
+        inline for (@typeInfo(Counts).@"struct".field_names) |name| {
+            const T = Element(name);
+            const entries = @field(count, name);
+            const part_bytes = memory[@intCast(offset)..][0..@intCast(entries * @sizeOf(T))];
+            const pointer: [*]T = @ptrCast(@alignCast(part_bytes.ptr));
+            @field(target, name) = pointer[0..@intCast(entries)];
+            offset += std.mem.alignForward(u64, entries * @sizeOf(T), alignment);
+        }
+        target.limits = limits.*;
+        assert(offset <= memory.len);
+        assert(target.cells.len == count.cells);
+    }
+};
+
+/// A run of a program. Upstream: `Execution`. Its slices are views into the `Storage`.
+pub const Execution = struct {
+    /// The final memory image, a power of two cells.
+    mem: Memory,
+    /// Instructions executed.
+    cycles: u64,
+    /// Cells the run touched, before the pad of `mem`.
+    mem_used: u64,
+    /// Cells an instruction read before anything wrote them, so the value it read was zero here
+    /// and prover-chosen in a proof: the first `Limits.unconstrained_reads` of them, in order.
+    unconstrained_reads: []const u32,
+    /// All of them.
+    unconstrained_reads_count: u64,
+    trace: Trace,
+    /// The most links the run held at once, which `Limits.links` has to cover.
+    links_peak: u32,
+    /// Why the run failed, when `execute` returns `error.Fault`.
+    fault: ExecError,
+
+    /// Rows per table: the instructions of each opcode the run executed. Upstream: `rows`.
+    pub fn rows(execution: *const Execution) [tables_count]u64 {
+        const result = execution.trace.row_counts();
+        var total: u64 = 0;
+        for (result) |count| total += count;
+        assert(total == execution.cycles);
+        assert(execution.mem_used <= execution.mem.len());
+        return result;
+    }
+};
+
+pub const Failure = error{Fault};
+
+const not_a_stream = std.math.maxInt(u32);
+
+/// The machine while it runs: the memory, the hints' state and the rows. Upstream keeps these in
+/// `Mem` and `Advice`, and the rows in the locals of `execute`.
+const Machine = struct {
+    program: *const CompiledProgram,
+    witness: []const Stream,
+    storage: *Storage,
+    gpow: *GPow,
+    /// One past the highest cell accessed or reserved.
+    used: u32,
+    /// The highest access count any cell reached.
+    counts: u32,
+    /// The next cell an allocation hands out. Upstream: `Advice::next_free`.
+    next_free: u32,
+    links_free: u32,
+    links_fresh: u32,
+    links_live: u32,
+    links_peak: u32,
+    unconstrained_reads: u64,
+    rows: [tables_count]u32,
+    /// The instruction running, or zero before the first: where a fault is reported.
+    pc: u32,
+    fault: Fault,
+
+    fn fail(machine: *Machine, fault: Fault) Failure {
+        assert(machine.used >= 2 or machine.used == 0);
+        assert(machine.links_live <= machine.storage.limits.links);
+        machine.fault = fault;
+        return error.Fault;
+    }
+
+    // The address space.
+
+    /// The cell `base + offset`, if it lies in the address space. Upstream: `cell_at`.
+    fn cell_at(machine: *Machine, base: u32, offset: u32) Failure!u32 {
+        const result = try machine.run_at(.{ .base = base, .offset = offset, .len = 1 });
+        assert(result >= base);
+        assert(result < cells_max);
+        return result;
+    }
+
+    /// The first of the `len` cells from `base + offset`, if they lie in the address space.
+    /// Upstream: `run_at`.
+    fn run_at(machine: *Machine, span: struct { base: u32, offset: u32, len: u32 }) Failure!u32 {
+        const first = @as(u64, span.base) + span.offset;
+        if (first + span.len > cells_max) return machine.fail(.out_of_memory);
+        assert(first < cells_max or span.len == 0);
+        assert(first <= std.math.maxInt(u32));
+        return @intCast(first);
+    }
+
+    // The memory. Upstream: `Mem`.
+
+    /// Cover cell `index`, clearing the cells it newly covers. Upstream: `ensure`.
+    fn ensure(machine: *Machine, index: u32) Failure!void {
+        if (index < machine.used) return;
+        if (index >= machine.storage.cells.len) return machine.fail(.{ .limit = .cells });
+        @memset(machine.storage.cells[machine.used .. index + 1], Cell.unwritten);
+        machine.used = index + 1;
+        assert(machine.used <= machine.storage.cells.len);
+        assert(machine.storage.cells[index].meta == 0);
+    }
+
+    /// Cell `index`, covered. Upstream: `at`.
+    fn at(machine: *Machine, index: u32) Failure!*Cell {
+        try machine.ensure(index);
+        assert(index < machine.used);
+        assert(machine.used <= machine.storage.cells.len);
+        return &machine.storage.cells[index];
+    }
+
+    fn written(machine: *const Machine, index: u32) bool {
+        assert(machine.used <= machine.storage.cells.len);
+        if (index >= machine.used) return false;
+        assert(index < machine.storage.cells.len);
+        return machine.storage.cells[index].state() == .written;
+    }
+
+    /// A hint's read, which writes nothing: what a hint computes is advice the instructions go on
+    /// to check. Upstream: `get`.
+    fn get(machine: *const Machine, index: u32) E {
+        assert(machine.used <= machine.storage.cells.len);
+        if (index >= machine.used) return E.zero;
+        const cell = &machine.storage.cells[index];
+        assert(cell.state() == .written or cell.word.equal(E.zero));
+        return cell.word;
+    }
+
+    /// An instruction's read. An unwritten cell reads as zero, which is then written there: the
+    /// row is filled from the final image, which has to agree. Upstream: `read`.
+    fn read(machine: *Machine, index: u32) Failure!E {
+        const cell = try machine.at(index);
+        const word = cell.word;
+        if (cell.state() != .written) {
+            cell.state_set(.written);
+            const kept = machine.storage.unconstrained_reads;
+            if (machine.unconstrained_reads < kept.len) {
+                kept[@intCast(machine.unconstrained_reads)] = index;
+            }
+            machine.unconstrained_reads += 1;
+        }
+        assert(cell.state() == .written);
+        assert(cell.word.equal(word));
+        return word;
+    }
+
+    /// Write-once store, carried to every cell linked to this one. Upstream: `put`.
+    fn put(machine: *Machine, index: u32, value: E) Failure!void {
+        if (!try machine.store(index, value)) return;
+        const stack = machine.storage.link_stack;
+        stack[0] = index;
+        var top: u64 = 1;
+        // Each cell is pushed once, when its store finds it linked, and it still holds a link.
+        while (top > 0) {
+            assert(top <= machine.links_live + 1);
+            top -= 1;
+            const cell = &machine.storage.cells[stack[@intCast(top)]];
+            var node = cell.link_head();
+            cell.link_head_set(0);
+            while (node != 0) {
+                const next = machine.storage.links[node].next;
+                const other = machine.storage.links[node].cell;
+                machine.link_release(node);
+                if (try machine.store(other, value)) {
+                    stack[@intCast(top)] = other;
+                    top += 1;
+                }
+                node = next;
+            }
+        }
+        assert(machine.written(index));
+        assert(machine.get(index).equal(value));
+    }
+
+    /// `put` on one cell: whether it was linked. Upstream: `store`.
+    fn store(machine: *Machine, index: u32, value: E) Failure!bool {
+        const cell = try machine.at(index);
+        const state = cell.state();
+        if (state == .written and !cell.word.equal(value)) {
+            return machine.fail(.{ .conflict = .{
+                .cell = index,
+                .had = cell.word,
+                .new = value,
+                .hint = null,
+            } });
+        }
+        cell.word = value;
+        cell.state_set(.written);
+        assert(cell.word.equal(value));
+        assert(cell.state() == .written);
+        return state == .linked;
+    }
+
+    /// Upstream: `link`.
+    fn link(machine: *Machine, a: u32, b: u32) Failure!void {
+        for ([2][2]u32{ .{ a, b }, .{ b, a } }) |pair| {
+            const cell = try machine.at(pair[0]);
+            if (cell.state() == .unwritten) cell.state_set(.linked);
+            const node = try machine.link_take();
+            const links = machine.storage.links;
+            links[node] = .{ .cell = pair[1], .next = 0, .last = node };
+            const head = cell.link_head();
+            if (head == 0) {
+                cell.link_head_set(node);
+            } else {
+                links[links[head].last].next = node;
+                links[head].last = node;
+            }
+        }
+        assert(machine.links_live >= 2);
+        assert(machine.storage.cells[a].state() != .unwritten);
+    }
+
+    fn link_take(machine: *Machine) Failure!u32 {
+        const links = machine.storage.links;
+        const node = if (machine.links_free != 0) node: {
+            const free = machine.links_free;
+            machine.links_free = links[free].next;
+            break :node free;
+        } else node: {
+            if (machine.links_fresh >= links.len) return machine.fail(.{ .limit = .links });
+            machine.links_fresh += 1;
+            break :node machine.links_fresh - 1;
+        };
+        machine.links_live += 1;
+        machine.links_peak = @max(machine.links_peak, machine.links_live);
+        assert(node != 0);
+        assert(node < links.len);
+        return node;
+    }
+
+    fn link_release(machine: *Machine, node: u32) void {
+        assert(node != 0);
+        assert(machine.links_live > 0);
+        machine.storage.links[node].next = machine.links_free;
+        machine.links_free = node;
+        machine.links_live -= 1;
+    }
+
+    /// Read the running access count and advance it: the column's `* g`, on the exponent.
+    /// Upstream: `bump_access_count`.
+    fn bump_access_count(machine: *Machine, index: u32) Failure!u32 {
+        const cell = try machine.at(index);
+        const count = cell.count;
+        cell.count = count + 1;
+        machine.counts = @max(machine.counts, count + 1);
+        assert(cell.count > count);
+        assert(machine.counts >= cell.count);
+        return count;
+    }
+
+    // The g-powers, whose storage is a limit of its own.
+
+    fn grow(machine: *Machine, upto: u64) Failure!void {
+        machine.gpow.grow_to(upto) catch return machine.fail(.{ .limit = .powers });
+        assert(upto < machine.gpow.covered);
+        assert(machine.gpow.covered <= machine.gpow.pow.len);
+    }
+
+    fn note(machine: *Machine, k: u64) Failure!void {
+        machine.gpow.note(k) catch return machine.fail(.{ .limit = .powers });
+        assert(k < machine.gpow.covered);
+        assert(machine.gpow.covered <= machine.gpow.pow.len);
+    }
+
+    fn log(machine: *Machine, x: K) Failure!?u32 {
+        const result = machine.gpow.log(x) catch return machine.fail(.{ .limit = .powers });
+        if (result) |k| assert(k < cells_max);
+        if (result) |k| assert(machine.gpow.power(k) == x.word);
+        return result;
+    }
+
+    fn log_below(machine: *Machine, x: K, bound: u64) Failure!?u32 {
+        const result = machine.gpow.log_below(x, bound) catch {
+            return machine.fail(.{ .limit = .powers });
+        };
+        if (result) |k| assert(k < bound);
+        if (result) |k| assert(machine.gpow.power(k) == x.word);
+        return result;
+    }
+
+    fn power(machine: *const Machine, k: u32) E {
+        const result = E.from_k(.{ .word = machine.gpow.power(k) });
+        assert(result.c1 == 0);
+        assert(result.c0 != 0);
+        return result;
+    }
+
+    /// A memory word that has to lie in K, or why it does not. Upstream: `in_k`.
+    fn in_k(machine: *Machine, what: What, value: E) Failure!K {
+        if (value.c1 != 0) return machine.fail(.{ .not_in_k = .{ .what = what, .value = value } });
+        assert(value.c1 == 0);
+        assert(@backingInt(what) < @typeInfo(What).@"enum".field_names.len);
+        return .{ .word = value.c0 };
+    }
+
+    fn row_push(machine: *Machine, comptime table: isa.Opcode, row: anytype) Failure!void {
+        const index = @backingInt(table);
+        comptime assert(index < tables_count);
+        const rows = @field(machine.storage, @tagName(table));
+        if (machine.rows[index] >= rows.len) return machine.fail(.{ .limit = .rows });
+        rows[machine.rows[index]] = row;
+        machine.rows[index] += 1;
+        assert(machine.rows[index] <= rows.len);
+    }
+};
+
+/// Reserve `size` fresh cells for the region whose pointer is `cell`, unless it already points
+/// somewhere: write the region's base `g^next_free` there. Upstream: `alloc`.
+fn alloc(machine: *Machine, cell: u32, size: u32) Failure!void {
+    if (machine.written(cell)) return;
+    const base = machine.next_free;
+    machine.next_free = try machine.cell_at(base, size);
+    try machine.grow(machine.next_free);
+    // The base is about to become a pointer in memory.
+    try machine.note(base);
+    if (machine.next_free > base) try machine.ensure(machine.next_free - 1);
+    try machine.put(cell, machine.power(base));
+    assert(machine.next_free >= base);
+    assert(machine.written(cell));
+}
+
+/// The cell a heap run starts at: the pointer in `cell`, inverted. Upstream: `heap_base`.
+fn heap_base(machine: *Machine, cell: u32, what: What) Failure!u32 {
+    const pointer = try machine.in_k(what, machine.get(cell));
+    const result = try machine.log(pointer) orelse {
+        return machine.fail(.{ .not_a_g_power = .{ .what = what, .value = pointer } });
+    };
+    assert(result < cells_max);
+    assert(machine.gpow.covered > result);
+    return result;
+}
+
+/// Where a computed-advice bit buffer of `len` cells starts: a frame run needs no lookup at all.
+/// Upstream: `bits_base`.
+fn bits_base(machine: *Machine, fp: u32, dest: BitsDest, buffer: struct {
+    len: u32,
+    what: What,
+}) Failure!u32 {
+    const result = switch (dest) {
+        .stack => |base| try machine.run_at(.{ .base = fp, .offset = base, .len = buffer.len }),
+        .heap => |pointer| try machine.run_at(.{
+            .base = try heap_base(machine, try machine.cell_at(fp, pointer), buffer.what),
+            .offset = 0,
+            .len = buffer.len,
+        }),
+    };
+    assert(@as(u64, result) + buffer.len <= cells_max);
+    assert(fp < cells_max);
+    return result;
+}
+
+/// The inputs of a run. Upstream: the arguments of `execute`.
+pub const Options = struct {
+    program: *const CompiledProgram,
+    /// The streams of the program's `hint_witness` calls, each with one entry per call, in the
+    /// order they are popped, and no two with one name.
+    witness: []const Stream,
+    /// Seeds the first two memory cells.
+    public_input: [2]E,
+    storage: *Storage,
+    gpow: *GPow,
+};
+
+/// Run the program in write-once fill mode to produce its `Execution`: the final memory image and
+/// the trace, or `error.Fault`, and why the run has none in `target.fault`. The public input
+/// seeds the first two memory cells. Upstream: `execute`.
+pub fn execute(target: *Execution, options: *const Options) Failure!void {
+    const program = options.program;
+    const storage = options.storage;
+    assert(std.math.isPowerOfTwo(program.prog.len));
+    assert(program.prog.len <= storage.bytecode_count.len);
+    var machine: Machine = .{
+        .program = program,
+        .witness = options.witness,
+        .storage = storage,
+        .gpow = options.gpow,
+        .used = 0,
+        .counts = 0,
+        .next_free = program.main_frame,
+        .links_free = 0,
+        .links_fresh = 1,
+        .links_live = 0,
+        .links_peak = 0,
+        .unconstrained_reads = 0,
+        .rows = @splat(0),
+        .pc = 0,
+        .fault = .step_limit,
+    };
+    var cycles: u64 = 0;
+    start(&machine, &options.public_input) catch |err| return fault_report(target, &machine, err);
+    run(&machine, &cycles) catch |err| return fault_report(target, &machine, err);
+    finish(target, &machine, cycles);
+}
+
+fn fault_report(target: *Execution, machine: *const Machine, err: Failure) Failure {
+    assert(err == error.Fault);
+    assert(machine.pc < machine.program.prog.len);
+    target.fault = .{ .pc = machine.pc, .fault = machine.fault };
+    return err;
+}
+
+/// Everything before the first instruction: the main frame, the witness streams, and the public
+/// input in cells 0 and 1.
+fn start(machine: *Machine, public_input: *const [2]E) Failure!void {
+    const program = machine.program;
+    assert(machine.pc == 0);
+    if (program.main_frame >= cells_max) return machine.fail(.out_of_memory);
+    try streams_resolve(machine);
+    try machine.grow(@max(program.prog.len + 2, program.main_frame));
+    try machine.ensure(@max(program.main_frame, 2) - 1);
+    try machine.put(0, public_input[0]);
+    try machine.put(1, public_input[1]);
+    @memset(machine.storage.bytecode_count[0..program.prog.len], 0);
+    assert(machine.used >= 2);
+}
+
+/// Refuse a stream given twice, then find each hint name's stream, once for the run: upstream
+/// finds a stream by its name the first time a hint pops it.
+fn streams_resolve(machine: *Machine) Failure!void {
+    const witness = machine.witness;
+    const storage = machine.storage;
+    if (witness.len > storage.stream_next.len) return machine.fail(.{ .limit = .streams });
+    for (witness, 0..) |*stream, index| {
+        for (witness[0..index]) |*earlier| {
+            if (!std.mem.eql(u8, earlier.name, stream.name)) continue;
+            return machine.fail(.{ .witness = .{ .problem = .given_twice, .name = stream.name } });
+        }
+    }
+    const names = machine.program.names;
+    if (names.len > storage.name_streams.len) return machine.fail(.{ .limit = .names });
+    for (names, storage.name_streams[0..names.len]) |name, *found| {
+        found.* = not_a_stream;
+        for (witness, 0..) |*stream, index| {
+            if (std.mem.eql(u8, name, stream.name)) found.* = @intCast(index);
+        }
+    }
+    @memset(storage.stream_next[0..witness.len], 0);
+    assert(witness.len <= not_a_stream);
+    assert(names.len <= storage.name_streams.len);
+}
+
+/// The loop: one instruction a step, until the final state or a fault. The step limit bounds it.
+fn run(machine: *Machine, cycles: *u64) Failure!void {
+    const prog = machine.program.prog;
+    const ending_pc: u32 = @intCast(prog.len - 1);
+    const steps_limit = machine.storage.limits.steps;
+    assert(steps_limit <= steps_max);
+    var at: Step = .{ .pc = 0, .fp = 0, .bytecode_read = 0 };
+    var steps: u64 = 0;
+    while (true) : (steps += 1) {
+        // The machine halts in the final state `(g^(B-1), g^0)`, the one the state bus pulls.
+        if (at.pc == ending_pc and at.fp == 0) break;
+        if (at.pc > ending_pc) {
+            // The last slot ran in another frame and fell through to `g^B`, no address.
+            machine.pc = ending_pc;
+            return machine.fail(.{ .halt_outside_main = .{ .fp = at.fp } });
+        }
+        machine.pc = at.pc;
+        if (steps >= steps_limit) {
+            if (steps_limit == steps_max) return machine.fail(.step_limit);
+            return machine.fail(.{ .limit = .steps });
+        }
+        for (machine.program.hints_at(at.pc)) |*hint| {
+            hint_apply(machine, hint, at.fp) catch |err| {
+                const kind = std.meta.activeTag(hint.*);
+                if (machine.fault == .conflict) machine.fault.conflict.hint = kind;
+                return err;
+            };
+        }
+        // Cover the g-powers this step may index: the return target `g^(pc + 2)`, and `g^fp`.
+        try machine.grow(@max(@as(u64, at.pc) + 2, at.fp));
+        const counter = &machine.storage.bytecode_count[at.pc];
+        at.bytecode_read = counter.*;
+        counter.* += 1;
+        const next = try step(machine, &at);
+        at.pc = next.pc;
+        at.fp = next.fp;
+    }
+    assert(steps <= steps_limit);
+    cycles.* = steps;
+}
+
+const Step = struct { pc: u32, fp: u32, bytecode_read: u32 };
+const Next = struct { pc: u32, fp: u32 };
+
+fn step(machine: *Machine, at: *const Step) Failure!Next {
+    switch (machine.program.prog[at.pc]) {
+        .xor => |ternary| try step_arith(machine, at, .{ .operands = ternary, .xor = true }),
+        .mul => |ternary| try step_arith(machine, at, .{ .operands = ternary, .xor = false }),
+        .set => |set| try step_set(machine, at, set),
+        .deref => |deref| try step_deref(machine, at, deref),
+        .jump => |jump| return step_jump(machine, at, jump),
+        .keccak => |*keccak_op| try step_keccak(machine, at, keccak_op),
+    }
+    assert(at.pc + 1 > at.pc);
+    assert(machine.used >= 2);
+    return .{ .pc = at.pc + 1, .fp = at.fp };
+}
+
+/// `m[c] = m[a] op m[b]` over write-once memory. A `MUL` whose result is written and exactly one
+/// of whose operands is not back-solves that operand: the range check's complement and the
+/// quotient `a / b`, with no hint. An `XOR` does not, as one into a written cell is how
+/// `assert a == b` is spelled.
+fn step_arith(machine: *Machine, at: *const Step, arith: struct {
+    operands: Op.Ternary,
+    xor: bool,
+}) Failure!void {
+    const a = try machine.cell_at(at.fp, arith.operands.a);
+    const b = try machine.cell_at(at.fp, arith.operands.b);
+    const c = try machine.cell_at(at.fp, arith.operands.c);
+    if (!arith.xor and machine.written(c)) {
+        const a_written = machine.written(a);
+        const b_written = machine.written(b);
+        if (a_written != b_written) {
+            const known = machine.get(if (a_written) a else b);
+            if (known.equal(E.zero)) return machine.fail(.back_solve_through_zero);
+            const solved = machine.get(c).multiply(known.invert());
+            try machine.put(if (a_written) b else a, solved);
+        }
+    }
+    const va = try machine.read(a);
+    const vb = try machine.read(b);
+    try machine.put(c, if (arith.xor) va.add(vb) else va.multiply(vb));
+    const row: Xrow = .{
+        .pc = at.pc,
+        .fp = at.fp,
+        .ra = try machine.bump_access_count(a),
+        .rb = try machine.bump_access_count(b),
+        .rc = try machine.bump_access_count(c),
+        .bytecode_read = at.bytecode_read,
+    };
+    if (arith.xor) try machine.row_push(.xor, row) else try machine.row_push(.mul, row);
+    assert(machine.written(a));
+    assert(machine.written(c));
+}
+
+fn step_set(machine: *Machine, at: *const Step, set: Op.Set) Failure!void {
+    const cell = try machine.cell_at(at.fp, set.o);
+    try machine.put(cell, set.k);
+    const r = try machine.bump_access_count(cell);
+    try machine.row_push(.set, Srow{
+        .pc = at.pc,
+        .fp = at.fp,
+        .r = r,
+        .bytecode_read = at.bytecode_read,
+    });
+    assert(machine.written(cell));
+    assert(machine.get(cell).equal(set.k));
+}
+
+fn step_deref(machine: *Machine, at: *const Step, deref: Op.Deref) Failure!void {
+    const a1 = try machine.cell_at(at.fp, deref.o1);
+    const pointer = try machine.read(a1);
+    if (pointer.c1 != 0) return machine.fail(.{ .wild_pointer = .{ .value = pointer } });
+    const base = try machine.log(.{ .word = pointer.c0 }) orelse {
+        return machine.fail(.{ .wild_pointer = .{ .value = pointer } });
+    };
+    const a2 = try machine.cell_at(base, deref.o2);
+    const a3 = try machine.cell_at(at.fp, deref.o3);
+    switch (deref.mode) {
+        // `m[a2] = m[a3]`: carry a written side to the other (`put` checks it when both are), or
+        // link two unwritten sides until either is written. A range-check touch may leave both
+        // unwritten for good: only the validity of `a2` matters there.
+        .cell => if (machine.written(a2)) {
+            try machine.put(a3, machine.get(a2));
+        } else if (machine.written(a3)) {
+            try machine.put(a2, machine.get(a3));
+        } else {
+            try machine.link(a2, a3);
+        },
+        // The return target and the frame base are stored as addresses, which JUMP reads back.
+        .pc => {
+            try machine.note(@as(u64, at.pc) + 2);
+            try machine.put(a2, machine.power(at.pc + 2));
+        },
+        .fp => {
+            try machine.note(at.fp);
+            try machine.put(a2, machine.power(at.fp));
+        },
+    }
+    try machine.row_push(.deref, Drow{
+        .pc = at.pc,
+        .fp = at.fp,
+        .r1 = try machine.bump_access_count(a1),
+        .r2 = try machine.bump_access_count(a2),
+        .r3 = try machine.bump_access_count(a3),
+        .bytecode_read = at.bytecode_read,
+    });
+    assert(a1 < machine.used);
+    assert(a2 < machine.used);
+}
+
+/// The three cells are K-valued on every row, taken or not: the table commits one limb of each,
+/// and their memory flushes carry zeros above it. A guest branches on g-powers.
+fn step_jump(machine: *Machine, at: *const Step, jump: Op.Jump) Failure!Next {
+    const ac = try machine.cell_at(at.fp, jump.oc);
+    const ad = try machine.cell_at(at.fp, jump.od);
+    const af = try machine.cell_at(at.fp, jump.of);
+    const condition = try machine.in_k(.jump_condition, try machine.read(ac));
+    const target = try machine.in_k(.jump_target, try machine.read(ad));
+    const frame = try machine.in_k(.jump_fp, try machine.read(af));
+    try machine.row_push(.jump, Jrow{
+        .pc = at.pc,
+        .fp = at.fp,
+        .rc = try machine.bump_access_count(ac),
+        .rd = try machine.bump_access_count(ad),
+        .rf = try machine.bump_access_count(af),
+        .bytecode_read = at.bytecode_read,
+    });
+    if (condition.word == 0) return .{ .pc = at.pc + 1, .fp = at.fp };
+    const prog_count = machine.program.prog.len;
+    const pc = try machine.log_below(target, prog_count) orelse {
+        return machine.fail(.{ .not_a_g_power = .{ .what = .jump_target, .value = target } });
+    };
+    const fp = try machine.log(frame) orelse {
+        return machine.fail(.{ .not_a_g_power = .{ .what = .jump_fp, .value = frame } });
+    };
+    assert(pc < prog_count);
+    assert(fp < cells_max);
+    return .{ .pc = pc, .fp = fp };
+}
+
+/// The permutation of the cells read into the cells written. The Keccak reduction proves the
+/// output: the run computes it for the later reads.
+fn step_keccak(machine: *Machine, at: *const Step, keccak_op: *const Op.Keccak) Failure!void {
+    const op = tables.KeccakOp.of(keccak_op);
+    // Only the cells accessed need an address: the input and those `out` holds.
+    const written = state_cells + op.out_cells.cells();
+    var cells: [row_cells]u32 = @splat(0);
+    for (cells[0..written], 0..) |*cell, c| {
+        const parts = op.cell_parts(@intCast(c));
+        cell.* = try machine.cell_at(try machine.cell_at(at.fp, parts.offset), parts.step);
+    }
+    var input: [state_cells]E = undefined;
+    for (&input, cells[0..state_cells]) |*word, cell| word.* = try machine.read(cell);
+    var lanes = vm_keccak.state_of_cells(op.in_odd, &input);
+    keccak.keccak_f(&lanes);
+    const output = vm_keccak.cells_of_state(&lanes, op.out_odd);
+    for (cells[state_cells..written], output[0 .. written - state_cells]) |cell, word| {
+        try machine.put(cell, word);
+    }
+    // In flush order, so a cell two operands alias pairs each read with its own count. A cell
+    // not written keeps count 0.
+    var row: Krow = .{
+        .pc = at.pc,
+        .fp = at.fp,
+        .r = @splat(0),
+        .bytecode_read = at.bytecode_read,
+    };
+    for (row.r[0..written], cells[0..written]) |*count, cell| {
+        count.* = try machine.bump_access_count(cell);
+    }
+    try machine.row_push(.keccak, row);
+    assert(written > state_cells);
+    assert(written <= row_cells);
+}
+
+fn finish(target: *Execution, machine: *const Machine, cycles: u64) void {
+    const storage = machine.storage;
+    const prog_count = machine.program.prog.len;
+    var counts: u32 = machine.counts;
+    for (storage.bytecode_count[0..prog_count]) |count| counts = @max(counts, count);
+    const used: u64 = machine.used;
+    // The memory announced: the least power of two covering every cell the run touched.
+    const len = std.math.ceilPowerOfTwoAssert(u64, used);
+    assert(len <= storage.cells.len);
+    @memset(storage.cells[@intCast(used)..@intCast(len)], Cell.unwritten);
+    const kept = @min(machine.unconstrained_reads, storage.unconstrained_reads.len);
+    const rows = machine.rows;
+    target.* = .{
+        .mem = .{ .cells = storage.cells[0..@intCast(len)] },
+        .cycles = cycles,
+        .mem_used = used,
+        .unconstrained_reads = storage.unconstrained_reads[0..@intCast(kept)],
+        .unconstrained_reads_count = machine.unconstrained_reads,
+        .trace = .{
+            .xor = storage.xor[0..rows[0]],
+            .mul = storage.mul[0..rows[1]],
+            .set = storage.set[0..rows[2]],
+            .deref = storage.deref[0..rows[3]],
+            .jump = storage.jump[0..rows[4]],
+            .keccak = storage.keccak[0..rows[5]],
+            .bytecode_count = storage.bytecode_count[0..prog_count],
+            .counts = @as(u64, counts) + 1,
+        },
+        .links_peak = machine.links_peak,
+        .fault = .{ .pc = 0, .fault = .step_limit },
+    };
+    assert(target.rows()[0] == rows[0]);
+}
+
+// The hints.
+
+fn Payload(comptime kind: RHint.Kind) type {
+    comptime assert(@hasField(RHint, @tagName(kind)));
+    comptime assert(@typeInfo(@FieldType(RHint, @tagName(kind))) == .@"struct");
+    return @FieldType(RHint, @tagName(kind));
+}
+
+/// Apply a hint scheduled before an instruction at frame `fp`. Upstream: `apply_hint`.
+fn hint_apply(machine: *Machine, hint: *const RHint, fp: u32) Failure!void {
+    assert(fp < cells_max);
+    assert(machine.used >= 2);
+    switch (hint.*) {
+        .frame_address => |h| try machine.note(try machine.cell_at(fp, h.offset)),
+        // A fresh region: write its base `g^next_free` into the pointer cell, once, and reserve
+        // `size` cells.
+        .alloc => |h| try alloc(machine, try machine.cell_at(fp, h.ptr), h.size),
+        .alloc_dyn => |h| try hint_alloc_dyn(machine, fp, h),
+        .alloc_frames => |h| try hint_alloc_frames(machine, fp, h),
+        // Upstream prints the cell to stderr, which changes nothing.
+        .print => |h| _ = try machine.cell_at(fp, h.cell),
+        .witness_stack => |h| try hint_witness_stack(machine, fp, h),
+        .witness_heap => |h| try hint_witness_heap(machine, fp, h),
+        .log2_ceil => |h| try hint_log2_ceil(machine, fp, h),
+        .bit_decompose => |h| try hint_bit_decompose(machine, fp, h),
+        .bit_decompose_exp => |h| try hint_bit_decompose_exp(machine, fp, h),
+        .windows_exp => |h| try hint_windows_exp(machine, fp, h),
+        .digit_decompose_exp => |h| try hint_digit_decompose_exp(machine, fp, &h),
+        .field_limbs => |h| try hint_field_limbs(machine, fp, h),
+        .inverse => |h| {
+            const value = machine.get(try machine.cell_at(fp, h.value));
+            const dst = try machine.cell_at(fp, h.dst);
+            try machine.put(dst, if (value.equal(E.zero)) E.zero else value.invert());
+        },
+    }
+}
+
+/// A run-time size is carried in the exponent: the cell holds `g^k`, allocate `k` cells.
+fn hint_alloc_dyn(machine: *Machine, fp: u32, h: Payload(.alloc_dyn)) Failure!void {
+    const size = try machine.in_k(.heap_buf_size, machine.get(try machine.cell_at(fp, h.size)));
+    const cells = try machine.log(size) orelse {
+        return machine.fail(.{ .not_a_g_power = .{ .what = .heap_buf_size, .value = size } });
+    };
+    try alloc(machine, try machine.cell_at(fp, h.ptr), cells);
+    assert(cells < cells_max);
+    assert(machine.next_free >= cells);
+}
+
+fn hint_alloc_frames(machine: *Machine, fp: u32, h: Payload(.alloc_frames)) Failure!void {
+    const end = try machine.in_k(.loop_bound, machine.get(try machine.cell_at(fp, h.end)));
+    const span = end.multiply(h.start_inverse);
+    const frames = (if (span.word == 0) null else try machine.log(span)) orelse {
+        return machine.fail(.{ .not_a_g_power = .{ .what = .loop_bound, .value = span } });
+    };
+    const product = std.math.mul(u32, h.size, frames) catch return machine.fail(.out_of_memory);
+    const cells = std.math.add(u32, product, h.tail) catch return machine.fail(.out_of_memory);
+    try alloc(machine, try machine.cell_at(fp, h.ptr), cells);
+    assert(frames < cells_max);
+    assert(cells >= h.tail);
+}
+
+/// Stream `name`'s next entry, of `len` values. Upstream: `Stream::pop`.
+fn pop(machine: *Machine, name: u32, len: u32) Failure![]const E {
+    const stream_index = machine.storage.name_streams[name];
+    const text = machine.program.name(name);
+    if (stream_index == not_a_stream) {
+        return machine.fail(.{ .witness = .{ .problem = .missing, .name = text } });
+    }
+    const stream = &machine.witness[stream_index];
+    const next = machine.storage.stream_next[stream_index];
+    if (next >= stream.entry_ends.len) return machine.fail(.{ .witness = .{
+        .problem = .exhausted,
+        .name = text,
+        .entry = @as(u64, next) + 1,
+        .has = stream.entry_ends.len,
+    } });
+    const entry = stream.entry(next);
+    if (entry.len != len) return machine.fail(.{ .witness = .{
+        .problem = .length,
+        .name = text,
+        .entry = next,
+        .has = entry.len,
+        .len = len,
+    } });
+    machine.storage.stream_next[stream_index] = next + 1;
+    assert(std.mem.eql(u8, stream.name, text));
+    assert(entry.len == len);
+    return entry;
+}
+
+fn hint_witness_stack(machine: *Machine, fp: u32, h: Payload(.witness_stack)) Failure!void {
+    const base = try machine.run_at(.{ .base = fp, .offset = h.base, .len = h.len });
+    const entry = try pop(machine, h.name, h.len);
+    assert(entry.len == h.len);
+    for (entry, 0..) |value, k| try machine.put(base + @as(u32, @intCast(k)), value);
+    assert(base + h.len <= cells_max);
+}
+
+fn hint_witness_heap(machine: *Machine, fp: u32, h: Payload(.witness_heap)) Failure!void {
+    const pointer = try machine.cell_at(fp, h.ptr);
+    const heap = try heap_base(machine, pointer, .witness_heap_pointer);
+    const base = try machine.run_at(.{ .base = heap, .offset = h.lo, .len = h.len });
+    const entry = try pop(machine, h.name, h.len);
+    assert(entry.len == h.len);
+    for (entry, 0..) |value, k| try machine.put(base + @as(u32, @intCast(k)), value);
+    assert(base + h.len <= cells_max);
+}
+
+fn hint_log2_ceil(machine: *Machine, fp: u32, h: Payload(.log2_ceil)) Failure!void {
+    assert(h.nbits <= 128);
+    const base = try bits_base(machine, fp, h.bits, .{
+        .len = h.nbits,
+        .what = .log2_ceil_pointer,
+    });
+    var word: u128 = 0;
+    for (0..h.nbits) |j| {
+        const bit = !machine.get(base + @as(u32, @intCast(j))).equal(E.zero);
+        word |= @as(u128, @intFromBool(bit)) << @intCast(j);
+    }
+    const log: u32 = if (word <= 1) 0 else 128 - @as(u32, @clz(word - 1));
+    const dst = try machine.cell_at(fp, h.dst);
+    try machine.put(dst, E.from_k(primitives_field.g_pow(@max(log, h.floor))));
+    assert(log <= 128);
+}
+
+fn hint_bit_decompose(machine: *Machine, fp: u32, h: Payload(.bit_decompose)) Failure!void {
+    assert(h.nbits <= 128);
+    const value = primitives_field.to_u128(machine.get(try machine.cell_at(fp, h.value)));
+    const base = try bits_base(machine, fp, h.bits, .{
+        .len = h.nbits,
+        .what = .decompose_pointer,
+    });
+    for (0..h.nbits) |j| {
+        const bit: u64 = @intCast((value >> @intCast(j)) & 1);
+        try machine.put(base + @as(u32, @intCast(j)), .{ .c0 = bit, .c1 = 0 });
+    }
+    assert(base + h.nbits <= cells_max);
+}
+
+fn hint_bit_decompose_exp(machine: *Machine, fp: u32, h: Payload(.bit_decompose_exp)) Failure!void {
+    assert(h.nbits <= isa.dump.exponent_bits_max);
+    const what: What = .bits_exponent_value;
+    const x = try machine.in_k(what, machine.get(try machine.cell_at(fp, h.value)));
+    const n = hints_file.bounded_dlog(machine.gpow, x, h.nbits) orelse {
+        return machine.fail(.{ .not_a_g_power = .{ .what = what, .value = x } });
+    };
+    const base = try bits_base(machine, fp, h.bits, .{
+        .len = h.nbits,
+        .what = .bits_exponent_pointer,
+    });
+    for (0..h.nbits) |j| {
+        const bit: u64 = @intCast((n >> @intCast(j)) & 1);
+        try machine.put(base + @as(u32, @intCast(j)), .{ .c0 = bit, .c1 = 0 });
+    }
+    assert(n < @as(u128, 1) << 64);
+}
+
+fn hint_windows_exp(machine: *Machine, fp: u32, h: Payload(.windows_exp)) Failure!void {
+    assert(@as(u64, h.start) + @as(u64, h.width) * h.count <= 128);
+    assert(h.width <= 16);
+    const value = primitives_field.to_u128(machine.get(try machine.cell_at(fp, h.value)));
+    const base = try bits_base(machine, fp, h.dest, .{
+        .len = h.at +| h.count,
+        .what = .windows_pointer,
+    });
+    for (0..h.count) |i| {
+        var window: u64 = 0;
+        for (0..h.width) |j| {
+            const bit = (value >> @intCast(h.start + i * h.width + j)) & 1;
+            window |= @as(u64, @intCast(bit)) << @intCast(j);
+        }
+        const cell = base + h.at + @as(u32, @intCast(i));
+        try machine.put(cell, E.from_k(primitives_field.g_pow(window)));
+    }
+}
+
+fn hint_digit_decompose_exp(
+    machine: *Machine,
+    fp: u32,
+    h: *const Payload(.digit_decompose_exp),
+) Failure!void {
+    assert(h.digit_bits >= 1);
+    assert(h.digit_bits <= 16);
+    const value = machine.get(try machine.cell_at(fp, h.value));
+    const x = try machine.in_k(.digits_exponent_value, value);
+    const n = hints_file.bounded_dlog(machine.gpow, x, h.nbits) orelse return machine.fail(.{
+        .not_a_g_power = .{ .what = .digits_exponent_value, .value = x },
+    });
+    const start_digit: u64 = if (h.start_cell) |cell| start: {
+        const what: What = .digits_exponent_start;
+        const y = try machine.in_k(what, machine.get(try machine.cell_at(fp, cell)));
+        const s = hints_file.bounded_dlog(machine.gpow, y, 7) orelse {
+            return machine.fail(.{ .not_a_g_power = .{ .what = what, .value = y } });
+        };
+        break :start @intCast(s);
+    } else h.start;
+    const base = try bits_base(machine, fp, h.dst, .{
+        .len = h.ndigits,
+        .what = .digits_exponent_pointer,
+    });
+    const mask: u128 = (@as(u128, 1) << @intCast(h.digit_bits)) - 1;
+    for (0..h.ndigits) |j| {
+        const at = start_digit + @as(u64, h.digit_bits) * j;
+        const digit: u64 = if (at >= 128) 0 else @intCast((n >> @intCast(at)) & mask);
+        try machine.put(base + @as(u32, @intCast(j)), E.from_k(primitives_field.g_pow(digit)));
+    }
+}
+
+fn hint_field_limbs(machine: *Machine, fp: u32, h: Payload(.field_limbs)) Failure!void {
+    assert(h.len >= 1);
+    assert(h.len <= 2);
+    const value = machine.get(try machine.cell_at(fp, h.value));
+    const limbs = [2]u64{ value.c0, value.c1 };
+    const base = try machine.run_at(.{ .base = fp, .offset = h.base, .len = h.len });
+    for (limbs[0..h.len], 0..) |limb, j| {
+        try machine.put(base + @as(u32, @intCast(j)), .{ .c0 = limb, .c1 = 0 });
+    }
+}
