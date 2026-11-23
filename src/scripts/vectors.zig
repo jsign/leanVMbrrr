@@ -240,30 +240,44 @@ fn keep_cases(context: *const Context, comptime set: []const u8) !void {
 }
 
 /// Runs every exporter of `oracle/src/bin/`: `<name>.rs` writes `vectors/generated/<name>/`.
-/// The files named `bench_*` measure and write no vectors, so they are skipped.
+/// The files named `bench_*` measure and write no vectors, so they are skipped. They run in the
+/// order of their names, whatever order the directory lists them in: `zkdsl` reads what `vm`
+/// writes.
 fn run_exporters(context: *const Context) !void {
     const io = context.io;
     var bins = try Io.Dir.cwd().openDir(io, "oracle/src/bin", .{ .iterate = true });
     defer bins.close(io);
 
+    var names: [exporters_max][]const u8 = undefined;
     var exporters: u32 = 0;
     var iterator = bins.iterate();
     while (try iterator.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.name, ".rs")) continue;
         if (std.mem.startsWith(u8, entry.name, "bench_")) continue;
-        assert(exporters < exporters_max);
-
-        const name = entry.name[0 .. entry.name.len - ".rs".len];
+        if (exporters == exporters_max) {
+            std.process.fatal("more than {d} exporters", .{exporters_max});
+        }
+        names[exporters] = try context.arena.dupe(u8, entry.name[0 .. entry.name.len - ".rs".len]);
+        exporters += 1;
+    }
+    assert(exporters > 0);
+    std.mem.sort([]const u8, names[0..exporters], {}, name_less_than);
+    for (names[0..exporters]) |name| {
         const target = try std.fs.path.join(context.arena, &.{
             "..", build_options.vectors_path, "generated", name,
         });
         try run(context, .{ .path = "oracle" }, &.{
             "cargo", "run", "--release", "--quiet", "--bin", name, "--", target,
         });
-        exporters += 1;
     }
-    assert(exporters > 0);
+    assert(exporters <= exporters_max);
+}
+
+fn name_less_than(_: void, a: []const u8, b: []const u8) bool {
+    assert(a.len > 0);
+    assert(b.len > 0);
+    return std.mem.lessThan(u8, a, b);
 }
 
 fn write_manifest(context: *const Context) !void {
