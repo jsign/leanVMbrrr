@@ -5480,6 +5480,36 @@
         .sha256 = "697091646cecd8765242477c53fdcce5298515d3fcc5d80078a3f67345dba82d",
     },
     .{
+        .path = "generated/workloads/recursion16/inputs.bin",
+        .bytes = 4752228,
+        .sha256 = "ef972163ec2cfc64c6871eaf261188db926f7a4f7e145d3e07fa95a93a551760",
+    },
+    .{
+        .path = "generated/workloads/recursion16/output.bin",
+        .bytes = 1744337,
+        .sha256 = "8446f5d5ea4b2ff5c7c2047ecbca57b12cc435fc3a588b4669124d1edc45302d",
+    },
+    .{
+        .path = "generated/workloads/recursion16/proof.wire",
+        .bytes = 310336,
+        .sha256 = "a5f2158411e7f51a3fed2526ad43c210d7aacb676c19566037777f93c62a03a6",
+    },
+    .{
+        .path = "generated/workloads/recursion16/public_input.bin",
+        .bytes = 32,
+        .sha256 = "afdf8f52de97c85709a8142baa99cd21660b362c21de3c45d4f9202c8f39f94e",
+    },
+    .{
+        .path = "generated/workloads/recursion16/run.bin",
+        .bytes = 76,
+        .sha256 = "c53aff401ae9388b172641e769ef4d5f63a4f2139f41dfc6a217db6056e84cc2",
+    },
+    .{
+        .path = "generated/workloads/recursion16/streams.bin",
+        .bytes = 10438672,
+        .sha256 = "ca78477afcdaef19baf7cf79a2c1339cdf9375865bf87bdbb39162f705dcd6a6",
+    },
+    .{
         .path = "generated/workloads/recursion2/inputs.bin",
         .bytes = 593966,
         .sha256 = "3d8afd45ae2763902f803e0c537136cc73a2f53de70ddb604b85ef8fbf82997d",

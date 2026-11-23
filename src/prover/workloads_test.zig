@@ -1,4 +1,4 @@
-//! `prove` on the five benchmark workloads, the aggregation guest on what upstream's benchmark
+//! `prove` on the six benchmark workloads, the aggregation guest on what upstream's benchmark
 //! aggregates and the Fibonacci program, driven by the programs, witness streams and public
 //! inputs `oracle/src/bin/workloads.rs` recorded. Each proof must be upstream's `proof.wire` byte
 //! for byte, with the statistics of upstream's run, and the verifier must accept it.

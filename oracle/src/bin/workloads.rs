@@ -1,4 +1,4 @@
-//! The five benchmark workloads, as programs, witnesses and proofs: what our prover is measured
+//! The six benchmark workloads, as programs, witnesses and proofs: what our prover is measured
 //! on, without going through the aggregation.
 //!
 //!     cargo run --release --bin workloads -- <output directory> [name]
@@ -7,7 +7,7 @@
 //! benchmark builds (`bench/src/benchmark.rs`), on a prover that records what it is asked to prove
 //! before it proves it with upstream's stable tree. Fibonacci compiles the program
 //! `bench/src/fibonacci.rs` builds. A run proves what the benchmark measures: the leaf for the
-//! aggregation workloads, the node over two leaves for `recursion2`.
+//! aggregation workloads, the node over its leaves for `recursion2` and `recursion16`.
 //!
 //! The formats are `src/bin/vm.rs`'s. Every number is little-endian.
 //!
@@ -27,8 +27,8 @@
 //! - `<name>/output.bin`, for the aggregation workloads: what that `aggregate` returned, the
 //!   claims' `to_bytes` then the `AggregateProof`'s `to_bytes`, each after its length (`u32`).
 //!
-//! `[name]` writes one workload: `xmss1400`, `sphincs500`, `blobs32`, `recursion2` or
-//! `fibonacci2m`.
+//! `[name]` writes one workload: `xmss1400`, `sphincs500`, `blobs32`, `recursion2`,
+//! `recursion16` or `fibonacci2m`.
 
 // The writers of `program.bin`, `streams.bin` and `public_input.bin`.
 #[path = "../dump.rs"]
@@ -54,7 +54,7 @@ struct Recorded {
     proof: Vec<u8>,
 }
 
-/// Every call, in order. A workload keeps the last: the leaves of `recursion2` come first.
+/// Every call, in order. A workload keeps the last: the leaves of a recursion come first.
 static RECORDED: Mutex<Vec<Recorded>> = Mutex::new(Vec::new());
 
 /// The inputs of the last `aggregate` a workload ran.
@@ -209,13 +209,13 @@ fn leaf(n_xmss: usize, n_sphincs: usize, n_blobs: usize, seed: u64, log_inv_rate
     (claims, proof)
 }
 
-/// The node of `run_recursion` over two leaves of 1,400 leanXMSS signatures at rate 2, as
+/// The node of `run_recursion` over `n` leaves of 1,400 leanXMSS signatures at rate 2, as
 /// `write_leaves` builds them (`bench/src/benchmark.rs`, lines 237 to 267): leaf `k` takes signers
-/// `1400 k..1400 (k + 1)` and the blobs of seed `k`, none here.
-fn recursion2() {
-    let all = signers_cache::get_signers::<Recording>(2 * 1400);
+/// `1400 k..1400 (k + 1)` and the blobs of seed `k`, none here. The node is at rate 1.
+fn recursion(n: usize) {
+    let all = signers_cache::get_signers::<Recording>(n * 1400);
     let mut children = Vec::new();
-    for k in 0..2 {
+    for k in 0..n {
         let signers = all[k * 1400..(k + 1) * 1400].to_vec();
         let blobs = blobs(0, k as u64);
         children.push(aggregate_recorded(&[], signers, vec![], &blobs, 2));
@@ -311,11 +311,12 @@ fn main() {
         }
     };
     Recording::init();
-    let workloads: [(&str, fn()); 5] = [
+    let workloads: [(&str, fn()); 6] = [
         ("xmss1400", || drop(leaf(1400, 0, 0, 0, 2))),
         ("sphincs500", || drop(leaf(0, 500, 0, 0, 1))),
         ("blobs32", || drop(leaf(0, 0, 32, 0, 1))),
-        ("recursion2", recursion2),
+        ("recursion2", || recursion(2)),
+        ("recursion16", || recursion(16)),
         ("fibonacci2m", fibonacci2m),
     ];
     for (name, run) in workloads {

@@ -1,4 +1,4 @@
-//! The interpreter on the five benchmark workloads: the aggregation guest
+//! The interpreter on the six benchmark workloads: the aggregation guest
 //! on what upstream's benchmark aggregates, and the Fibonacci program. `oracle/src/bin/
 //! workloads.rs` recorded each program, witness and public input as upstream's aggregation asked
 //! its prover to prove them, and the run's statistics and proof.
@@ -19,8 +19,10 @@ const vm = @import("vm.zig");
 const assert = stdx.assert;
 const E = field.E;
 
-const limits = &vm.Limits.workloads;
-const workloads = [_][]const u8{ "xmss1400", "sphincs500", "blobs32", "recursion2", "fibonacci2m" };
+const limits = &vm.Limits.benchmarks;
+const workloads = [_][]const u8{
+    "xmss1400", "sphincs500", "blobs32", "recursion2", "recursion16", "fibonacci2m",
+};
 /// The streams' values and entries: `blobs32`'s, the largest, hold about 525,000 values.
 const stream_values_max = 1 << 20;
 const stream_entries_max = 1 << 20;

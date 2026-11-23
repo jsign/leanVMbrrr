@@ -1,4 +1,4 @@
-//! The prover on one of upstream's five benchmark workloads, measured as upstream's benchmark
+//! The prover on one of upstream's six benchmark workloads, measured as upstream's benchmark
 //! measures its own:
 //!
 //!     zig build bench:prove -- <workload> [--threads n] [--repeat k] [--cooldown s]
@@ -49,7 +49,7 @@ const mib: f64 = 1 << 20;
 
 const usage =
     \\usage: zig build bench:prove -- <workload> [--threads n] [--repeat k] [--cooldown s]
-    \\  workload: xmss1400, sphincs500, blobs32, recursion2 or fibonacci2m
+    \\  workload: xmss1400, sphincs500, blobs32, recursion2, recursion16 or fibonacci2m
     \\  --threads: workers, 0 for one per physical core (default 0)
     \\  --repeat: measured passes after the warm-up, 1 to 64 (default 1)
     \\  --cooldown: idle seconds before each measured pass (default 2)
@@ -70,6 +70,8 @@ const shapes = [names_count]Shape{
     .{ .title = "\naggregation, 32 blobs", .blobs = 32 },
     .{ .title = "\nrecursion 2\u{2192}1, over leaves of 1,400 leanXMSS signatures, " ++
         "leaf rate = 1/4, recursion rate = 1/2" },
+    .{ .title = "\nrecursion 16\u{2192}1, over leaves of 1,400 leanXMSS signatures, " ++
+        "leaf rate = 1/4, recursion rate = 1/2" },
     .{ .title = "Fibonacci (in the exponent, i.e. modulo 2^64 - 1), N = 2,000,000" },
 };
 
@@ -78,38 +80,41 @@ const blob_bytes = 128 * 1024;
 
 /// Upstream's stages, in milliseconds, from the tracing tree of its last pass on the reference
 /// machine. A row per stage in `Stage` order, a column per workload in `Name` order.
+/// `docs/baseline.md` predates `recursion16`, so its column is `not_measured`.
 const Baseline = struct {
     label: []const u8,
     milliseconds: [stages_count][names_count]u32,
 };
 
+const not_measured = 0;
+
 const baselines = [_]Baseline{
     .{ .label = "experimental, all", .milliseconds = .{
-        .{ 105, 134, 106, 27, 46 },
-        .{ 65, 95, 96, 13, 34 },
-        .{ 793, 669, 817, 130, 294 },
-        .{ 346, 572, 584, 109, 300 },
-        .{ 104, 205, 274, 31, 128 },
-        .{ 1290, 1100, 370, 85, 11 },
-        .{ 685, 909, 1040, 160, 358 },
+        .{ 105, 134, 106, 27, not_measured, 46 },
+        .{ 65, 95, 96, 13, not_measured, 34 },
+        .{ 793, 669, 817, 130, not_measured, 294 },
+        .{ 346, 572, 584, 109, not_measured, 300 },
+        .{ 104, 205, 274, 31, not_measured, 128 },
+        .{ 1290, 1100, 370, 85, not_measured, 11 },
+        .{ 685, 909, 1040, 160, not_measured, 358 },
     } },
     .{ .label = "experimental, 1", .milliseconds = .{
-        .{ 679, 540, 346, 33, 45 },
-        .{ 188, 242, 142, 24, 46 },
-        .{ 4760, 4170, 4190, 621, 1940 },
-        .{ 1400, 2440, 2120, 439, 1260 },
-        .{ 220, 411, 475, 63, 230 },
-        .{ 6980, 6900, 1900, 378, 12 },
-        .{ 3970, 4810, 4670, 635, 1880 },
+        .{ 679, 540, 346, 33, not_measured, 45 },
+        .{ 188, 242, 142, 24, not_measured, 46 },
+        .{ 4760, 4170, 4190, 621, not_measured, 1940 },
+        .{ 1400, 2440, 2120, 439, not_measured, 1260 },
+        .{ 220, 411, 475, 63, not_measured, 230 },
+        .{ 6980, 6900, 1900, 378, not_measured, 12 },
+        .{ 3970, 4810, 4670, 635, not_measured, 1880 },
     } },
     .{ .label = "stable, all", .milliseconds = .{
-        .{ 202, 279, 166, 33, 91 },
-        .{ 199, 203, 192, 29, 82 },
-        .{ 1620, 1520, 1540, 209, 614 },
-        .{ 431, 860, 825, 158, 400 },
-        .{ 215, 329, 371, 40, 133 },
-        .{ 6840, 7160, 2110, 454, 67 },
-        .{ 1170, 1590, 1660, 229, 686 },
+        .{ 202, 279, 166, 33, not_measured, 91 },
+        .{ 199, 203, 192, 29, not_measured, 82 },
+        .{ 1620, 1520, 1540, 209, not_measured, 614 },
+        .{ 431, 860, 825, 158, not_measured, 400 },
+        .{ 215, 329, 371, 40, not_measured, 133 },
+        .{ 6840, 7160, 2110, 454, not_measured, 67 },
+        .{ 1170, 1590, 1660, 229, not_measured, 686 },
     } },
 };
 
@@ -293,7 +298,7 @@ fn write_report(bench: *const Bench) !void {
     const shape = &shapes[@backingInt(workload.name)];
     const prove_time = Timing.of(bench.prove_samples[0..bench.arguments.repeat]);
     const verify_time = Timing.of(bench.verify_samples[0..bench.arguments.repeat]);
-    if (workload.name == .recursion2) {
+    if (workload.name == .recursion2 or workload.name == .recursion16) {
         try writer.writeAll("aggregation bytecode: ");
         try write_integer(writer, workload.code_count);
         try writer.print(" instructions (2^{d} padded)\n", .{
@@ -380,14 +385,14 @@ fn write_stages(bench: *const Bench) !void {
         });
         for (baselines, &totals) |baseline, *total| {
             const upstream = baseline.milliseconds[index][column];
-            try writer.print("  {d: >17}", .{upstream});
+            try write_baseline(writer, upstream);
             total.* += upstream;
         }
         const peak: f64 = @floatFromInt(proved.arena_peaks[index]);
         try writer.print("   {d: >15.3}\n", .{peak / gib});
     }
     try writer.print("  {s: <28}: {d: >8}", .{ "sum", proved.times.total() / std.time.ns_per_ms });
-    for (totals) |total| try writer.print("  {d: >17}", .{total});
+    for (totals) |total| try write_baseline(writer, total);
     const peak: f64 = @floatFromInt(proved.arena_peak_bytes);
     const bound: f64 = @floatFromInt(proved.arena_bound_bytes);
     try writer.print("   {d: >15.3}\n  the arena's peak bound, GiB : {d:.3}\n", .{
@@ -396,6 +401,16 @@ fn write_stages(bench: *const Bench) !void {
     });
     assert(proved.arena_peak_bytes <= proved.arena_bound_bytes);
     assert(column < names_count);
+}
+
+/// One of upstream's stage times, a dash where `docs/baseline.md` has none.
+fn write_baseline(writer: *Io.Writer, milliseconds: u64) !void {
+    assert(milliseconds < std.time.ms_per_hour);
+    if (milliseconds == not_measured) {
+        try writer.print("  {s: >17}", .{"-"});
+    } else {
+        try writer.print("  {d: >17}", .{milliseconds});
+    }
 }
 
 /// One line of per-table counts and shares, largest first, then the memory, bytecode and

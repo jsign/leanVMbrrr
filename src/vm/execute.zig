@@ -297,6 +297,16 @@ pub const Limits = struct {
         .powers_log = 23,
     };
 
+    /// The benchmarks: `workloads`, and `recursion16`, whose node over sixteen children runs
+    /// 3,263,744 cycles over 5,173,847 cells, so a memory of `2^23`. The sidecar keeps
+    /// `workloads`, because it takes the memory of its largest statement at startup.
+    pub const benchmarks: Limits = limits: {
+        var result = workloads;
+        result.cells_log = 23;
+        result.powers_log = 24;
+        break :limits result;
+    };
+
     fn check(limits: *const Limits) void {
         assert(@as(u64, 1) << @intCast(limits.cells_log) <= cells_max);
         assert(limits.steps <= steps_max);

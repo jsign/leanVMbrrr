@@ -1,10 +1,10 @@
-//! Upstream's five benchmark workloads, loaded for the prover: the program, the
+//! Upstream's six benchmark workloads, loaded for the prover: the program, the
 //! witness streams, the public input and the rate `oracle/src/bin/workloads.rs` recorded, the
 //! statistics of upstream's run, and upstream's `proof.wire`. `bench/prove.zig` measures with it,
 //! and `prover/workloads_test.zig` requires upstream's bytes with it.
 //!
 //! Every buffer a proof needs but the arena is taken once, by `init`, sized from
-//! `vm.Limits.workloads` and the protocol's bounds, and `load` reuses them from one workload to
+//! `vm.Limits.benchmarks` and the protocol's bounds, and `load` reuses them from one workload to
 //! the next. The arena's size follows from the run's layout, which `arena_bytes` finds by running
 //! the program once.
 //!
@@ -28,7 +28,7 @@ const K = field.K;
 const Proof = verifier.Proof;
 const Proved = prove_file.Proved;
 
-pub const limits = &vm.Limits.workloads;
+pub const limits = &vm.Limits.benchmarks;
 
 /// The benchmark workloads.
 pub const Name = enum(u8) {
@@ -36,6 +36,7 @@ pub const Name = enum(u8) {
     sphincs500,
     blobs32,
     recursion2,
+    recursion16,
     fibonacci2m,
 
     /// The directory under `vectors/generated/workloads` of the program it runs: the
@@ -68,7 +69,7 @@ pub const encoded_bytes_max: u64 = 4 + @as(u64, verifier.stream_scalars_max) * @
         (4 + constants.leaf_words_max * @sizeOf(K) + constants.height_max * 32));
 
 comptime {
-    assert(names_count == 5);
+    assert(names_count == 6);
     assert(encoded_bytes_max < 1 << 23);
 }
 
