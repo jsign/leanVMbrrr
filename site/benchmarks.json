@@ -1,7 +1,7 @@
 {
-  "commit": "6008a6651ecba9c0f84790d69031aef8d3449ef3",
+  "commit": "a69dcf2504bd30c41cd8992e3997f5d1b9d8417e",
   "dirty": false,
-  "upstream_commit": "fdb317982286422300def1519931e090a5a3d32b",
+  "upstream_commit": "68b4844b5e35571670eccc33059ba85110ba8289",
   "date": "2026-11-23",
   "passes": 3,
   "cooldown_seconds": 2,
@@ -13,44 +13,44 @@
     "simd": "AVX2"
   },
   "proof_kib": {
-    "aggregation": 202.5,
-    "recursion": 303.4
+    "aggregation": 203.2,
+    "recursion": 301
   },
   "results": {
     "aggregation": {
       "4": {
         "upstream": {
-          "time": 4.804,
-          "interval_percent": 3.3,
-          "ram": 3.04
+          "time": 4.695,
+          "interval_percent": 0.4,
+          "ram": 3.042
         },
         "ours": {
-          "time": 4.386,
-          "interval_percent": 0.7,
+          "time": 4.392,
+          "interval_percent": 0.2,
           "ram": 2.054
         }
       },
       "8": {
         "upstream": {
-          "time": 2.846,
-          "interval_percent": 8.8,
-          "ram": 3.099
+          "time": 2.938,
+          "interval_percent": 14.2,
+          "ram": 3.105
         },
         "ours": {
-          "time": 2.62,
-          "interval_percent": 1.6,
+          "time": 2.551,
+          "interval_percent": 1.2,
           "ram": 2.057
         }
       },
       "full": {
         "upstream": {
-          "time": 2.934,
-          "interval_percent": 8.5,
-          "ram": 3.103
+          "time": 2.753,
+          "interval_percent": 10.1,
+          "ram": 3.105
         },
         "ours": {
-          "time": 2.59,
-          "interval_percent": 1.1,
+          "time": 2.538,
+          "interval_percent": 0.1,
           "ram": 2.057
         }
       }
@@ -58,37 +58,37 @@
     "recursion": {
       "4": {
         "upstream": {
-          "time": 4.91,
-          "interval_percent": 0.8,
-          "ram": 3.104
+          "time": 4.656,
+          "interval_percent": 0.1,
+          "ram": 3.098
         },
         "ours": {
-          "time": 4.613,
-          "interval_percent": 0.8,
+          "time": 4.348,
+          "interval_percent": 0.4,
           "ram": 3.811
         }
       },
       "8": {
         "upstream": {
-          "time": 3.168,
-          "interval_percent": 8.7,
-          "ram": 3.122
+          "time": 3.097,
+          "interval_percent": 2.8,
+          "ram": 3.12
         },
         "ours": {
-          "time": 2.857,
-          "interval_percent": 1.4,
+          "time": 2.692,
+          "interval_percent": 0.3,
           "ram": 3.812
         }
       },
       "full": {
         "upstream": {
-          "time": 3.176,
-          "interval_percent": 1.9,
-          "ram": 3.124
+          "time": 2.991,
+          "interval_percent": 4.6,
+          "ram": 3.125
         },
         "ours": {
-          "time": 2.901,
-          "interval_percent": 4.9,
+          "time": 2.705,
+          "interval_percent": 0.5,
           "ram": 3.812
         }
       }
