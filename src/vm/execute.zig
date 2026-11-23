@@ -1,12 +1,15 @@
 //! The write-once interpreter: run the program, with its hints, to the final memory image and the
 //! per-opcode `Trace`.
 //!
-//! Upstream: `crates/stable_prover/lean_vm_core/src/cpu/execute.rs`.
+//! Upstream: `crates/stable_prover/lean_vm_core/src/cpu/execute.rs`. An access advances its cell's
+//! count as it reads or writes it, as the experimental tree's `walk` does
+//! (`crates/experimental_prover/lean_vm_core/src/cpu/execute.rs`), in the same order as the
+//! stable tree's bumps after the step.
 //!
 //! Upstream grows its memory a page of `2^16` cells at a time, and its rows in vectors. Here the
 //! cells, the rows and the hints' state live in a `Storage` the caller sizes from `Limits`, and a
 //! run that needs more fails with `Fault.limit`, which is no fault of the program's. The cells
-//! past the ones a run touched are cleared as the run reaches them, so storage is reused from one
+//! past the ones a run touched are cleared a chunk ahead of the run, so storage is reused from one
 //! run to the next without a pass over all of it. What upstream computes is computed here in the
 //! same order, so the image, the rows and the first fault are upstream's.
 //!
@@ -84,6 +87,17 @@ pub const Cell = extern struct {
         assert(state_new != .unwritten);
         cell.meta = (cell.meta & ~@as(u32, 3)) | @backingInt(state_new);
         assert(cell.state() == state_new);
+    }
+
+    /// The write state, as the step loop reads it on every access: without `state`'s checks,
+    /// which the cell's other readers make.
+    inline fn state_unchecked(cell: *const Cell) CellState {
+        return @fromBackingInt(@as(u2, @truncate(cell.meta)));
+    }
+
+    /// `state_set(.written)`, as the step loop makes it on every write.
+    inline fn written_set(cell: *Cell) void {
+        cell.meta = (cell.meta & ~@as(u32, 3)) | @backingInt(CellState.written);
     }
 
     fn link_head(cell: *const Cell) u32 {
@@ -453,15 +467,31 @@ pub const Failure = error{Fault};
 
 const not_a_stream = std.math.maxInt(u32);
 
+/// The cells a run clears at once, ahead of the cells it covers, so that a run that covers one
+/// new cell a step, as Fibonacci's does, does not clear them one at a time.
+const cells_cleared_ahead = 1 << 12;
+
+/// An instruction's access of a cell: the word it holds, and the cell's access count before the
+/// access, which the access advances.
+const Access = struct { word: E, count: u32 };
+
 /// The machine while it runs: the memory, the hints' state and the rows. Upstream keeps these in
 /// `Mem` and `Advice`, and the rows in the locals of `execute`.
+///
+/// The memory's accessors run several times a step, so they check only what an operand can
+/// break. A cell's own invariants are checked where the run is read back (`Memory`), and by
+/// the cold paths: a link, a conflict, a cell covered for the first time.
 const Machine = struct {
     program: *const CompiledProgram,
     witness: []const Stream,
     storage: *Storage,
+    /// `storage.cells`, which every access reads.
+    cells: []Cell,
     gpow: *GPow,
     /// One past the highest cell accessed or reserved.
     used: u32,
+    /// The cells below it are covered or clear. Above it they hold whatever the last run left.
+    cleared: u32,
     /// The highest access count any cell reached.
     counts: u32,
     /// The next cell an allocation hands out. Upstream: `Advice::next_free`.
@@ -485,12 +515,12 @@ const Machine = struct {
 
     // The address space.
 
-    /// The cell `base + offset`, if it lies in the address space. Upstream: `cell_at`.
-    fn cell_at(machine: *Machine, base: u32, offset: u32) Failure!u32 {
-        const result = try machine.run_at(.{ .base = base, .offset = offset, .len = 1 });
-        assert(result >= base);
-        assert(result < cells_max);
-        return result;
+    /// The cell `base + offset`, if it lies in the address space: `run_at` of one cell.
+    /// Upstream: `cell_at`.
+    inline fn cell_at(machine: *Machine, base: u32, offset: u32) Failure!u32 {
+        const result = @as(u64, base) + offset;
+        if (result >= cells_max) return machine.fail(.out_of_memory);
+        return @intCast(result);
     }
 
     /// The first of the `len` cells from `base + offset`, if they lie in the address space.
@@ -505,62 +535,94 @@ const Machine = struct {
 
     // The memory. Upstream: `Mem`.
 
-    /// Cover cell `index`, clearing the cells it newly covers. Upstream: `ensure`.
-    fn ensure(machine: *Machine, index: u32) Failure!void {
+    /// Cover cell `index`. Upstream: `ensure`.
+    inline fn ensure(machine: *Machine, index: u32) Failure!void {
         if (index < machine.used) return;
-        if (index >= machine.storage.cells.len) return machine.fail(.{ .limit = .cells });
-        @memset(machine.storage.cells[machine.used .. index + 1], Cell.unwritten);
+        if (index < machine.cleared) {
+            machine.used = index + 1;
+            return;
+        }
+        return machine.cover(index);
+    }
+
+    /// `ensure` past the cells cleared: clear the cells up to `index`, and a chunk more.
+    fn cover(machine: *Machine, index: u32) Failure!void {
+        assert(index >= machine.cleared);
+        assert(machine.used <= machine.cleared);
+        if (index >= machine.cells.len) return machine.fail(.{ .limit = .cells });
+        const ahead = @as(u64, machine.cleared) + cells_cleared_ahead;
+        const end: u32 = @intCast(@min(machine.cells.len, @max(index + 1, ahead)));
+        @memset(machine.cells[machine.cleared..end], Cell.unwritten);
+        machine.cleared = end;
         machine.used = index + 1;
-        assert(machine.used <= machine.storage.cells.len);
-        assert(machine.storage.cells[index].meta == 0);
+        assert(machine.used <= machine.cleared);
+        assert(machine.cells[index].meta == 0);
     }
 
     /// Cell `index`, covered. Upstream: `at`.
-    fn at(machine: *Machine, index: u32) Failure!*Cell {
+    inline fn at(machine: *Machine, index: u32) Failure!*Cell {
         try machine.ensure(index);
-        assert(index < machine.used);
-        assert(machine.used <= machine.storage.cells.len);
-        return &machine.storage.cells[index];
+        return &machine.cells[index];
     }
 
-    fn written(machine: *const Machine, index: u32) bool {
-        assert(machine.used <= machine.storage.cells.len);
+    inline fn written(machine: *const Machine, index: u32) bool {
         if (index >= machine.used) return false;
-        assert(index < machine.storage.cells.len);
-        return machine.storage.cells[index].state() == .written;
+        return machine.cells[index].state_unchecked() == .written;
     }
 
     /// A hint's read, which writes nothing: what a hint computes is advice the instructions go on
     /// to check. Upstream: `get`.
     fn get(machine: *const Machine, index: u32) E {
-        assert(machine.used <= machine.storage.cells.len);
         if (index >= machine.used) return E.zero;
-        const cell = &machine.storage.cells[index];
+        const cell = &machine.cells[index];
         assert(cell.state() == .written or cell.word.equal(E.zero));
         return cell.word;
     }
 
-    /// An instruction's read. An unwritten cell reads as zero, which is then written there: the
-    /// row is filled from the final image, which has to agree. Upstream: `read`.
-    fn read(machine: *Machine, index: u32) Failure!E {
+    /// An instruction's read: the word, and the access count, which it advances. An unwritten
+    /// cell reads as zero, which is then written there: the row is filled from the final image,
+    /// which has to agree. Upstream: experimental's `read`.
+    inline fn read(machine: *Machine, index: u32) Failure!Access {
         const cell = try machine.at(index);
-        const word = cell.word;
-        if (cell.state() != .written) {
-            cell.state_set(.written);
-            const kept = machine.storage.unconstrained_reads;
-            if (machine.unconstrained_reads < kept.len) {
-                kept[@intCast(machine.unconstrained_reads)] = index;
-            }
-            machine.unconstrained_reads += 1;
+        const result: Access = .{ .word = cell.word, .count = cell.count };
+        if (cell.state_unchecked() != .written) machine.read_unwritten(index);
+        cell.count = result.count + 1;
+        machine.counts = @max(machine.counts, cell.count);
+        return result;
+    }
+
+    /// A read of a cell nothing wrote, which the program left unconstrained.
+    fn read_unwritten(machine: *Machine, index: u32) void {
+        @branchHint(.cold);
+        const cell = &machine.cells[index];
+        assert(index < machine.used);
+        // An unwritten or a linked cell holds zero.
+        assert(cell.word.equal(E.zero));
+        cell.state_set(.written);
+        const kept = machine.storage.unconstrained_reads;
+        if (machine.unconstrained_reads < kept.len) {
+            kept[@intCast(machine.unconstrained_reads)] = index;
         }
-        assert(cell.state() == .written);
-        assert(cell.word.equal(word));
-        return word;
+        machine.unconstrained_reads += 1;
     }
 
     /// Write-once store, carried to every cell linked to this one. Upstream: `put`.
-    fn put(machine: *Machine, index: u32, value: E) Failure!void {
-        if (!try machine.store(index, value)) return;
+    inline fn put(machine: *Machine, index: u32, value: E) Failure!void {
+        if (try machine.store(index, value)) try machine.spread(index, value);
+    }
+
+    /// An instruction's write: `put`, then the access count, which it advances. Upstream:
+    /// experimental's `put_counted`.
+    inline fn put_counted(machine: *Machine, index: u32, value: E) Failure!u32 {
+        try machine.put(index, value);
+        return machine.bump_access_count(index);
+    }
+
+    /// The rest of a `put` to a linked cell: the store, carried to every cell linked to it.
+    /// Upstream: `put`.
+    fn spread(machine: *Machine, index: u32, value: E) Failure!void {
+        @branchHint(.unlikely);
+        assert(machine.written(index));
         const stack = machine.storage.link_stack;
         stack[0] = index;
         var top: u64 = 1;
@@ -568,7 +630,7 @@ const Machine = struct {
         while (top > 0) {
             assert(top <= machine.links_live + 1);
             top -= 1;
-            const cell = &machine.storage.cells[stack[@intCast(top)]];
+            const cell = &machine.cells[stack[@intCast(top)]];
             var node = cell.link_head();
             cell.link_head_set(0);
             while (node != 0) {
@@ -587,22 +649,30 @@ const Machine = struct {
     }
 
     /// `put` on one cell: whether it was linked. Upstream: `store`.
-    fn store(machine: *Machine, index: u32, value: E) Failure!bool {
+    inline fn store(machine: *Machine, index: u32, value: E) Failure!bool {
         const cell = try machine.at(index);
-        const state = cell.state();
-        if (state == .written and !cell.word.equal(value)) {
-            return machine.fail(.{ .conflict = .{
-                .cell = index,
-                .had = cell.word,
-                .new = value,
-                .hint = null,
-            } });
+        const state = cell.state_unchecked();
+        if (state == .written) {
+            if (!cell.word.equal(value)) return machine.conflict(index, value);
+            return false;
         }
         cell.word = value;
-        cell.state_set(.written);
-        assert(cell.word.equal(value));
-        assert(cell.state() == .written);
+        cell.written_set();
         return state == .linked;
+    }
+
+    /// A second value for a written cell.
+    fn conflict(machine: *Machine, index: u32, value: E) Failure {
+        @branchHint(.cold);
+        const cell = &machine.cells[index];
+        assert(cell.state() == .written);
+        assert(!cell.word.equal(value));
+        return machine.fail(.{ .conflict = .{
+            .cell = index,
+            .had = cell.word,
+            .new = value,
+            .hint = null,
+        } });
     }
 
     /// Upstream: `link`.
@@ -653,13 +723,11 @@ const Machine = struct {
 
     /// Read the running access count and advance it: the column's `* g`, on the exponent.
     /// Upstream: `bump_access_count`.
-    fn bump_access_count(machine: *Machine, index: u32) Failure!u32 {
+    inline fn bump_access_count(machine: *Machine, index: u32) Failure!u32 {
         const cell = try machine.at(index);
         const count = cell.count;
         cell.count = count + 1;
         machine.counts = @max(machine.counts, count + 1);
-        assert(cell.count > count);
-        assert(machine.counts >= cell.count);
         return count;
     }
 
@@ -788,8 +856,10 @@ pub fn execute(target: *Execution, options: *const Options) Failure!void {
         .program = program,
         .witness = options.witness,
         .storage = storage,
+        .cells = storage.cells,
         .gpow = options.gpow,
         .used = 0,
+        .cleared = 0,
         .counts = 0,
         .next_free = program.main_frame,
         .links_free = 0,
@@ -857,9 +927,13 @@ fn streams_resolve(machine: *Machine) Failure!void {
 /// The loop: one instruction a step, until the final state or a fault. The step limit bounds it.
 fn run(machine: *Machine, cycles: *u64) Failure!void {
     const prog = machine.program.prog;
+    const hint_starts = machine.program.hint_starts;
+    const bytecode_count = machine.storage.bytecode_count;
     const ending_pc: u32 = @intCast(prog.len - 1);
     const steps_limit = machine.storage.limits.steps;
     assert(steps_limit <= steps_max);
+    assert(hint_starts.len == prog.len + 1);
+    assert(bytecode_count.len >= prog.len);
     var at: Step = .{ .pc = 0, .fp = 0, .bytecode_read = 0 };
     var steps: u64 = 0;
     while (true) : (steps += 1) {
@@ -875,24 +949,32 @@ fn run(machine: *Machine, cycles: *u64) Failure!void {
             if (steps_limit == steps_max) return machine.fail(.step_limit);
             return machine.fail(.{ .limit = .steps });
         }
-        for (machine.program.hints_at(at.pc)) |*hint| {
-            hint_apply(machine, hint, at.fp) catch |err| {
-                const kind = std.meta.activeTag(hint.*);
-                if (machine.fault == .conflict) machine.fault.conflict.hint = kind;
-                return err;
-            };
-        }
+        if (hint_starts[at.pc] != hint_starts[at.pc + 1]) try hints_apply(machine, at.fp);
         // Cover the g-powers this step may index: the return target `g^(pc + 2)`, and `g^fp`.
-        try machine.grow(@max(@as(u64, at.pc) + 2, at.fp));
-        const counter = &machine.storage.bytecode_count[at.pc];
-        at.bytecode_read = counter.*;
-        counter.* += 1;
+        const powers = @max(@as(u64, at.pc) + 2, at.fp);
+        if (powers >= machine.gpow.covered) try machine.grow(powers);
+        at.bytecode_read = bytecode_count[at.pc];
+        bytecode_count[at.pc] = at.bytecode_read + 1;
         const next = try step(machine, &at);
         at.pc = next.pc;
         at.fp = next.fp;
     }
     assert(steps <= steps_limit);
     cycles.* = steps;
+}
+
+/// The hints scheduled before the instruction at `machine.pc`, which has some.
+fn hints_apply(machine: *Machine, fp: u32) Failure!void {
+    const hints = machine.program.hints_at(machine.pc);
+    assert(hints.len > 0);
+    for (hints) |*hint| {
+        hint_apply(machine, hint, fp) catch |err| {
+            const kind = std.meta.activeTag(hint.*);
+            if (machine.fault == .conflict) machine.fault.conflict.hint = kind;
+            return err;
+        };
+    }
+    assert(machine.used >= 2);
 }
 
 const Step = struct { pc: u32, fp: u32, bytecode_read: u32 };
@@ -933,15 +1015,17 @@ fn step_arith(machine: *Machine, at: *const Step, arith: struct {
             try machine.put(if (a_written) b else a, solved);
         }
     }
+    // Each access advances its cell's count, in flush order, so a cell two operands alias pairs
+    // each access with its own count.
     const va = try machine.read(a);
     const vb = try machine.read(b);
-    try machine.put(c, if (arith.xor) va.add(vb) else va.multiply(vb));
+    const vc = if (arith.xor) va.word.add(vb.word) else va.word.multiply(vb.word);
     const row: Xrow = .{
         .pc = at.pc,
         .fp = at.fp,
-        .ra = try machine.bump_access_count(a),
-        .rb = try machine.bump_access_count(b),
-        .rc = try machine.bump_access_count(c),
+        .ra = va.count,
+        .rb = vb.count,
+        .rc = try machine.put_counted(c, vc),
         .bytecode_read = at.bytecode_read,
     };
     if (arith.xor) try machine.row_push(.xor, row) else try machine.row_push(.mul, row);
@@ -951,8 +1035,7 @@ fn step_arith(machine: *Machine, at: *const Step, arith: struct {
 
 fn step_set(machine: *Machine, at: *const Step, set: Op.Set) Failure!void {
     const cell = try machine.cell_at(at.fp, set.o);
-    try machine.put(cell, set.k);
-    const r = try machine.bump_access_count(cell);
+    const r = try machine.put_counted(cell, set.k);
     try machine.row_push(.set, Srow{
         .pc = at.pc,
         .fp = at.fp,
@@ -965,7 +1048,8 @@ fn step_set(machine: *Machine, at: *const Step, set: Op.Set) Failure!void {
 
 fn step_deref(machine: *Machine, at: *const Step, deref: Op.Deref) Failure!void {
     const a1 = try machine.cell_at(at.fp, deref.o1);
-    const pointer = try machine.read(a1);
+    const read = try machine.read(a1);
+    const pointer = read.word;
     if (pointer.c1 != 0) return machine.fail(.{ .wild_pointer = .{ .value = pointer } });
     const base = try machine.log(.{ .word = pointer.c0 }) orelse {
         return machine.fail(.{ .wild_pointer = .{ .value = pointer } });
@@ -996,7 +1080,7 @@ fn step_deref(machine: *Machine, at: *const Step, deref: Op.Deref) Failure!void 
     try machine.row_push(.deref, Drow{
         .pc = at.pc,
         .fp = at.fp,
-        .r1 = try machine.bump_access_count(a1),
+        .r1 = read.count,
         .r2 = try machine.bump_access_count(a2),
         .r3 = try machine.bump_access_count(a3),
         .bytecode_read = at.bytecode_read,
@@ -1011,15 +1095,18 @@ fn step_jump(machine: *Machine, at: *const Step, jump: Op.Jump) Failure!Next {
     const ac = try machine.cell_at(at.fp, jump.oc);
     const ad = try machine.cell_at(at.fp, jump.od);
     const af = try machine.cell_at(at.fp, jump.of);
-    const condition = try machine.in_k(.jump_condition, try machine.read(ac));
-    const target = try machine.in_k(.jump_target, try machine.read(ad));
-    const frame = try machine.in_k(.jump_fp, try machine.read(af));
+    const read_c = try machine.read(ac);
+    const condition = try machine.in_k(.jump_condition, read_c.word);
+    const read_d = try machine.read(ad);
+    const target = try machine.in_k(.jump_target, read_d.word);
+    const read_f = try machine.read(af);
+    const frame = try machine.in_k(.jump_fp, read_f.word);
     try machine.row_push(.jump, Jrow{
         .pc = at.pc,
         .fp = at.fp,
-        .rc = try machine.bump_access_count(ac),
-        .rd = try machine.bump_access_count(ad),
-        .rf = try machine.bump_access_count(af),
+        .rc = read_c.count,
+        .rd = read_d.count,
+        .rf = read_f.count,
         .bytecode_read = at.bytecode_read,
     });
     if (condition.word == 0) return .{ .pc = at.pc + 1, .fp = at.fp };
@@ -1046,24 +1133,30 @@ fn step_keccak(machine: *Machine, at: *const Step, keccak_op: *const Op.Keccak) 
         const parts = op.cell_parts(@intCast(c));
         cell.* = try machine.cell_at(try machine.cell_at(at.fp, parts.offset), parts.step);
     }
-    var input: [state_cells]E = undefined;
-    for (&input, cells[0..state_cells]) |*word, cell| word.* = try machine.read(cell);
-    var lanes = vm_keccak.state_of_cells(op.in_odd, &input);
-    keccak.keccak_f(&lanes);
-    const output = vm_keccak.cells_of_state(&lanes, op.out_odd);
-    for (cells[state_cells..written], output[0 .. written - state_cells]) |cell, word| {
-        try machine.put(cell, word);
-    }
-    // In flush order, so a cell two operands alias pairs each read with its own count. A cell
-    // not written keeps count 0.
+    // The counts in flush order, so a cell two operands alias pairs each access with its own
+    // count. A cell not written keeps count 0.
     var row: Krow = .{
         .pc = at.pc,
         .fp = at.fp,
         .r = @splat(0),
         .bytecode_read = at.bytecode_read,
     };
-    for (row.r[0..written], cells[0..written]) |*count, cell| {
-        count.* = try machine.bump_access_count(cell);
+    var input: [state_cells]E = undefined;
+    for (&input, row.r[0..state_cells], cells[0..state_cells]) |*word, *count, cell| {
+        const read = try machine.read(cell);
+        word.* = read.word;
+        count.* = read.count;
+    }
+    var lanes = vm_keccak.state_of_cells(op.in_odd, &input);
+    keccak.keccak_f(&lanes);
+    const output = vm_keccak.cells_of_state(&lanes, op.out_odd);
+    const outputs = written - state_cells;
+    for (row.r[state_cells..written], cells[state_cells..written], output[0..outputs]) |
+        *count,
+        cell,
+        word,
+    | {
+        count.* = try machine.put_counted(cell, word);
     }
     try machine.row_push(.keccak, row);
     assert(written > state_cells);
@@ -1079,7 +1172,10 @@ fn finish(target: *Execution, machine: *const Machine, cycles: u64) void {
     // The memory announced: the least power of two covering every cell the run touched.
     const len = std.math.ceilPowerOfTwoAssert(u64, used);
     assert(len <= storage.cells.len);
-    @memset(storage.cells[@intCast(used)..@intCast(len)], Cell.unwritten);
+    // The memory's pad, unwritten: the cells up to `cleared` are clear already.
+    const pad_first = @max(used, machine.cleared);
+    if (pad_first < len) @memset(storage.cells[@intCast(pad_first)..@intCast(len)], Cell.unwritten);
+    assert(machine.used <= machine.cleared);
     const kept = @min(machine.unconstrained_reads, storage.unconstrained_reads.len);
     const rows = machine.rows;
     target.* = .{
