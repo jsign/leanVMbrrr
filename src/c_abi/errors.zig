@@ -1,0 +1,195 @@
+//! Why a lean-pq operation failed, and its message, written into the calling thread's last error.
+//! A binding shows the message to its user, and some bindings' tests compare it, so it is
+//! upstream's `Display` word for word.
+//!
+//! Upstream: `bindings/rust/src/error.rs`.
+
+const std = @import("std");
+const stdx = @import("../stdx.zig");
+const boundary = @import("boundary.zig");
+const sidecar_module = @import("../sidecar/sidecar.zig");
+const assert = stdx.assert;
+const Failure = sidecar_module.Failure;
+
+/// A fixed-length byte encoding, which names the culprit of a length error.
+/// Upstream: `Encoding`.
+pub const Encoding = enum {
+    xmss_public_key,
+    xmss_secret_key,
+    xmss_signature,
+    sphincs_public_key,
+    sphincs_secret_key,
+    sphincs_signature,
+};
+
+/// Upstream: `Error`. Its `Sidecar` variant, a reason this library words, is `sidecar` below.
+pub const Error = union(enum) {
+    /// A byte encoding does not have its fixed length.
+    invalid_length: struct { encoding: Encoding, expected: u64, actual: u64 },
+    /// Bytes that are not this leanXMSS key's tree cache.
+    invalid_xmss_cache,
+    /// A leanXMSS signature, at this leaf index, does not verify.
+    xmss_verify: u32,
+    sphincs_verify,
+    /// A VRF range that is empty or ends past `2^31`.
+    invalid_vrf_range: struct { start: u32, end: u32 },
+    invalid_vrf_cache,
+    /// A VRF proof asked for outside the key's range.
+    vrf_slot: u32,
+    /// A VRF proof that does not open at this slot.
+    vrf_verify: u64,
+    /// A raw leanXMSS signature handed to aggregation does not verify.
+    invalid_xmss_input: struct { index: u64, leaf_index: u32 },
+    invalid_sphincs_input: u64,
+    too_many_children: struct { count: u64, max: u64 },
+    /// The sidecar refused to aggregate, and says why.
+    aggregation: *const Failure.Refused,
+    /// A proof that does not prove the claims it was checked against.
+    aggregate_rejected,
+    /// The sidecar cannot be reached, stopped, or is not a compatible leanVM sidecar.
+    sidecar: *const Failure,
+    sidecar_closed,
+
+    /// Upstream: `Display for Error`.
+    pub fn write(err: Error, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (err) {
+            .invalid_length => |length| {
+                assert(length.expected != length.actual);
+                try writer.print("{s} must be {d} bytes, got {d}", .{
+                    encoding_text(length.encoding), length.expected, length.actual,
+                });
+            },
+            .invalid_xmss_cache => try writer.writeAll("not this leanXMSS key's tree cache"),
+            .xmss_verify => |leaf_index| try writer.print(
+                "leanXMSS signature at leaf index {d} does not verify",
+                .{leaf_index},
+            ),
+            .sphincs_verify => try writer.writeAll("leanSPHINCS signature does not verify"),
+            .invalid_vrf_range => |range| {
+                assert(range.start >= range.end or range.end > 1 << 31);
+                try writer.print("VRF range {d}..{d} is empty or ends past 2^31", .{
+                    range.start, range.end,
+                });
+            },
+            .invalid_vrf_cache => try writer.writeAll("not this VRF key's cache"),
+            .vrf_slot => |slot| try writer.print(
+                "VRF slot {d} is outside the key's range",
+                .{slot},
+            ),
+            .vrf_verify => |slot| try writer.print(
+                "VRF proof for slot {d} does not open under the root",
+                .{slot},
+            ),
+            else => try write_aggregation(err, writer),
+        }
+    }
+
+    fn write_aggregation(err: Error, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (err) {
+            .invalid_xmss_input => |input| try writer.print(
+                "leanXMSS input {d} (leaf index {d}) does not verify",
+                .{ input.index, input.leaf_index },
+            ),
+            .invalid_sphincs_input => |index| try writer.print(
+                "leanSPHINCS input {d} does not verify",
+                .{index},
+            ),
+            .too_many_children => |children| {
+                assert(children.count > children.max);
+                try writer.print("aggregation takes at most {d} children, got {d}", .{
+                    children.max, children.count,
+                });
+            },
+            .aggregation => |refused| {
+                try writer.writeAll("aggregation failed: ");
+                try refused.write_message(writer);
+            },
+            .aggregate_rejected => try writer.writeAll(
+                "the aggregate does not prove the given claims",
+            ),
+            .sidecar => |failure| {
+                try writer.writeAll("leanVM sidecar: ");
+                try failure.write(writer);
+            },
+            .sidecar_closed => try writer.writeAll("the sidecar is closed"),
+            else => unreachable,
+        }
+    }
+};
+
+/// Upstream: `Display for Encoding`.
+fn encoding_text(encoding: Encoding) []const u8 {
+    const result: []const u8 = switch (encoding) {
+        .xmss_public_key => "leanXMSS public key",
+        .xmss_secret_key => "leanXMSS secret key",
+        .xmss_signature => "leanXMSS signature",
+        .sphincs_public_key => "leanSPHINCS public key",
+        .sphincs_secret_key => "leanSPHINCS secret key",
+        .sphincs_signature => "leanSPHINCS signature",
+    };
+    assert(std.mem.startsWith(u8, result, "lean"));
+    assert(result.len < 32);
+    return result;
+}
+
+/// Fails with `err` as the last error.
+pub fn fail(err: Error) error{Failed} {
+    var message: boundary.Message = .init();
+    // A message too long for the last error is cut: `finish` keeps what fits.
+    err.write(&message.writer) catch {};
+    const result = message.finish();
+    // Every error has a message.
+    assert(boundary.last_error().len > 0);
+    return result;
+}
+
+/// Fails unless `bytes` is `expected` bytes long. Upstream: each `from_bytes`'s length check.
+pub fn check_length(encoding: Encoding, bytes: []const u8, expected: u64) error{Failed}!void {
+    assert(expected > 0);
+    if (bytes.len == expected) return;
+    return fail(.{ .invalid_length = .{
+        .encoding = encoding,
+        .expected = expected,
+        .actual = bytes.len,
+    } });
+}
+
+/// The sidecar cannot be reached or started, for a reason this library words. Upstream: the
+/// `Sidecar` variant of `Error`, with the reasons of `bindings/rust/src/aggregate.rs`.
+pub fn sidecar(comptime format: []const u8, arguments: anytype) error{Failed} {
+    comptime assert(format.len > 0);
+    return boundary.fail("leanVM sidecar: " ++ format, arguments);
+}
+
+const testing = std.testing;
+
+fn expect_message(expected: []const u8, err: Error) !void {
+    assert(expected.len > 0);
+    assert(expected.len < boundary.last_error_bytes_max);
+    try testing.expectEqual(error.Failed, fail(err));
+    try testing.expectEqualStrings(expected, boundary.last_error());
+}
+
+test "c abi: errors say what upstream's say" {
+    try testing.expectEqual(error.Failed, check_length(.xmss_secret_key, &.{1}, 32));
+    try testing.expectEqualStrings(
+        "leanXMSS secret key must be 32 bytes, got 1",
+        boundary.last_error(),
+    );
+    try expect_message("aggregation takes at most 16 children, got 17", .{
+        .too_many_children = .{ .count = 17, .max = 16 },
+    });
+    const failure: Failure = .{ .io = .{ .os = 2 } };
+    try expect_message(
+        "leanVM sidecar: sidecar connection: No such file or directory (os error 2)",
+        .{ .sidecar = &failure },
+    );
+    const refused: Failure.Refused = .{
+        .rejection = .invalid_input,
+        .message = .{ .text = "nothing to publish" },
+    };
+    try expect_message("aggregation failed: nothing to publish", .{ .aggregation = &refused });
+    try expect_message("VRF range 7..7 is empty or ends past 2^31", .{
+        .invalid_vrf_range = .{ .start = 7, .end = 7 },
+    });
+}
