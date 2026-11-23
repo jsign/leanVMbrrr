@@ -64,6 +64,7 @@ pub fn build(b: *std.Build) void {
     build_bench_site(b, .{ .bench_prove = bench_prove, .test_step = test_step });
     build_bench_keccak_gkr(b, .{ .options = options_module });
     build_bench_pcs(b, .{ .options = options_module });
+    build_bench_execute(b, .{ .options = options_module });
     build_native(b, .{ .target = target });
     build_sidecar(b);
 }
@@ -153,6 +154,27 @@ fn build_bench_site(b: *std.Build, context: struct {
         "bench:site",
         "Measure site/index.html's benchmarks against upstream (-- [--repeat k] [--cooldown s])",
     );
+    step.dependOn(&run.step);
+}
+
+/// `bench:execute` measures the interpreter alone on the benchmark workloads
+/// (`src/bench/execute.zig`).
+fn build_bench_execute(b: *std.Build, context: struct {
+    options: *std.Build.Module,
+}) void {
+    const module = b.createModule(.{
+        .root_source_file = b.path("src/bench_execute.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseFast,
+    });
+    module.addImport("build_options", context.options);
+    const bench = b.addExecutable(.{ .name = "bench-execute", .root_module = module });
+    const run = b.addRunArtifact(bench);
+    run.setCwd(b.path("."));
+    run.addPassthruArgs();
+    run.has_side_effects = true;
+    const step = b.step("bench:execute", "Run the interpreter alone (-- [workload] [--repeat k])");
+    step.dependOn(&b.addInstallArtifact(bench, .{}).step);
     step.dependOn(&run.step);
 }
 
