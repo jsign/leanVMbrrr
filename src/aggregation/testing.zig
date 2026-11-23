@@ -31,8 +31,9 @@ const limits = &vm.Limits.workloads;
 const max_recursions = aggregation.max_recursions;
 /// What a node builds its witness in: its streams, their log and its scratch.
 const arena_bytes_build = 1 << 30;
-/// What a node is proved in besides: the largest workload's proof fits.
-const arena_bytes_prove = 12 << 30;
+/// What a node is proved in besides. The largest proof of these tests takes under 2 GiB of the
+/// two together, and the whole arena has to map on a machine with 16 GiB.
+const arena_bytes_prove = 3 << 30;
 
 /// Everything a test runs in, taken once, from an allocator arena the harness frees whole.
 pub const Harness = struct {
