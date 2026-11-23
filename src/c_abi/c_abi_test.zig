@@ -815,9 +815,10 @@ test "c abi: starting a sidecar checks its socket's directory and its binary" {
         "leanVM sidecar: false exited (exit status: 1) before listening: ",
         try start_failure("false", socket),
     );
-    // The log quotes what the binary wrote to its standard error.
+    // The log quotes what the binary wrote to its standard error. `ls` names the option it does
+    // not know, in words that depend on which coreutils the machine has.
     const logged = try start_failure("/bin/ls", socket);
     const exited = "leanVM sidecar: /bin/ls exited (exit status: 2) before listening: ";
     try testing.expect(std.mem.startsWith(u8, logged, exited));
-    try testing.expect(std.mem.indexOf(u8, logged, "unrecognized option '--socket'") != null);
+    try testing.expect(std.mem.indexOf(u8, logged[exited.len..], "--socket") != null);
 }
