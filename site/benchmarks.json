@@ -1,0 +1,97 @@
+{
+  "commit": "879579179c2f9a8825e561857dd498669b664dd5",
+  "dirty": false,
+  "upstream_commit": "fdb317982286422300def1519931e090a5a3d32b",
+  "date": "2026-11-23",
+  "passes": 3,
+  "cooldown_seconds": 2,
+  "machine": {
+    "cpu": "AMD Ryzen 7 3800XT 8-Core Processor",
+    "cores": 8,
+    "threads": 16,
+    "memory_gib": 47,
+    "simd": "AVX2"
+  },
+  "proof_kib": {
+    "aggregation": 202.5,
+    "recursion": 303.4
+  },
+  "results": {
+    "aggregation": {
+      "4": {
+        "upstream": {
+          "time": 4.7,
+          "interval_percent": 0.9,
+          "ram": 3.038
+        },
+        "ours": {
+          "time": 4.47,
+          "interval_percent": 0.5,
+          "ram": 2.054
+        }
+      },
+      "8": {
+        "upstream": {
+          "time": 3.002,
+          "interval_percent": 19.4,
+          "ram": 3.121
+        },
+        "ours": {
+          "time": 2.653,
+          "interval_percent": 1.5,
+          "ram": 2.057
+        }
+      },
+      "full": {
+        "upstream": {
+          "time": 2.922,
+          "interval_percent": 15.2,
+          "ram": 3.113
+        },
+        "ours": {
+          "time": 2.644,
+          "interval_percent": 0.5,
+          "ram": 2.057
+        }
+      }
+    },
+    "recursion": {
+      "4": {
+        "upstream": {
+          "time": 5.011,
+          "interval_percent": 3.1,
+          "ram": 3.103
+        },
+        "ours": {
+          "time": 4.843,
+          "interval_percent": 4.5,
+          "ram": 3.811
+        }
+      },
+      "8": {
+        "upstream": {
+          "time": 3.148,
+          "interval_percent": 10.2,
+          "ram": 3.133
+        },
+        "ours": {
+          "time": 3.24,
+          "interval_percent": 9.6,
+          "ram": 3.812
+        }
+      },
+      "full": {
+        "upstream": {
+          "time": 3.283,
+          "interval_percent": 8.5,
+          "ram": 3.129
+        },
+        "ours": {
+          "time": 2.969,
+          "interval_percent": 1.1,
+          "ram": 3.812
+        }
+      }
+    }
+  }
+}
