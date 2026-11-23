@@ -1,5 +1,5 @@
 {
-  "commit": "879579179c2f9a8825e561857dd498669b664dd5",
+  "commit": "6008a6651ecba9c0f84790d69031aef8d3449ef3",
   "dirty": false,
   "upstream_commit": "fdb317982286422300def1519931e090a5a3d32b",
   "date": "2026-11-23",
@@ -20,37 +20,37 @@
     "aggregation": {
       "4": {
         "upstream": {
-          "time": 4.7,
-          "interval_percent": 0.9,
-          "ram": 3.038
+          "time": 4.804,
+          "interval_percent": 3.3,
+          "ram": 3.04
         },
         "ours": {
-          "time": 4.47,
-          "interval_percent": 0.5,
+          "time": 4.386,
+          "interval_percent": 0.7,
           "ram": 2.054
         }
       },
       "8": {
         "upstream": {
-          "time": 3.002,
-          "interval_percent": 19.4,
-          "ram": 3.121
+          "time": 2.846,
+          "interval_percent": 8.8,
+          "ram": 3.099
         },
         "ours": {
-          "time": 2.653,
-          "interval_percent": 1.5,
+          "time": 2.62,
+          "interval_percent": 1.6,
           "ram": 2.057
         }
       },
       "full": {
         "upstream": {
-          "time": 2.922,
-          "interval_percent": 15.2,
-          "ram": 3.113
+          "time": 2.934,
+          "interval_percent": 8.5,
+          "ram": 3.103
         },
         "ours": {
-          "time": 2.644,
-          "interval_percent": 0.5,
+          "time": 2.59,
+          "interval_percent": 1.1,
           "ram": 2.057
         }
       }
@@ -58,37 +58,37 @@
     "recursion": {
       "4": {
         "upstream": {
-          "time": 5.011,
-          "interval_percent": 3.1,
-          "ram": 3.103
+          "time": 4.91,
+          "interval_percent": 0.8,
+          "ram": 3.104
         },
         "ours": {
-          "time": 4.843,
-          "interval_percent": 4.5,
+          "time": 4.613,
+          "interval_percent": 0.8,
           "ram": 3.811
         }
       },
       "8": {
         "upstream": {
-          "time": 3.148,
-          "interval_percent": 10.2,
-          "ram": 3.133
+          "time": 3.168,
+          "interval_percent": 8.7,
+          "ram": 3.122
         },
         "ours": {
-          "time": 3.24,
-          "interval_percent": 9.6,
+          "time": 2.857,
+          "interval_percent": 1.4,
           "ram": 3.812
         }
       },
       "full": {
         "upstream": {
-          "time": 3.283,
-          "interval_percent": 8.5,
-          "ram": 3.129
+          "time": 3.176,
+          "interval_percent": 1.9,
+          "ram": 3.124
         },
         "ours": {
-          "time": 2.969,
-          "interval_percent": 1.1,
+          "time": 2.901,
+          "interval_percent": 4.9,
           "ram": 3.812
         }
       }
