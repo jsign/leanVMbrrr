@@ -17,7 +17,7 @@ const E = field.E;
 /// Every stream a node's run reads, by the name the guest's `hint_witness` calls give it.
 pub const Name = enum(u8) {
     meta,
-    fs_seed,
+    fiat_shamir_iv,
     signers_split,
     claims,
     dup_claims,
@@ -47,8 +47,11 @@ pub const Name = enum(u8) {
     table_logs,
     col_group_order,
     block_group_order,
+    merkle_distinct,
+    merkle_slots,
     merkle_leaf_rows,
     merkle_children,
+    merkle_repeats,
     merkle_caps,
     merkle_cap_active,
     leaf_defer,
@@ -63,7 +66,7 @@ pub const Name = enum(u8) {
 pub const names_count = @typeInfo(Name).@"enum".field_names.len;
 
 comptime {
-    assert(names_count == 42);
+    assert(names_count == 45);
     assert(names_count <= std.math.maxInt(u8));
 }
 

@@ -47,10 +47,10 @@ comptime {
     assert(lean_sphincs.digit_bits * lean_sphincs.chains == 128);
     assert(lean_sphincs.chains % digit_group == 1);
     assert(lean_xmss.digit_bits == lean_sphincs.digit_bits);
-    assert(lean_xmss.chains % lx_digit_group != 0);
-    // A leaf index is the two layers' indices, which the guest dispatches on a window at a time.
+    assert(lean_xmss.chains % lx_digit_group == 0);
+    // The guest dispatches on a leaf index a window at a time.
     assert(lean_xmss.lifetime_log == 32);
-    assert(lean_xmss.layer_height % lx_window == 0);
+    assert(lean_xmss.lifetime_log % lx_window == 0);
     // The guest reads the leanSPHINCS digest as this shape lays it out: the FORS leaves fill
     // the first call's first 30 bytes, each byte in at most two of them, the tree index's three
     // bytes follow, the last in the second call, then the bottom leaf.
@@ -90,23 +90,18 @@ fn digit_hints(codeword: []const u8, size: u32, target: []E) void {
     }
 }
 
-/// One leanXMSS layer's witness.
-pub const LeanXmssLayer = struct {
-    path: [lean_xmss.layer_height]E,
-    randomizer: E,
-    digits: [lx_digits_count]E,
-    chain_starts: [lean_xmss.chains]E,
-};
-
 /// One leanXMSS signature's witness: its leaf index shifted by each multiple of `lx_window` and
-/// those windows in the exponent, then per layer, bottom first, the sibling of every node on the
-/// path, the randomizer, the codeword's digits, and the chain values they start from.
+/// those windows in the exponent, then the sibling of every node on the path, the randomizer, the
+/// codeword's digits, and the chain values they start from.
 pub const LeanXmssWitness = struct {
     index: [lx_windows_count]E,
     windows: [lx_windows_count]E,
-    layers: [2]LeanXmssLayer,
+    path: [lean_xmss.lifetime_log]E,
+    randomizer: E,
+    digits: [lx_digits_count]E,
+    chain_starts: [lean_xmss.chains]E,
 
-    /// False if the signature's digest is not a codeword at a layer: an invalid signature.
+    /// False if the signature's digest is not a codeword: an invalid signature.
     /// Upstream: `lean_xmss_hints`.
     pub fn init(target: *LeanXmssWitness, raw: *const aggregation.RawLeanXmss) bool {
         const index: u64 = raw.signature.leaf_index;
@@ -115,72 +110,44 @@ pub const LeanXmssWitness = struct {
             shifted.* = .{ .c0 = value, .c1 = 0 };
             window.* = cells.count(value % (1 << lx_window));
         }
-        var root: [lean_xmss.message_bytes]u8 = raw.message;
-        var root_length: u32 = lean_xmss.message_bytes;
-        const keys = [2]lean_xmss.OneTimeKey{
-            .bottom(raw.signature.leaf_index),
-            .top(raw.signature.leaf_index),
-        };
-        const signed = [2]*const lean_xmss.LayerSignature{
-            &raw.signature.bottom,
-            &raw.signature.top,
-        };
-        for (&target.layers, keys, signed, 0..) |*layer, key, layer_signature, layer_index| {
-            var opening: lean_xmss.LayerOpening = undefined;
-            const reached = lean_xmss.layer_root(
-                &raw.public_key.public_param,
-                key,
-                root[0..root_length],
-                layer_signature,
-                &opening,
-            ) orelse return false;
-            layer_init(layer, .{ .index = index, .layer = @intCast(layer_index) }, &opening);
-            layer.randomizer = cells.pack_16_bytes(&layer_signature.randomizer);
-            for (&layer.chain_starts, &layer_signature.chain_values) |*cell, *value| {
-                cell.* = cells.pack_16_bytes(value);
-            }
-            root[0..reached.len].* = reached;
-            root_length = reached.len;
+        // The root is the key's, which the guest checks against the claim: only the codeword is
+        // needed.
+        const digest = lean_xmss.wots.message_digest(
+            &raw.public_key.public_param,
+            raw.signature.leaf_index,
+            raw.signature.randomizer,
+            &raw.message,
+        );
+        const cw = lean_xmss.wots.codeword(&digest) orelse return false;
+        for (&target.path, &raw.signature.path) |*cell, *sibling| {
+            cell.* = cells.pack_16_bytes(sibling);
         }
-        assert(root_length == lean_xmss.hash.hash_bytes);
+        target.randomizer = cells.pack_16_bytes(&raw.signature.randomizer);
+        digit_hints(&cw, lx_digit_group, &target.digits);
+        for (&target.chain_starts, &raw.signature.chain_values) |*cell, *value| {
+            cell.* = cells.pack_16_bytes(value);
+        }
+        assert(target.digits.len == lx_digits_count);
         return true;
-    }
-
-    fn layer_init(
-        layer: *LeanXmssLayer,
-        position: struct { index: u64, layer: u32 },
-        opening: *const lean_xmss.LayerOpening,
-    ) void {
-        assert(position.layer < 2);
-        for (&layer.path, &opening.children, 0..) |*cell, *pair, level| {
-            const height = position.layer * lean_xmss.layer_height + level;
-            // The sibling: the node's pair holds it on the side its bit does not name.
-            const right = (position.index >> @intCast(height)) & 1 == 1;
-            cell.* = cells.pack_16_bytes(&pair[if (right) 0 else 1]);
-        }
-        digit_hints(&opening.codeword, lx_digit_group, &layer.digits);
-        assert(layer.digits.len == lx_digits_count);
     }
 
     /// The witness's entries, in upstream's order.
     pub fn push(witness: *const LeanXmssWitness, hints: *Hints) void {
         hints.push(.lx_index, &witness.index);
         hints.push(.lx_windows, &witness.windows);
-        for (&witness.layers) |*layer| {
-            for (layer.path) |cell| hints.push_one(.lx_path, cell);
-            hints.push_one(.randomizer, layer.randomizer);
-            hints.push(.lx_digits, &layer.digits);
-            for (layer.chain_starts) |cell| hints.push_one(.chain_starts, cell);
-        }
-        assert(witness.layers.len == 2);
+        for (witness.path) |cell| hints.push_one(.lx_path, cell);
+        hints.push_one(.randomizer, witness.randomizer);
+        hints.push(.lx_digits, &witness.digits);
+        for (witness.chain_starts) |cell| hints.push_one(.chain_starts, cell);
+        assert(witness.path.len == lean_xmss.lifetime_log);
         assert(hints.entries_count >= entries_xmss);
     }
 };
 
 /// The entries and values a leanXMSS witness pushes.
-pub const entries_xmss = 2 + 2 * (lean_xmss.layer_height + 2 + lean_xmss.chains);
-pub const values_xmss = 2 * lx_windows_count +
-    2 * (lean_xmss.layer_height + 1 + lx_digits_count + lean_xmss.chains);
+pub const entries_xmss = 2 + lean_xmss.lifetime_log + 2 + lean_xmss.chains;
+pub const values_xmss = 2 * lx_windows_count + lean_xmss.lifetime_log + 1 +
+    lx_digits_count + lean_xmss.chains;
 
 /// One leanSPHINCS layer's witness.
 pub const LeanSphincsLayer = struct {
@@ -314,8 +281,8 @@ pub const values_sphincs = 1 + sp_unused_count +
     2 * sp_heights_total;
 
 comptime {
-    assert(entries_xmss == 154);
-    assert(values_xmss == 188);
+    assert(entries_xmss == 100);
+    assert(values_xmss == 121);
     assert(entries_sphincs == 553);
     assert(values_sphincs == 833);
 }
@@ -329,10 +296,9 @@ fn test_address_cell(tweak: lean_xmss.hash.Tweak) E {
 }
 
 // Upstream: `guest_addresses_are_the_native_ones`, `tests.rs:137`. The guest builds a leanXMSS
-// address as its type's cell plus `lo`, `hi * 2^32` and `step * 2^61` in the low lane, and the
-// top layer's flag, which must be the native address's bytes.
+// address as its type's cell plus `lo`, `hi * 2^32` and `step * 2^61` in the low lane, which
+// must be the native address's bytes.
 test "aggregation: the guest's leanXMSS addresses are the native ones" {
-    const top = test_address_cell(.{ .type = .prf, .layer = 1, .lo = 0 });
     const tags = [_]lean_xmss.hash.TweakType{ .chain, .leaf, .node, .message };
     const cases = [_][3]u32{
         .{ 0, 0, 0 },
@@ -340,21 +306,17 @@ test "aggregation: the guest's leanXMSS addresses are the native ones" {
         .{ 16, std.math.maxInt(u32), 0 },
     };
     for (tags) |tag| {
-        for (0..2) |layer| {
-            for (cases) |case| {
-                const hi, const lo, const step = case;
-                const native = test_address_cell(.{
-                    .type = tag,
-                    .step = @intCast(step),
-                    .layer = @intCast(layer),
-                    .field = hi,
-                    .lo = lo,
-                });
-                const low: E = .{ .c0 = lo | @as(u64, hi) << 32 | @as(u64, step) << 61, .c1 = 0 };
-                var guest = test_address_cell(.{ .type = tag, .layer = 0, .lo = 0 }).add(low);
-                if (layer == 1) guest = guest.add(top);
-                try std.testing.expect(guest.equal(native));
-            }
+        for (cases) |case| {
+            const hi, const lo, const step = case;
+            const native = test_address_cell(.{
+                .type = tag,
+                .step = @intCast(step),
+                .hi = hi,
+                .lo = lo,
+            });
+            const low: E = .{ .c0 = lo | @as(u64, hi) << 32 | @as(u64, step) << 61, .c1 = 0 };
+            const guest = test_address_cell(.{ .type = tag, .lo = 0 }).add(low);
+            try std.testing.expect(guest.equal(native));
         }
     }
 }

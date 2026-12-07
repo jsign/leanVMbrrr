@@ -318,8 +318,6 @@ fn caps_placeholders(map: *Map) Error!void {
     try map.scalar("QW", child.query_window_bits);
     try map.scalar("QUERY_WINDOWS_CAP", child.query_windows_cap);
     try map.scalar("MU_CAP", mu_cap);
-    try map.scalar("GKR_ROUNDS_CAP", mu_cap * (mu_cap + 1) / 2 + mu_cap + 2);
-    try map.scalar("GKR_POINTS_CAP", (mu_cap + 1) * mu_cap);
     try map.scalar("MIN_LOG_MEM", constants.memory_log_min);
     try map.scalar("MAX_LOG_MEM", constants.memory_log_max);
     // The F128 tower F64[Y]/(Y^2 + xY + 1): Y_TOWER embeds Y for AIR lane reassembly, and
@@ -335,6 +333,7 @@ fn caps_placeholders(map: *Map) Error!void {
     // The stacked opening and the statement.
     try map.scalar("N_COLUMN_LOGS", constants.stack_log_max + 1);
     try map.scalar("PCS_MIN_MU", constants.stack_log_min);
+    try map.scalar("LANES_0", @as(u32, 1) << constants.folding_factor_initial);
     try map.scalar("LIG_N_RATES", constants.log_inv_rate_max - constants.log_inv_rate_min + 1);
     try map.scalar("LOG2_BYTECODE_COLS", constants.bus_bits);
     try map.scalar("STMT_HEADER", statement.statement_header);
@@ -449,7 +448,7 @@ fn scheme_constants(map: *Map) Error!void {
     try map.scalar("DIGIT_GROUP", signatures.digit_group);
     try map.scalar("LX_V", lean_xmss.chains);
     try map.scalar("LX_TARGET_SUM", lean_xmss.target_sum);
-    try map.scalar("LX_HEIGHT", lean_xmss.layer_height);
+    try map.scalar("LX_HEIGHT", lean_xmss.lifetime_log);
     try map.scalar("LX_WINDOW", signatures.lx_window);
     try map.scalar("LX_DIGIT_GROUP", signatures.lx_digit_group);
     try map.scalar("CLAIM_GROUP", statement.claim_group);
@@ -1312,10 +1311,34 @@ const OpeningShape = struct {
         assert(result <= constants.stack_log_max);
         return result;
     }
+
+    /// The query positions of the levels before `level`, as many as each squeezes, the levels one
+    /// after another.
+    fn positions_before(shape: *const OpeningShape, level: u32) u32 {
+        assert(level <= shape.levels());
+        var result: u32 = 0;
+        for (0..level) |lv| {
+            const index: u32 = @intCast(lv);
+            result += shape.squeezes(index) * shape.positions(index);
+        }
+        return result;
+    }
+
+    /// Every level's query positions.
+    fn positions_total(shape: *const OpeningShape) u32 {
+        return shape.positions_before(shape.levels());
+    }
 };
 
 /// A value of an opening candidate. Upstream: the `Scalar`s of `opening_placeholders`.
-const CandidateTable = enum { n_levels, yr_level, yr_log_len, yr_len, total_folds };
+const CandidateTable = enum {
+    n_levels,
+    yr_level,
+    yr_log_len,
+    yr_len,
+    total_folds,
+    positions_total,
+};
 
 fn candidate_value(shape: *const OpeningShape, table: CandidateTable) u32 {
     assert(shape.levels() >= 1);
@@ -1326,6 +1349,7 @@ fn candidate_value(shape: *const OpeningShape, table: CandidateTable) u32 {
         .yr_log_len => shape.yr_log_len(),
         .yr_len => @as(u32, 1) << @intCast(shape.yr_log_len()),
         .total_folds => shape.folds_before(shape.levels()),
+        .positions_total => shape.positions_total(),
     };
 }
 
@@ -1342,6 +1366,7 @@ const LevelTable = enum {
     residual_prefix_length,
     high_bits,
     folds_offset,
+    positions_offset,
 };
 
 /// A level's value, zero past the candidate's levels.
@@ -1363,6 +1388,7 @@ fn level_value(shape: *const OpeningShape, table: LevelTable, level: u32) u32 {
         .residual_prefix_length => shape.whir.log_message_columns[level] - shape.yr_log_len(),
         .high_bits => stdx.log2_ceil(shape.folds(level)),
         .folds_offset => shape.folds_before(level),
+        .positions_offset => shape.positions_before(level),
     };
 }
 
@@ -1382,8 +1408,11 @@ const Candidates = struct {
 fn opening_placeholders(map: *Map, scratch: *Scratch, log_bytecode: u32) Error!void {
     const size_min = verifier.min_execution_stacked_log(log_bytecode);
     const size_max = constants.stack_log_max;
-    // The bytecode leaves room for a stack within the PCS's window.
+    // Every execution stacks above the PCS floor, so its placed words fill more than half the
+    // stack, and more than half the level-0 lanes.
     assert(size_min <= size_max);
+    assert(size_min > constants.stack_log_min);
+    try map.scalar("ZERO_LANES_CAP", (@as(u32, 1) << constants.folding_factor_initial) / 2);
     const sizes = size_max - size_min + 1;
     // The guest's rate selector is `g^rate / g`.
     comptime assert(constants.log_inv_rate_min == 1);
@@ -1421,6 +1450,7 @@ fn candidate_tables(map: *Map, candidates: *const Candidates) Error!void {
     try candidate_table(map, "LIG_YR_LOG_LEN", .yr_log_len, candidates, true);
     try candidate_table(map, "LIG_YR_LEN", .yr_len, candidates, false);
     try candidate_table(map, "LIG_TOTAL_FOLDS", .total_folds, candidates, false);
+    try candidate_table(map, "LIG_POS_TOTAL", .positions_total, candidates, false);
     try level_table(map, "LIG_QUERIES", .queries, candidates, false);
     try level_table(map, "LIG_FOLDS", .folds, candidates, true);
     try level_table(map, "LIG_LEAF_CELLS", .leaf_cells, candidates, true);
@@ -1432,6 +1462,7 @@ fn candidate_tables(map: *Map, candidates: *const Candidates) Error!void {
     try level_table(map, "LIG_RESIDUAL_PREFIX_LEN", .residual_prefix_length, candidates, false);
     try level_table(map, "LIG_HIGH_BITS", .high_bits, candidates, false);
     try level_table(map, "LIG_FOLDS_OFF", .folds_offset, candidates, true);
+    try level_table(map, "LIG_POS_OFF", .positions_offset, candidates, false);
 }
 
 /// One value per candidate.
@@ -1482,9 +1513,7 @@ const Measure = enum {
     message_columns,
     yr_log_len,
     row_words,
-    packed_row_words,
-    path,
-    level_positions,
+    positions_total,
 };
 
 fn opening_most(candidates: *const Candidates, measure: Measure) u32 {
@@ -1497,10 +1526,8 @@ fn opening_most(candidates: *const Candidates, measure: Measure) u32 {
                 .windows => opening_windows(shape, level),
                 .message_columns => shape.whir.log_message_columns[level],
                 .yr_log_len => shape.yr_log_len(),
-                .row_words => shape.row_words(level),
-                .packed_row_words => shape.row_words(0) / 2,
-                .path => 4 * (shape.tree_depth(level) - shape.cap_depth(level)),
-                .level_positions => shape.squeezes(level) * shape.positions(level),
+                .row_words => if (level == 0) 0 else shape.row_words(level),
+                .positions_total => shape.positions_total(),
             };
             result = @max(result, value);
         }
@@ -1510,34 +1537,37 @@ fn opening_most(candidates: *const Candidates, measure: Measure) u32 {
 }
 
 /// `decode_query_windows`: a squeezed word's positions, each its path bits `QW` at a time, then
-/// the cap child bit and the cap index, read back through `win_tabs`' 128 bit patterns.
+/// the cap leaf's index. `walk_path` takes one to four whole windows.
 fn opening_windows(shape: *const OpeningShape, level: u32) u32 {
     const depth = shape.tree_depth(level);
     const cap = shape.cap_depth(level);
     assert(cap >= 2);
     assert(cap <= 8);
-    const windows = stdx.div_ceil(depth - cap, child.query_window_bits) + 2;
-    return shape.positions(level) * @as(u32, @intCast(windows));
+    const path = depth - cap;
+    assert(path % child.query_window_bits == 0);
+    const chunks = path / child.query_window_bits;
+    assert(chunks >= 1 and chunks <= 4);
+    return shape.positions(level) * (chunks + 1);
 }
 
 fn opening_caps(map: *Map, candidates: *const Candidates) Error!void {
     // The guest rotates the terminal point by the lane-fold count to index it by witness
     // coordinate, and the residual segment is what it rotates the last lane challenges past, so
     // the residual may never be longer than that fold.
-    for (candidates.shapes) |*shape| assert(shape.yr_log_len() <= shape.folds(0));
-    // A high part's index bits: the guest's `HIGH_BITS_CAP` is 3.
     for (candidates.shapes) |*shape| {
+        assert(shape.yr_log_len() <= shape.folds(0));
+        assert(shape.folds(0) == constants.folding_factor_initial);
+        assert(shape.levels() > 1);
+        // A high part's index bits: the guest's `HIGH_BITS_CAP` is 3.
         for (0..shape.levels()) |level| assert(shape.folds(@intCast(level)) <= 8);
     }
     const windows = opening_most(candidates, .windows);
     assert(windows <= child.query_windows_cap);
+    try map.scalar("LIG_POS_CAP", opening_most(candidates, .positions_total));
     try map.scalar("LIG_LOG_MSG_COLS_CAP", opening_most(candidates, .message_columns));
     try map.scalar("YR_LOG_CAP", opening_most(candidates, .yr_log_len));
-    // A row is its hinted words, one a lane: K at level 0, packed two to a cell, E deeper.
+    // A deeper level's row, an E word a lane; level 0's is LANES_0.
     try map.scalar("LIG_ROW_CAP", opening_most(candidates, .row_words));
-    try map.scalar("LIG_PACKED_ROW_CAP", opening_most(candidates, .packed_row_words));
-    try map.scalar("LIG_PATH_CAP", opening_most(candidates, .path));
-    try map.scalar("LIG_LEVEL_POSITIONS_CAP", opening_most(candidates, .level_positions));
     try map.scalar("LIG_MAX_LEVELS", candidates.levels_max);
 }
 
@@ -1750,33 +1780,10 @@ fn xmss_address(tweak: lean_xmss.hash.Tweak) u128 {
 /// signature from the leaf index the signature carries.
 fn xmss_placeholders(map: *Map) Error!void {
     const Tweak = lean_xmss.hash.Tweak;
-    try map.scalar("TW_CHAIN", xmss_address(Tweak{ .type = .chain, .layer = 0, .lo = 0 }));
-    try map.scalar("TW_LEAF", xmss_address(Tweak{ .type = .leaf, .layer = 0, .lo = 0 }));
-    try map.scalar("TW_NODE", xmss_address(Tweak{ .type = .node, .layer = 0, .lo = 0 }));
-    try map.scalar("TW_MSG", xmss_address(Tweak{ .type = .message, .layer = 0, .lo = 0 }));
-    // Upstream's `tweak(0, TOP, 0)`: the top layer's flag in `hi`.
-    try map.scalar("LX_TOP", xmss_address(Tweak{ .type = .prf, .layer = 1, .lo = 0 }));
-    const group = signatures.lx_digit_group;
-    const chains = lean_xmss.chains;
-    assert(group <= chains);
-    try map.list_begin("LX_GROUP_SIZES");
-    for (0..stdx.div_ceil(chains, group)) |p| try map.item(@min(group, chains - group * p));
-    try map.list_end();
-    // A chain index: zero and the powers of two are cells the guest has, the others a slot of
-    // the tags it carries.
-    var tags: u32 = 0;
-    try map.list_begin("LX_TAG_SLOT");
-    for (0..chains) |i| {
-        const carried = i != 0 and !std.math.isPowerOfTwo(i);
-        tags += @intFromBool(carried);
-        try map.item(if (carried) tags else 0);
-    }
-    try map.list_end();
-    try map.list_begin("LX_TAG_LOG");
-    for (0..chains) |i| try map.item(if (i == 0) 0 else std.math.log2_int(u64, i));
-    try map.list_end();
-    assert(tags < chains);
-    try map.scalar("LX_N_TAGS", tags);
+    try map.scalar("TW_CHAIN", xmss_address(Tweak{ .type = .chain, .lo = 0 }));
+    try map.scalar("TW_LEAF", xmss_address(Tweak{ .type = .leaf, .lo = 0 }));
+    try map.scalar("TW_NODE", xmss_address(Tweak{ .type = .node, .lo = 0 }));
+    try map.scalar("TW_MSG", xmss_address(Tweak{ .type = .message, .lo = 0 }));
 }
 
 /// An address's cell `half`: the first or the second sixteen bytes.

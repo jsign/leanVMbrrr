@@ -31,9 +31,9 @@ const limits = &vm.Limits.workloads;
 const max_recursions = aggregation.max_recursions;
 /// What a node builds its witness in: its streams, their log and its scratch.
 const arena_bytes_build = 1 << 30;
-/// What a node is proved in besides. The largest proof of these tests takes under 2 GiB of the
-/// two together, and the whole arena has to map on a machine with 16 GiB.
-const arena_bytes_prove = 3 << 30;
+/// What a node is proved in besides. `blobs32` keeps its L0 codeword up to 4 GiB, so the largest
+/// proof takes a bit over 4 GiB of proving arena, and the whole arena still maps on 16 GiB.
+const arena_bytes_prove = 4 << 30;
 
 /// Everything a test runs in, taken once, from an allocator arena the harness frees whole.
 pub const Harness = struct {
@@ -48,6 +48,7 @@ pub const Harness = struct {
     stream: []E,
     openings: *pcs.Openings,
     node: *aggregation.Aggregate,
+    vm_proof: []u8,
     encoded: []u8,
 
     pub fn init(target: *Harness, gpa: std.mem.Allocator, setup: struct {
@@ -82,6 +83,7 @@ pub const Harness = struct {
         target.stream = try allocator.alloc(E, verifier.stream_scalars_max);
         target.openings = try allocator.create(pcs.Openings);
         target.node = try allocator.create(aggregation.Aggregate);
+        target.vm_proof = try allocator.alloc(u8, 1 << 22);
         target.encoded = try allocator.alloc(u8, 1 << 22);
         assert(target.guest.log_bytecode <= guest_file.log_bytecode_max);
         assert(target.arena.used == 0);
@@ -127,6 +129,7 @@ pub const Harness = struct {
             .gpow = &harness.gpow,
             .stream = harness.stream,
             .openings = harness.openings,
+            .proof_buffer = harness.vm_proof,
         };
     }
 
@@ -184,7 +187,6 @@ pub const Node = struct {
 pub const Kept = struct {
     claims_bytes: []u8,
     proof_bytes: []u8,
-    storage: *verifier.Proof.Storage,
     claims: AggregateClaims,
     proof: AggregateProof,
 
@@ -195,9 +197,8 @@ pub const Kept = struct {
         _ = node.claims.to_bytes(target.claims_bytes);
         const encoded = node.proof.to_bytes(harness.encoded);
         target.proof_bytes = try gpa.dupe(u8, encoded);
-        target.storage = try gpa.create(verifier.Proof.Storage);
         target.claims = AggregateClaims.from_bytes(target.claims_bytes).?;
-        const decoded = target.proof.from_bytes(harness.guest, target.storage, target.proof_bytes);
+        const decoded = target.proof.from_bytes(harness.guest, target.proof_bytes);
         assert(decoded);
         assert(target.claims.equal(&node.claims));
     }
@@ -207,11 +208,10 @@ pub const Kept = struct {
         assert(kept.proof_bytes.len > 0);
         gpa.free(kept.claims_bytes);
         gpa.free(kept.proof_bytes);
-        gpa.destroy(kept.storage);
     }
 
     pub fn child(kept: *const Kept) aggregation.Child {
-        assert(kept.proof.bytecode_point_count > 0);
+        assert(kept.proof.defer_claim.point_count > 0);
         assert(kept.claims_bytes.len > 0);
         return .{ .claims = kept.claims, .proof = &kept.proof };
     }
@@ -257,7 +257,6 @@ pub const Inputs = struct {
     children: [max_recursions]aggregation.Child,
     children_count: u32,
     proofs: [max_recursions]AggregateProof,
-    proof_storage: []verifier.Proof.Storage,
     /// The file, which the children's claims and proofs read.
     bytes: []u8,
 
@@ -268,7 +267,6 @@ pub const Inputs = struct {
         gpa.free(inputs.lean_sphincs);
         gpa.free(inputs.blobs);
         if (inputs.matrix) |matrix| gpa.destroy(matrix);
-        gpa.free(inputs.proof_storage);
         gpa.free(inputs.bytes);
     }
 };
@@ -329,7 +327,6 @@ pub fn inputs_read(
     }
     target.children_count = try reader.word();
     try std.testing.expect(target.children_count <= max_recursions);
-    target.proof_storage = try gpa.alloc(verifier.Proof.Storage, target.children_count);
     for (0..target.children_count) |index| try child_read(target, guest, &reader, @intCast(index));
     try std.testing.expectEqual(target.bytes.len, reader.at);
     assert(target.lean_xmss.len + target.lean_sphincs.len <= reader.at);
@@ -341,11 +338,11 @@ fn child_read(target: *Inputs, guest: *const Guest, reader: *Reader, index: u32)
     const proof_bytes = try reader.take(try reader.word());
     const claims = AggregateClaims.from_bytes(claims_bytes) orelse return error.InputsDump;
     const proof = &target.proofs[index];
-    if (!proof.from_bytes(guest, &target.proof_storage[index], proof_bytes)) {
+    if (!proof.from_bytes(guest, proof_bytes)) {
         return error.InputsDump;
     }
     target.children[index] = .{ .claims = claims, .proof = proof };
-    assert(proof.bytecode_point_count == guest.bytecode_vars);
+    assert(proof.defer_claim.point_count == guest.bytecode_vars);
 }
 
 /// The streams as `streams.bin` lays them out, into the front of `target`.

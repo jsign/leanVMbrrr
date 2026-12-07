@@ -62,6 +62,9 @@ pub const max_recursions = 16;
 /// publishes too. Upstream has no such bound.
 pub const claims_max = 1 << 16;
 
+/// Bumped when old proofs or signatures stop verifying. Upstream: `PROTOCOL_VERSION`.
+pub const protocol_version: u32 = 5;
+
 /// Why `aggregate` made no proof. Upstream: `AggregateError`, whose `InvalidInput` carries a
 /// message, which `Aggregate.reason` holds here.
 pub const Error = error{

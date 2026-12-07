@@ -24,7 +24,7 @@ const KappaSource = vm_layout.KappaSource;
 pub const query_window_bits = 6;
 /// The cells `decode_query_windows` holds a squeezed word's windows in, the guest's
 /// `QUERY_WINDOWS_CAP`. Upstream: `QUERY_WINDOWS_CAP`.
-pub const query_windows_cap = 36;
+pub const query_windows_cap = 27;
 /// The guest's baked buffer caps, which the recorded guest is compiled with and `gen_verify`
 /// admits against: a hinted shape can never outgrow the buffer the guest was compiled with.
 /// Upstream: `MU_CAP`, `STREAM_CAP`.
@@ -36,6 +36,7 @@ pub const stream_cap = 8192;
 pub const cap_depth_max = 3 + query_window_bits - 1;
 
 comptime {
+    assert(query_window_bits == 6);
     assert(std.math.log2_int(u32, constants.queries_max) - (query_window_bits - 1) <= 3);
     assert(stream_cap >= verifier.stream_scalars_max);
 }
@@ -84,13 +85,12 @@ pub fn merkle_cap_depth(tree: struct { queries: u32, depth: u32 }) u32 {
 
 /// The guest's witness for verifying one child (`guests/lean_ethereum.py`), built from the layout
 /// of an execution of the `2^log_bytecode`-instruction inner program at the sizes the `summary`
-/// the verifier read out of the child's `proof` announces, and from that proof's Merkle paths,
-/// whose positions and sizes its replay pinned. Nothing here says the child verifies: the guest's
+/// the verifier read out of the child's proof announces, and from what its replay read: the
+/// scalars and each query's whole Merkle path. Nothing here says the child verifies: the guest's
 /// run does. False for a child whose shape the guest does not take. Upstream: `gen_verify`.
 pub fn gen_verify(
     hints: *Hints,
     log_bytecode: u32,
-    proof: *const verifier.Proof,
     summary: *const verifier.Summary,
 ) bool {
     var layout: Layout = undefined;
@@ -101,12 +101,13 @@ pub fn gen_verify(
     });
     // The guest's buffers have fixed capacities, so its constants do not depend on a child's
     // shape. A child that verifies fits them.
-    if (!fits(&layout, proof)) return false;
+    if (!fits(&layout, summary)) return false;
     const mu = layout.shape.mu;
-    assert(proof.stream.len <= stream_cap);
+    const scalars = summary.read.scalars;
+    assert(scalars.len <= stream_cap);
     const stream = hints.reserve(.stream, stream_cap);
-    for (stream[0..proof.stream.len], proof.stream) |*cell, scalar| cell.* = scalar;
-    @memset(stream[proof.stream.len..], E.zero);
+    for (stream[0..scalars.len], scalars) |*cell, scalar| cell.* = scalar;
+    @memset(stream[scalars.len..], E.zero);
     // The table sumcheck's round count, which the guest certifies is the largest of the taus,
     // and every table's log height, which the guest certifies against its row count.
     var tau_max: u32 = 0;
@@ -119,11 +120,12 @@ pub fn gen_verify(
     var levels: WhirLevels = undefined;
     if (!levels.init(.{ .mu = mu, .log_inv_rate = summary.log_inv_rate })) return false;
     assert(levels.config.levels >= 1);
-    return merkle_hints(hints, &levels, proof);
+    const zeros = (@as(u32, 1) << constants.folding_factor_initial) - layout.shape.n_lanes;
+    return merkle_hints(hints, &levels, zeros, summary.read.openings);
 }
 
 /// Whether each bus side stacks within `mu_cap` and the stream within `stream_cap`.
-fn fits(layout: *const Layout, proof: *const verifier.Proof) bool {
+fn fits(layout: *const Layout, summary: *const verifier.Summary) bool {
     var kappas: [vm_layout.blocks_max]u32 = undefined;
     var offsets: [vm_layout.blocks_max]u64 = undefined;
     const sides = [3][]const vm_layout.Block{ &layout.push, &layout.pull, &layout.count };
@@ -134,7 +136,7 @@ fn fits(layout: *const Layout, proof: *const verifier.Proof) bool {
     }
     assert(sides[0].len == sides[1].len);
     assert(sides[2].len == vm_layout.count_blocks_count);
-    return proof.stream.len <= stream_cap;
+    return summary.read.scalars.len <= stream_cap;
 }
 
 /// The first column of each column group: a maximal run of committed columns, in compact order,
@@ -277,66 +279,179 @@ fn block_group_order(hints: *Hints, log_bytecode: u32, layout: *const Layout) vo
     });
 }
 
-/// The stacked WHIR opening's Merkle witness, per level: each query's leaf row and the children
-/// of every node it climbs through below the level's cap, then the cap, every node of the top
-/// `merkle_cap_depth` levels the queries reach, and which of its nodes they reach. The upper
-/// tree is shared by a level's queries; a subtree no query reaches stays zero, unread. False for
-/// a path of another height than its tree's. Upstream: `merkle_hints`.
-fn merkle_hints(hints: *Hints, levels: *const WhirLevels, proof: *const verifier.Proof) bool {
-    const count = @min(levels.config.levels, proof.merkle_openings.len);
+/// The stacked WHIR opening's Merkle witness, per level, as the guest walks it (`opening_queries`):
+/// the distinct query positions in increasing order, each with the first query sampling it, its
+/// path's tie to the one before, its row (at level 0 past its `zeros`) and its siblings below the
+/// cap. Then each other query with the one that opened its position, the cap's nodes and which of
+/// them the queries reach. False for a path of another height or position than its tree's.
+/// Upstream: `merkle_hints`.
+fn merkle_hints(
+    hints: *Hints,
+    levels: *const WhirLevels,
+    zeros: u32,
+    openings: []const []const verifier.MerklePath,
+) bool {
+    const count = @min(levels.config.levels, @as(u32, @intCast(openings.len)));
     assert(count <= constants.phases_max);
-    for (0..count) |level| {
+    for (0..count) |level_index| {
+        const level: u32 = @intCast(level_index);
         const queries = levels.config.queries[level];
         const depth = levels.depth[level];
-        const cap_depth = merkle_cap_depth(.{ .queries = queries, .depth = depth });
-        assert(cap_depth <= depth);
-        var nodes: [2 << cap_depth_max]merkle.Node = undefined;
-        var active: [1 << cap_depth_max]E = undefined;
-        @memset(nodes[0 .. @as(u32, 2) << @intCast(cap_depth)], @splat(0));
-        @memset(active[0 .. @as(u32, 1) << @intCast(cap_depth)], E.zero);
-        const cap: Cap = .{ .nodes = &nodes, .active = &active, .depth = cap_depth };
-        for (proof.merkle_openings[level]) |*opening| {
-            if (opening.siblings.len != depth) return false;
-            if (opening.leaf_index >> @intCast(depth) != 0) return false;
-            merkle_path(hints, .{ .level = @intCast(level), .depth = depth }, &cap, opening);
-        }
-        const cap_nodes = hints.reserve(.merkle_caps, @as(u64, 4) << @intCast(cap_depth));
-        for (nodes[0 .. @as(u32, 2) << @intCast(cap_depth)], 0..) |*node, index| {
-            const digest: keccak.Digest = .{ .bytes = node.* };
-            cap_nodes[2 * index ..][0..2].* = cells.hash_to_scalars(&digest);
-        }
-        hints.push(.merkle_cap_active, active[0 .. @as(u32, 1) << @intCast(cap_depth)]);
+        const ok = merkle_level(
+            hints,
+            .{ .level = level, .queries = queries, .depth = depth },
+            zeros,
+            openings[level],
+        );
+        if (!ok) return false;
     }
     return true;
 }
 
 const Cap = struct {
     nodes: *[2 << cap_depth_max]merkle.Node,
-    active: *[1 << cap_depth_max]E,
+    active: *[2 << cap_depth_max]E,
     depth: u32,
 };
 
-/// One query's leaf row and the children of every node it climbs through below the cap, and
-/// the cap's nodes it reaches.
-fn merkle_path(
+fn merkle_level(
+    hints: *Hints,
+    tree: struct { level: u32, queries: u32, depth: u32 },
+    zeros: u32,
+    paths: []const verifier.MerklePath,
+) bool {
+    if (paths.len > constants.queries_max) return false;
+    const cap_depth = merkle_cap_depth(.{ .queries = tree.queries, .depth = tree.depth });
+    assert(cap_depth <= tree.depth);
+    var by_position: [constants.queries_max]u32 = undefined;
+    for (by_position[0..paths.len], 0..) |*slot, query| slot.* = @intCast(query);
+    const SortCtx = struct {
+        paths: []const verifier.MerklePath,
+        fn less(ctx: @This(), a: u32, b: u32) bool {
+            const ia = ctx.paths[a].leaf_index;
+            const ib = ctx.paths[b].leaf_index;
+            return ia < ib or (ia == ib and a < b);
+        }
+    };
+    const order = by_position[0..paths.len];
+    std.mem.sort(u32, order, SortCtx{ .paths = paths }, SortCtx.less);
+    push_merkle_distinct(hints, tree.level, order, paths);
+    var nodes: [2 << cap_depth_max]merkle.Node = undefined;
+    var active: [2 << cap_depth_max]E = undefined;
+    const cap_len = @as(u32, 2) << @intCast(cap_depth);
+    @memset(nodes[0..cap_len], @splat(0));
+    @memset(active[0..cap_len], E.zero);
+    const cap: Cap = .{ .nodes = &nodes, .active = &active, .depth = cap_depth };
+    var before: ?u64 = null;
+    var run_start: u32 = 0;
+    while (run_start < order.len) {
+        const position = paths[order[run_start]].leaf_index;
+        var run_end = run_start + 1;
+        while (run_end < order.len and paths[order[run_end]].leaf_index == position) run_end += 1;
+        const ok = merkle_run(
+            hints,
+            .{ .level = tree.level, .depth = tree.depth },
+            zeros,
+            .{ .cap = &cap, .before = &before, .paths = paths, .run = order[run_start..run_end] },
+        );
+        if (!ok) return false;
+        run_start = run_end;
+    }
+    const cap_nodes = hints.reserve(.merkle_caps, @as(u64, 4) << @intCast(cap_depth));
+    for (nodes[0..cap_len], 0..) |*node, index| {
+        const digest: keccak.Digest = .{ .bytes = node.* };
+        cap_nodes[2 * index ..][0..2].* = cells.hash_to_scalars(&digest);
+    }
+    hints.push(.merkle_cap_active, active[0..cap_len]);
+    return true;
+}
+
+fn push_merkle_distinct(
+    hints: *Hints,
+    level: u32,
+    order: []const u32,
+    paths: []const verifier.MerklePath,
+) void {
+    assert(order.len <= paths.len);
+    var runs: u32 = 0;
+    var start: u32 = 0;
+    while (start < order.len) {
+        const position = paths[order[start]].leaf_index;
+        start += 1;
+        while (start < order.len and paths[order[start]].leaf_index == position) start += 1;
+        runs += 1;
+    }
+    assert(runs <= order.len);
+    if (level == 0) {
+        hints.push(.merkle_distinct, &.{ cells.count(runs / 2), cells.count(runs % 2) });
+    } else {
+        hints.push_one(.merkle_distinct, cells.count(runs));
+    }
+}
+
+fn merkle_run(
     hints: *Hints,
     tree: struct { level: u32, depth: u32 },
+    zeros: u32,
+    input: struct {
+        cap: *const Cap,
+        before: *?u64,
+        paths: []const verifier.MerklePath,
+        run: []const u32,
+    },
+) bool {
+    const first = input.run[0];
+    const opening = &input.paths[first];
+    if (opening.siblings.len != tree.depth) return false;
+    if (opening.leaf_index >> @intCast(tree.depth) != 0) return false;
+    if (tree.level == 0 and zeros > opening.leaf.len) return false;
+    const path_depth = tree.depth - input.cap.depth;
+    const tie: u32 = if (input.before.*) |prev| blk: {
+        const diff = opening.leaf_index ^ prev;
+        assert(diff != 0);
+        const parting: u32 = @intCast(std.math.log2_int(u64, diff));
+        break :blk if (parting < path_depth) 2 + parting else 1;
+    } else 0;
+    input.before.* = opening.leaf_index;
+    hints.push(.merkle_slots, &.{ cells.count(first), cells.count(tie) });
+    push_leaf_row(hints, tree.level, zeros, opening.leaf);
+    for (opening.siblings[0..path_depth]) |*sibling| {
+        const digest: keccak.Digest = .{ .bytes = sibling.* };
+        hints.push(.merkle_children, &cells.hash_to_scalars(&digest));
+    }
+    for (input.run[1..]) |repeat| {
+        hints.push(.merkle_repeats, &.{ cells.count(repeat), cells.count(first) });
+    }
+    climb_cap(.{ .depth = tree.depth, .path_depth = path_depth }, input.cap, opening);
+    return true;
+}
+
+fn push_leaf_row(
+    hints: *Hints,
+    level: u32,
+    zeros: u32,
+    leaf: []const @import("../field.zig").K,
+) void {
+    if (level == 0) {
+        assert(zeros <= leaf.len);
+        const words = leaf[zeros..];
+        const row = hints.reserve(.merkle_leaf_rows, words.len);
+        for (row, words) |*cell, word| cell.* = .{ .c0 = word.word, .c1 = 0 };
+        return;
+    }
+    assert(leaf.len % 2 == 0);
+    const row = hints.reserve(.merkle_leaf_rows, leaf.len / 2);
+    for (row, 0..) |*cell, index| {
+        cell.* = .{ .c0 = leaf[2 * index].word, .c1 = leaf[2 * index + 1].word };
+    }
+}
+
+fn climb_cap(
+    tree: struct { depth: u32, path_depth: u32 },
     cap: *const Cap,
     opening: *const verifier.MerklePath,
 ) void {
     assert(opening.siblings.len == tree.depth);
-    assert(cap.depth <= tree.depth);
-    // Level 0's rows are K lanes, a cell each; deeper ones E words, two lanes a cell.
-    const row_cells = if (tree.level == 0) opening.leaf.len else opening.leaf.len / 2;
-    const row = hints.reserve(.merkle_leaf_rows, row_cells);
-    for (row, 0..) |*cell, index| {
-        cell.* = if (tree.level == 0)
-            .{ .c0 = opening.leaf[index].word, .c1 = 0 }
-        else
-            .{ .c0 = opening.leaf[2 * index].word, .c1 = opening.leaf[2 * index + 1].word };
-    }
-    const path_depth = tree.depth - cap.depth;
-    const children = hints.reserve(.merkle_children, 4 * @as(u64, path_depth));
     var node = merkle.hash_leaf(opening.leaf);
     var index: u64 = (@as(u64, 1) << @intCast(tree.depth)) + opening.leaf_index;
     for (opening.siblings, 0..) |*sibling, height| {
@@ -344,13 +459,10 @@ fn merkle_path(
         const right = index & 1 == 1;
         const left_digest = if (right) sibling_digest else node;
         const right_digest = if (right) node else sibling_digest;
-        if (height < path_depth) {
-            children[4 * height ..][0..2].* = cells.hash_to_scalars(&left_digest);
-            children[4 * height + 2 ..][0..2].* = cells.hash_to_scalars(&right_digest);
-        } else {
+        if (height >= tree.path_depth) {
             cap.nodes[@intCast(index)] = node.bytes;
             cap.nodes[@intCast(index ^ 1)] = sibling.*;
-            cap.active[@intCast(index >> 1)] = E.one;
+            cap.active[@intCast(index)] = E.one;
         }
         node = merkle.hash_pair(.{ .left = &left_digest.bytes, .right = &right_digest.bytes });
         index >>= 1;

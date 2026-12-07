@@ -80,6 +80,8 @@ pub const Options = struct {
     gpow: *vm.GPow,
     stream: []E,
     openings: *pcs.Openings,
+    proof_buffer: []u8,
+    low_memory: bool = false,
 };
 
 /// The witness `build_witness` leaves on the arena: the streams, and the statement.
@@ -119,7 +121,7 @@ pub fn aggregate(target: *Aggregate, options: *const Options) Error!void {
     try prove_witness(target, options);
     // The witness goes with the arena.
     target.witness.streams = &.{};
-    assert(target.proof.bytecode_point_count == options.guest.bytecode_vars);
+    assert(target.proof.defer_claim.point_count == options.guest.bytecode_vars);
     assert(arena.used >= mark.used);
 }
 
@@ -134,9 +136,12 @@ pub fn build_witness(target: *Aggregate, options: *const Options) Error!void {
     // The request's checks, on the claim lists alone, before any costly work.
     for (options.children) |child| {
         if (!proof_file.is_sorted(&child.claims)) return error.InvalidChild;
-        if (child.proof.bytecode_point_count != options.guest.bytecode_vars) {
+        if (child.proof.defer_claim.point_count != options.guest.bytecode_vars) {
             return error.InvalidChild;
         }
+    }
+    if (options.output == .only and !proof_file.is_sorted(options.output.only)) {
+        return refuse(target, "the requested claim lists are not strictly sorted");
     }
     const arena = options.arena;
     const arena_bytes = witness_arena_bytes(options);
@@ -189,13 +194,16 @@ pub fn prove_witness(target: *Aggregate, options: *const Options) Error!void {
         .gpow = options.gpow,
         .stream = options.stream,
         .openings = options.openings,
+        .low_memory = options.low_memory,
     }) catch return error.ProvingFailed;
-    const claim = &target.witness.claim;
-    target.proof.bytecode_point_count = claim.point_count;
-    @memcpy(target.proof.bytecode_point[0..claim.point_count], claim.point_slice());
-    target.proof.proof = target.proved.proof();
+    const len = target.proved.proof_len();
+    if (len > options.proof_buffer.len) return error.ProvingFailed;
+    target.proof = .{
+        .defer_claim = target.witness.claim,
+        .proof = target.proved.write_proof(options.proof_buffer),
+    };
     target.stats = target.proved.stats;
-    assert(target.proof.proof.stream.len > 0);
+    assert(target.proof.proof.len > 0);
 }
 
 fn refuse(target: *Aggregate, reason: []const u8) Error {
@@ -231,7 +239,11 @@ fn check_request(target: *Aggregate, options: *const Options) Error!void {
 const DaPick = struct { pick: u32, root: ?[32]u8 };
 
 fn pick_da(target: *Aggregate, options: *const Options) Error!DaPick {
-    const result = try pick_da_choose(target, options);
+    var result = try pick_da_choose(target, options);
+    const commitment: ?*const [32]u8 = if (result.root) |*root| root else null;
+    if (std.mem.allEqual(u8, &verifier.da.digest(commitment), 0)) {
+        result.pick = @intCast(options.children.len);
+    }
     assert(result.pick <= options.children.len);
     // A child's slot is picked only for its root.
     if (result.pick < options.children.len) assert(result.root != null);
@@ -269,6 +281,17 @@ fn pick_da_choose(target: *Aggregate, options: *const Options) Error!DaPick {
     return .{ .pick = own, .root = null };
 }
 
+const FreshPoint = struct {
+    point: [guest_file.bytecode_vars_max]E,
+    count: u32,
+
+    fn slice(fp: *const FreshPoint) []const E {
+        assert(fp.count <= guest_file.bytecode_vars_max);
+        assert(fp.count > 0);
+        return fp.point[0..fp.count];
+    }
+};
+
 /// What a node's witness is built from, on the arena.
 const Scratch = struct {
     hints: Hints,
@@ -277,7 +300,7 @@ const Scratch = struct {
     raw_lean_sphincs: []u32,
     lean_xmss: coverage.Region(LeanXmssClaim),
     lean_sphincs: coverage.Region(LeanSphincsClaim),
-    summaries: [max_recursions]verifier.Summary,
+    fresh_points: [max_recursions]FreshPoint,
     /// Each child's deferred claim, and the fresh one its verification raises.
     carried: [max_recursions]DeferredClaim,
     fresh: [max_recursions]DeferredClaim,
@@ -379,7 +402,7 @@ fn replay_children(scratch: *Scratch, options: *const Options) Error!void {
         deferred.bytecode_sums(resources, guest, point, &scratch.carried_sums[index]);
         scratch.carried[index].from_sums(point, &scratch.carried_sums[index]);
         scratch.public_inputs[index] = statement.statement_digest(
-            &guest.fs_seed,
+            &guest.fiat_shamir_iv,
             &child.claims,
             &scratch.carried[index],
         );
@@ -390,11 +413,13 @@ fn replay_children(scratch: *Scratch, options: *const Options) Error!void {
             options.verifier_memory,
             &guest.program.bytecode,
             &bytes,
-            &child.proof.proof,
+            child.proof.proof,
         ) catch return error.InvalidChild;
-        scratch.summaries[index] = summary.*;
+        const point = summary.bytecode_point_slice();
         // The bus's bytecode point has a coordinate per variable of the guest's bytecode.
-        assert(summary.bytecode_point_count == guest.bytecode_vars);
+        assert(point.len == guest.bytecode_vars);
+        scratch.fresh_points[index].count = @intCast(point.len);
+        @memcpy(scratch.fresh_points[index].point[0..point.len], point);
     }
     assert(options.children.len <= max_recursions);
 }
@@ -464,10 +489,11 @@ fn raw_arena_bytes(comptime SignatureWitness: type) u64 {
     return result;
 }
 
-/// The most a node's hints hold, from its inputs: what sizes their log and their streams.
+/// The most `build_witness` pushes on the arena for these options: the witness it leaves, and
+/// the scratch it builds it in at its deepest.
 fn witness_bound(options: *const Options) Bound {
-    // `meta`, `fs_seed`, two splits, the deferred claim's batch, the DA's challenge, count and
-    // pick.
+    // `meta`, `fiat_shamir_iv`, two splits, the deferred claim's batch, the DA's challenge, count
+    // and pick.
     var bound: Bound = .{
         .entries = 1 + 1 + 2 + 2 + 3,
         .values = 8 + 2 + 2 * 3 + deferred.batch_messages_max + 1 + 3,
@@ -509,13 +535,14 @@ fn child_bound(child: *const Child) Bound {
             child_file.stream_cap + 1 + vm.layout.tables_count + vm.layout.columns_count +
             vm.layout.blocks_max,
     };
-    const cap_values = (4 << child_file.cap_depth_max) + (1 << child_file.cap_depth_max);
-    for (child.proof.proof.merkle_openings) |phase| {
-        bound.add(.{ .entries = 2, .values = cap_values });
-        for (phase) |*path| {
-            bound.add(.{ .entries = 2, .values = path.leaf.len + 4 * path.siblings.len });
-        }
-    }
+    const per_level_entries: u64 = 3 + constants.queries_max * (2 + constants.height_max);
+    const per_level_values: u64 = 2 + (4 << child_file.cap_depth_max) +
+        (2 << child_file.cap_depth_max) +
+        constants.queries_max * (2 + constants.leaf_words_max + 2 * constants.height_max);
+    bound.add(.{
+        .entries = constants.whir_levels_max * per_level_entries,
+        .values = constants.whir_levels_max * per_level_values,
+    });
     assert(bound.entries > slots);
     assert(bound.values > child_file.stream_cap);
     return bound;
@@ -562,7 +589,7 @@ fn push_witness(
         .da_commitment = if (pick.root != null) &target.da_commitment else null,
     };
     target.witness.public_input = statement.statement_digest(
-        &guest.fs_seed,
+        &guest.fiat_shamir_iv,
         &target.claims,
         &target.witness.claim,
     );
@@ -570,8 +597,8 @@ fn push_witness(
     assert(proof_file.is_sorted(&target.claims));
 }
 
-/// `meta`, `fs_seed`, then both lists in the guest's order, leanXMSS first: each one's split and
-/// its declared claims, then the duplicates.
+/// `meta`, `fiat_shamir_iv`, then both lists in the guest's order, leanXMSS first: each one's split
+/// and its declared claims, then the duplicates.
 fn push_header(hints: *Hints, scratch: *const Scratch, options: *const Options) void {
     const xmss = &scratch.lean_xmss;
     const sphincs = &scratch.lean_sphincs;
@@ -587,7 +614,7 @@ fn push_header(hints: *Hints, scratch: *const Scratch, options: *const Options) 
     };
     const slot = hints.reserve(.meta, meta.len);
     for (slot, meta) |*cell, value| cell.* = cells.count(value);
-    hints.push(.fs_seed, &options.guest.fs_seed);
+    hints.push(.fiat_shamir_iv, &options.guest.fiat_shamir_iv);
     const lists = [2][]const u8{
         std.mem.sliceAsBytes(xmss.signers),
         std.mem.sliceAsBytes(sphincs.signers),
@@ -669,8 +696,8 @@ fn push_children(scratch: *Scratch, options: *const Options) Error!void {
     const hints = &scratch.hints;
     const resources: eq.Resources = .{ .pool = options.pool, .arena = options.arena };
     assert(options.children.len <= max_recursions);
-    for (scratch.summaries[0..options.children.len], 0..) |*summary, index| {
-        const point = summary.bytecode_point_slice();
+    for (scratch.fresh_points[0..options.children.len], 0..) |*fresh_point, index| {
+        const point = fresh_point.slice();
         assert(point.len == guest.bytecode_vars);
         deferred.bytecode_sums(resources, guest, point, &scratch.fresh_sums[index]);
         scratch.fresh[index].from_sums(point, &scratch.fresh_sums[index]);
@@ -687,12 +714,14 @@ fn push_children(scratch: *Scratch, options: *const Options) Error!void {
         carried.cells_write(hints.reserve(.child_defer, carried.cells_count()));
         const digest: keccak.Digest = .{ .bytes = verifier.da.digest(child.claims.da_commitment) };
         hints.push(.child_da, &cells.hash_to_scalars(&digest));
-        const verified = child_file.gen_verify(
-            hints,
-            guest.log_bytecode,
-            &child.proof.proof,
-            &scratch.summaries[index],
-        );
+        const bytes = prove_file.public_input_bytes(&scratch.public_inputs[index]);
+        const summary = verifier.replay_unchecked(
+            options.verifier_memory,
+            &guest.program.bytecode,
+            &bytes,
+            child.proof.proof,
+        ) catch return error.InvalidChild;
+        const verified = child_file.gen_verify(hints, guest.log_bytecode, summary);
         if (!verified) return error.InvalidChild;
     }
 }

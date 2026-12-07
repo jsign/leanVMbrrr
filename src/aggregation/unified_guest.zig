@@ -127,8 +127,8 @@ test "zkdsl: the unified guest is upstream's, byte for byte, with its stacked by
     try zkdsl.dump.write_program(&writer, &compiled);
     const recorded = try load_guest(allocator, want);
     const compiled_guest = try load_guest(allocator, ours);
-    try std.testing.expect(compiled_guest.fs_seed[0].equal(recorded.fs_seed[0]));
-    try std.testing.expect(compiled_guest.fs_seed[1].equal(recorded.fs_seed[1]));
+    try std.testing.expect(compiled_guest.fiat_shamir_iv[0].equal(recorded.fiat_shamir_iv[0]));
+    try std.testing.expect(compiled_guest.fiat_shamir_iv[1].equal(recorded.fiat_shamir_iv[1]));
     try std.testing.expectEqualSlices(
         u64,
         recorded.stacked_bytecode(),

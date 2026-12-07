@@ -56,8 +56,8 @@ pub const Guest = struct {
     compiled: isa.CompiledProgram,
     program: isa.Program,
     /// The guest's Fiat-Shamir IV as the two words a statement carries it in. Upstream:
-    /// `fs_seed`.
-    fs_seed: [2]E,
+    /// `fiat_shamir_iv_scalars`.
+    fiat_shamir_iv: [2]E,
     /// The bytecode's log size, which the placeholders were computed at. Upstream: `kbc`.
     log_bytecode: u32,
     /// Variables of a bytecode claim's point. Upstream: `bytecode_vars`.
@@ -79,7 +79,7 @@ pub const Guest = struct {
         target.log_bytecode = std.math.log2_int(u64, instructions);
         target.bytecode_vars = target.log_bytecode + constants.bus_bits;
         if (target.bytecode_vars <= block_vars) return error.GuestShape;
-        target.fs_seed = cells.hash_to_scalars(&target.program.bytecode.fiat_shamir_iv);
+        target.fiat_shamir_iv = cells.hash_to_scalars(&target.program.bytecode.fiat_shamir_iv);
         target.rows = try bytecode_rows(target.program.stacked_bytecode);
         const words = target.program.stacked_bytecode.len;
         assert(words == @as(u64, 1) << @intCast(target.bytecode_vars));

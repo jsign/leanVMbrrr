@@ -1,6 +1,6 @@
 //! `aggregate` against upstream's: the four aggregation workloads of `vectors/generated/
 //! workloads/`, each what upstream's `aggregate` was called with (`inputs.bin`), the witness and
-//! statement it handed its prover (`streams.bin`, `public_input.bin`), the proof (`proof.wire`),
+//! statement it handed its prover (`streams.bin`, `public_input.bin`), the proof (`proof.bin`),
 //! and what it returned (`output.bin`). Then upstream's own tests of the crate that need no
 //! compiler, on the signers and children those workloads hold.
 //!
@@ -27,7 +27,7 @@ const Inputs = testing_file.Inputs;
 const AggregateProof = aggregation.AggregateProof;
 const AggregateClaims = aggregation.AggregateClaims;
 
-const workloads = [_][]const u8{ "xmss1400", "sphincs500", "blobs32", "recursion2" };
+const workloads = [_][]const u8{ "xmss1300", "sphincs500", "blobs32", "recursion2" };
 /// Proving is a release build's: Debug's field arithmetic is too slow for it.
 const proving = builtin.mode != .debug;
 const workers = if (proving) 8 else 4;
@@ -112,9 +112,9 @@ fn workload(harness: *Harness, inputs: *const Inputs, case: Workload) !void {
             std.debug.print("{s}: {t} {any}\n", .{ case.name, err, node.proved.failure });
             return err;
         };
-        const expected = try read(gpa, .{ .name = case.name, .file = "proof.wire" });
+        const expected = try read(gpa, .{ .name = case.name, .file = "proof.bin" });
         defer gpa.free(expected);
-        try std.testing.expectEqualSlices(u8, expected, node.proof.proof.to_bytes(harness.encoded));
+        try std.testing.expectEqualSlices(u8, expected, node.proof.proof);
         const bytes = node.proof.to_bytes(harness.encoded);
         try std.testing.expectEqualSlices(u8, case.output.proof, bytes);
     }
@@ -145,22 +145,24 @@ fn expect_witness(harness: *Harness, case: Workload) !void {
     var claims_buffer: [1 << 20]u8 = undefined;
     const claims = node.claims.to_bytes(&claims_buffer);
     try std.testing.expectEqualSlices(u8, case.output.claims, claims);
-    var point_buffer: [8 + 16 * 64]u8 = undefined;
-    const point = proof_file.encode_point(node.witness.claim.point_slice(), &point_buffer);
-    try std.testing.expectEqualSlices(u8, case.output.proof[0..point.len], point);
+    var claim_buffer: [16 * (64 + 1)]u8 = undefined;
+    const claim = proof_file.encode_claim(
+        node.witness.claim.point_slice(),
+        node.witness.claim.value,
+        &claim_buffer,
+    );
+    try std.testing.expectEqualSlices(u8, case.output.proof[0..claim.len], claim);
 }
 
 /// Upstream's aggregate verifies against its claims, and not with a byte of it flipped.
 fn expect_verdicts(harness: *Harness, output: *const Output) !void {
     const gpa = std.testing.allocator;
     const guest = harness.guest;
-    assert(output.proof.len > 8 + 16 * guest.bytecode_vars);
+    assert(output.proof.len > 16 * (guest.bytecode_vars + 1));
     assert(output.claims.len >= 17);
     const claims = AggregateClaims.from_bytes(output.claims).?;
-    const storage = try gpa.create(verifier.Proof.Storage);
-    defer gpa.destroy(storage);
     var received: AggregateProof = undefined;
-    try std.testing.expect(received.from_bytes(guest, storage, output.proof));
+    try std.testing.expect(received.from_bytes(guest, output.proof));
     try std.testing.expect(received.verify(guest, &claims, harness.verifier_memory));
     try expect_other_claims_rejected(harness, &received, &claims);
     // The encoding is canonical: a trailing byte is no proof.
@@ -169,14 +171,15 @@ fn expect_verdicts(harness: *Harness, output: *const Output) !void {
     @memcpy(trailing[0..output.proof.len], output.proof);
     trailing[output.proof.len] = 0;
     var decoded_trailing: AggregateProof = undefined;
-    try std.testing.expect(!decoded_trailing.from_bytes(guest, storage, trailing));
-    try std.testing.expect(received.from_bytes(guest, storage, output.proof));
+    try std.testing.expect(decoded_trailing.from_bytes(guest, trailing));
+    try std.testing.expect(!decoded_trailing.verify(guest, &claims, harness.verifier_memory));
+    try std.testing.expect(received.from_bytes(guest, output.proof));
     const flipped = try gpa.dupe(u8, output.proof);
     defer gpa.free(flipped);
-    // A byte of the deferred point, then one of the VM proof's stream.
-    for ([_]u64{ 8 + 3, 8 + 16 * guest.bytecode_vars + 4 + 16 * 40 + 5 }) |position| {
+    // A byte of the deferred claim, then one of the VM proof's stream.
+    for ([_]u64{ 3, 16 * (guest.bytecode_vars + 1) + 4 + 16 * 40 + 5 }) |position| {
         flipped[@intCast(position)] ^= 0x10;
-        const decoded = received.from_bytes(guest, storage, flipped);
+        const decoded = received.from_bytes(guest, flipped);
         const memory = harness.verifier_memory;
         try std.testing.expect(!decoded or !received.verify(guest, &claims, memory));
         flipped[@intCast(position)] ^= 0x10;
@@ -211,7 +214,7 @@ const Recorded = struct {
     recursion: Inputs,
 
     fn read_from(target: *Recorded, gpa: std.mem.Allocator, harness: *const Harness) !void {
-        try testing_file.inputs_read(&target.xmss, gpa, harness.guest, "xmss1400");
+        try testing_file.inputs_read(&target.xmss, gpa, harness.guest, "xmss1300");
         errdefer target.xmss.deinit(gpa);
         try testing_file.inputs_read(&target.sphincs, gpa, harness.guest, "sphincs500");
         errdefer target.sphincs.deinit(gpa);
@@ -333,6 +336,18 @@ fn expect_coverage_refusals(harness: *Harness, recorded: *const Recorded) !void 
         .expected = error.InvalidInput,
         .reason = "more than MAX_RECURSIONS children",
     });
+    var unsorted_claims = [_]aggregation.LeanXmssClaim{
+        children[0].claims.lean_xmss[1],
+        children[0].claims.lean_xmss[0],
+    };
+    const unsorted_declare = xmss_claims(&unsorted_claims, null);
+    try harness.expect_refused(
+        .{ .children = children, .output = .{ .only = &unsorted_declare } },
+        .{
+            .expected = error.InvalidInput,
+            .reason = "the requested claim lists are not strictly sorted",
+        },
+    );
 }
 
 /// A child whose claims are out of order, or whose proof the replay cannot walk, is refused.
@@ -351,7 +366,7 @@ fn expect_child_refusals(harness: *Harness, recorded: *const Recorded) !void {
         .expected = error.InvalidChild,
     });
     var cut_proof = left.proof.*;
-    cut_proof.proof.stream = cut_proof.proof.stream[0 .. cut_proof.proof.stream.len / 2];
+    cut_proof.proof = cut_proof.proof[0 .. cut_proof.proof.len / 2];
     var cut = left;
     cut.proof = &cut_proof;
     try harness.expect_refused(.{ .children = &.{ cut, right } }, .{
@@ -369,18 +384,15 @@ fn expect_signature_refusals(harness: *Harness, recorded: *const Recorded) !void
     defer gpa.destroy(xmss);
     xmss.public_key = .from_bytes(&@as([32]u8, @splat(0)));
     xmss.message = message();
-    const key = lean_xmss.OneTimeKey.bottom(0);
     const randomizer = for (0..256) |byte| {
         const candidate: lean_xmss.Randomizer = @splat(@intCast(byte));
         const public_param = &xmss.public_key.public_param;
-        const digest = lean_xmss.wots.message_digest(public_param, key, candidate, &xmss.message);
+        const digest = lean_xmss.wots.message_digest(public_param, 0, candidate, &xmss.message);
         if (lean_xmss.wots.codeword(&digest) == null) break candidate;
     } else unreachable;
-    // Leaf index 0, then both layers: the randomizer, zero chain values, a zero path.
+    // Leaf index 0, the randomizer, zero chain values, a zero path.
     var bytes: [lean_xmss.signature_bytes]u8 = @splat(0);
-    const layer_bytes = lean_xmss.layer_signature_bytes;
     bytes[4..][0..lean_xmss.randomizer_bytes].* = randomizer;
-    bytes[4 + layer_bytes ..][0..lean_xmss.randomizer_bytes].* = randomizer;
     xmss.signature.from_bytes(&bytes);
     const invalid_signature: Refusal = .{ .expected = error.InvalidSignature };
     try harness.expect_refused(.{ .lean_xmss = xmss[0..1] }, invalid_signature);
@@ -409,7 +421,7 @@ test "aggregation: a node passes on one child's DA root" {
     try harness.init(gpa, .{ .workers = workers, .prove = true });
     defer harness.deinit();
     var inputs: Inputs = undefined;
-    try testing_file.inputs_read(&inputs, gpa, harness.guest, "xmss1400");
+    try testing_file.inputs_read(&inputs, gpa, harness.guest, "xmss1300");
     defer inputs.deinit(gpa);
     const signers = inputs.lean_xmss[0..small_leaf_size];
     const blobs = try gpa.alloc(da.Blob, 2);
@@ -472,8 +484,8 @@ const Refusal = testing_file.Refusal;
 /// Whether the harness's node verifies against its claims.
 fn node_verifies(harness: *Harness) bool {
     const node = harness.node;
-    assert(node.proof.bytecode_point_count == harness.guest.bytecode_vars);
-    assert(node.proof.proof.stream.len > 0);
+    assert(node.proof.defer_claim.point_count == harness.guest.bytecode_vars);
+    assert(node.proof.proof.len > 0);
     return node.proof.verify(harness.guest, &node.claims, harness.verifier_memory);
 }
 
@@ -799,7 +811,7 @@ test "aggregation: two overlapping leaves aggregate into one node" {
     try harness.init(gpa, .{ .workers = workers, .prove = true });
     defer harness.deinit();
     var inputs: Inputs = undefined;
-    try testing_file.inputs_read(&inputs, gpa, harness.guest, "xmss1400");
+    try testing_file.inputs_read(&inputs, gpa, harness.guest, "xmss1300");
     defer inputs.deinit(gpa);
     const big = 2 * statement.claim_group + 3;
     const signers = inputs.lean_xmss[0 .. small_leaf_size + big];

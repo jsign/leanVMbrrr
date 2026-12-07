@@ -24,7 +24,7 @@ const claim_big = claim_group * big_groups;
 /// A claim's bytes: its pubkey, then the message it signed.
 pub const claim_bytes = 64;
 
-/// The statement's fixed header, ahead of the deferred cells: the seed, the two claim-list
+/// The statement's fixed header, ahead of the deferred cells: the IV, the two claim-list
 /// digests (leanXMSS then leanSPHINCS), and the DA digest. Fed to the guest as `STMT_HEADER`,
 /// which pins where its deferred cells start. Upstream: `STATEMENT_HEADER`.
 pub const statement_header = 8;
@@ -85,12 +85,12 @@ pub fn claim_list_digest(claims: []const u8) [2]E {
 /// bytecode and the proof system's version. The header cells, then the deferred cells, each
 /// hashed as its two lanes. Upstream: `statement_digest`.
 pub fn statement_digest(
-    fs_seed: *const [2]E,
+    fiat_shamir_iv: *const [2]E,
     claims: *const AggregateClaims,
     claim: *const DeferredClaim,
 ) [2]E {
     var header: [statement_header]E = undefined;
-    header[0..2].* = fs_seed.*;
+    header[0..2].* = fiat_shamir_iv.*;
     header[2..4].* = claim_list_digest(std.mem.sliceAsBytes(claims.lean_xmss));
     header[4..6].* = claim_list_digest(std.mem.sliceAsBytes(claims.lean_sphincs));
     const da_digest: keccak.Digest = .{ .bytes = verifier_da.digest(claims.da_commitment) };
