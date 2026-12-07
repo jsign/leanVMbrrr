@@ -1,0 +1,1 @@
+line 3: a backslash, which Python reads as an escape: write a string literal as `"…"`, with no backslash, quote or prefix

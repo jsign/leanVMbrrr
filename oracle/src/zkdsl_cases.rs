@@ -250,6 +250,21 @@ def main():
         let name = format!("const-placeholder-a-global-constant-may-be-a-g-power-{tag}");
         cases.push(parse(&name, &src, Expect::Ok));
     }
+    // const_placeholder.rs, const_parameter_accepts_a_full_width_named_literal
+    cases.push(parse(
+        "const-placeholder-const-parameter-accepts-a-full-width-named-literal",
+        "\
+def echo(k: Const):
+    return k
+
+def main():
+    wide = 18446744073709551617
+    p = 1
+    p[1] = echo(wide)
+    return
+",
+        Expect::Ok,
+    ));
     // const_placeholder.rs, const_chains
     cases.push(parse(
         "const-placeholder-const-chains-const",
@@ -902,6 +917,34 @@ def main():
         let name = format!("loop-frames-rebound-counter-keeps-incremental-frames-{tag}");
         cases.push(parse(&name, &source.replace("STOP", bound), Expect::Ok));
     }
+    // loop_frames.rs, a_fixed_frame_loop_stores_its_copies
+    for (tag, captured) in [("one", "a * x"), ("two", "(a + b) * x")] {
+        for iterations in [2usize, 3] {
+            let src = format!(
+                r#"
+def run(a, b):
+    out = HeapBuf(GEN ** 4)
+    for x in mul_range(1, GEN ** {iterations}):
+        pair = StackBuf(2)
+        pair[0] = x
+        pair[1] = {captured}
+        p = addr(pair)
+        out[x] = p[GEN]
+    return out[1]
+
+def main():
+    public = 1
+    public[1] = run(public[1], public[GEN])
+    return
+"#
+            );
+            cases.push(parse(
+                &format!("loop-frames-a-fixed-frame-loop-stores-its-copies-{tag}-{iterations}"),
+                &src,
+                Expect::Ok,
+            ));
+        }
+    }
 }
 
 fn miscompiles(cases: &mut Vec<Case>) {
@@ -1026,6 +1069,142 @@ fn miscompiles(cases: &mut Vec<Case>) {
         "def one():\n    x = hint_witness(\"x\")\n    assert x == 1\n    return x\n\ndef main():\n    y = one() ** 0\n    return\n",
         Expect::Ok,
     ));
+    // miscompiles.rs, valued_return_in_main_is_rejected
+    let check = "def check(v):\n    assert v == 1\n    return v\n\n";
+    for (tag, src) in [
+        (
+            "call",
+            format!("{check}def main():\n    x = hint_witness(\"x\")\n    return check(x)\n"),
+        ),
+        (
+            "div",
+            "def main():\n    x = hint_witness(\"x\")\n    return 1 / (x + 2)\n".to_string(),
+        ),
+        ("const", "def main():\n    return 0\n".to_string()),
+    ] {
+        cases.push(parse(
+            &format!("miscompiles-valued-return-in-main-is-rejected-{tag}"),
+            &src,
+            Expect::CompileError("`return` in `main` takes no value"),
+        ));
+    }
+    // miscompiles.rs, copy_removal_keeps_every_path
+    for (tag, src) in [
+        (
+            "honest-0",
+            "def f(c, y, w, v):\n    x = StackBuf(1)\n    if c == 0:\n        x[0] = 1\n    else:\n        x[0] = y\n    z = x[0] * w\n    assert z == v\n    return 0\n\ndef main():\n    r = f(GEN, GEN ** 3, GEN ** 5, GEN ** 8)\n    return\n",
+        ),
+        (
+            "honest-1",
+            "def f(x, c, a, b):\n    r = match(log(c), range(0, 2), lambda i: g(x, a, b, i))\n    return r\n\n@inline\ndef g(x, a, b, i: Const):\n    if const(i == 0):\n        t = a * b\n        assert t == x\n        y = 0\n    else:\n        u = a + b\n        y = u * u\n    return y\n\ndef main():\n    r = f(GEN ** 2, GEN, GEN ** 3, GEN ** 4)\n    return\n",
+        ),
+        (
+            "honest-2",
+            "def f(a, v, c):\n    t = a * a\n    if c == 0:\n        assert t == v\n    return 0\n\ndef main():\n    r = f(GEN, GEN ** 5, GEN)\n    return\n",
+        ),
+        (
+            "honest-3",
+            "def f(c, a, b, p):\n    r = match(log(c), range(0, 2), lambda i: g(a, b, p, i))\n    return r\n\n@inline\ndef g(a, b, p, i: Const):\n    if const(i == 0):\n        t = a * b\n        s = StackBuf(1)\n        s[0] = t\n        if p == 0:\n            print(a)\n        else:\n            print(b)\n        y = t * s[0]\n    else:\n        t2 = a + b\n        s2 = StackBuf(1)\n        s2[0] = t2\n        if p == 0:\n            print(b)\n        else:\n            print(a)\n        y = p * b\n    return y\n\ndef main():\n    r = f(GEN ** 0, GEN ** 3, GEN ** 4, GEN)\n    assert r == GEN ** 14\n    return\n",
+        ),
+        (
+            "failing",
+            "def f(a, b):\n    v = a * b\n    if a == GEN:\n        return 0\n    assert a + b == v\n    return v\n\ndef main():\n    r = f(GEN ** 2, GEN ** 3)\n    return\n",
+        ),
+    ] {
+        cases.push(parse(&format!("miscompiles-copy-removal-keeps-every-path-{tag}"), src, Expect::Ok));
+    }
+    // miscompiles.rs, fused_match_evaluates_its_selector_first
+    let head = "@inline\ndef sel(saved):\n    first = HeapBuf(1)\n    saved[1] = first\n    return GEN\n\n@inline\ndef arg():\n    second = HeapBuf(1)\n    return second\n\ndef f(p, i: Const):\n    return p * GEN ** (10 * i)\n\ndef main():\n    saved = HeapBuf(1)\n";
+    for (tag, arms) in [
+        ("fused", "range(0, 2), lambda i: f(arg(), i)"),
+        ("split", "range(0, 1), lambda i: f(arg(), i), range(1, 2), lambda i: f(arg() * 1, i)"),
+    ] {
+        let src =
+            format!("{head}    r = match(log(sel(saved)), {arms})\n    assert r == saved[1] * GEN ** 11\n    return\n");
+        cases.push(parse(
+            &format!("miscompiles-fused-match-evaluates-its-selector-first-{tag}"),
+            &src,
+            Expect::Ok,
+        ));
+    }
+    // miscompiles.rs, source_python_reads_otherwise_is_rejected
+    for (tag, src, want) in [
+        ("cr-comment", "def main():\n    x = hint_witness(\"x\")  # note\r    assert x == 1\n    return\n", "control character '\\r'"),
+        ("crlf-cr", "def main():\r\n    x = hint_witness(\"x\")  # note\r    assert x == 1\r\n    return\r\n", "control character '\\r'"),
+        ("ff", "def main():\n    x = hint_witness(\"x\")\n    p = GEN ** 0\n    if x == 1:\n        p[1] = 7\n   \x0c    assert x == 2\n    return\n", "control character '\\u{c}'"),
+        ("vt", "def main():\n    x = hint_witness(\"x\")\n\x0b   assert x == 1\n    return\n", "control character '\\u{b}'"),
+        ("nul", "def main():\n    x = hint_witness(\"x\")\n    assert x == 1  # \0\n    return\n", "control character '\\0'"),
+        ("nfkc-1", "def main():\n    x = hint_witness(\"x\")\n    \u{1d431} = 5\n    p = GEN ** 0\n    p[1] = x\n    return\n", "non-ASCII"),
+        ("nfkc-2", "def main():\n    \u{ff58} = hint_witness(\"x\")\n    return\n", "non-ASCII"),
+        ("nfkc-print", "def main():\n    x = hint_witness(\"x\")\n    print(\"#\", \u{1d431})\n    return\n", "non-ASCII"),
+        ("tab-indent", "def main():\n\tx = hint_witness(\"x\")\n\tif x == 1:\n        p = GEN ** 0\n        p[1] = 7\n\tassert x == 2\n\treturn\n", "a tab in the indentation"),
+    ] {
+        cases.push(parse(
+            &format!("miscompiles-source-python-reads-otherwise-is-rejected-{tag}"),
+            src,
+            Expect::ParseError(want),
+        ));
+    }
+    cases.push(parse(
+        "miscompiles-source-python-reads-otherwise-accepted",
+        "def main():\r\n    x =\thint_witness(\"x\")  # r\u{e9}sum\u{e9}\r\n\t# a tab-indented comment\r\n    print(\"\u{e9}\", x)\r\n    return\r\n",
+        Expect::Ok,
+    ));
+    // miscompiles.rs, binding_named_gen_is_rejected
+    let gen_main = "def main():\n    x = hint_witness(\"x\")\n";
+    for (tag, src, want) in [
+        ("assign", format!("{gen_main}    GEN = x\n    assert GEN == 2\n    return\n"), "`GEN` is the generator"),
+        ("param", format!("def check(GEN):\n    assert GEN == 2\n    return\n\n{gen_main}    check(x)\n    return\n"), "`GEN` is the generator"),
+        ("unroll", format!("{gen_main}    for GEN in unroll(0, 2):\n        assert x != GEN\n    return\n"), "`GEN` is the generator"),
+        ("lambda", format!("{gen_main}    r = match(log(x), range(0, 2), lambda GEN: GEN)\n    return\n"), "`GEN` is the generator"),
+        ("comp", format!("{gen_main}    out = StackBuf(2)\n    keccak_cells([GEN for GEN in unroll(0, 2)], out)\n    return\n"), "comprehension"),
+        ("tuple", format!("{gen_main}    GEN, y = f(x)\n    return\n"), "`GEN` is the generator"),
+    ] {
+        cases.push(parse(
+            &format!("miscompiles-binding-named-gen-is-rejected-{tag}"),
+            &src,
+            Expect::ParseError(want),
+        ));
+    }
+    cases.push(parse(
+        "miscompiles-binding-named-gen-accepted",
+        &format!("{gen_main}    gen = x\n    GEN_X = x\n    assert gen == GEN_X\n    return\n"),
+        Expect::Ok,
+    ));
+    // miscompiles.rs, def_named_like_a_constant_is_rejected
+    for (tag, src, want) in [
+        ("const", format!("f = 3\n\ndef f(a):\n    return a\n\n{gen_main}    y = f(x)\n    assert y == f\n    return\n"), "reserved"),
+        ("array", format!("A = [3]\n\ndef A(a):\n    return a\n\n{gen_main}    y = A(x)\n    assert y == A[0]\n    return\n"), "reserved"),
+        ("generic", format!("def f[T](a):\n    return a\n\n{gen_main}    return\n"), "plain identifier"),
+    ] {
+        cases.push(parse(
+            &format!("miscompiles-def-named-like-a-constant-is-rejected-{tag}"),
+            &src,
+            Expect::ParseError(want),
+        ));
+    }
+    // miscompiles.rs, string_syntax_python_reads_otherwise_is_rejected
+    for (tag, src) in [
+        ("escape-0", format!("{gen_main}    y = hint_witness(\"y\\\")  # \"); assert x == 1\n    return\n")),
+        ("escape-1", format!("{gen_main}    print(\"x\\\", x)  # \"); assert x == 1\n    return\n")),
+        ("triple", format!("{gen_main}    y = hint_witness(\"\"\"y\")  # \"\"\"); assert x == 1\n    return\n")),
+        ("fstring-0", format!("{gen_main}    print(\"x\"f\"{{check(x)}}\", x)\n    return\n")),
+        ("fstring-1", format!("{gen_main}    y = hint_witness(\"y\" f\"{{check(x)}}\")\n    return\n")),
+        ("concat", format!("{gen_main}    print(\"a\"\"b\", x)\n    return\n")),
+        ("ann-dq", format!("def check(v) -> \"\"\":\n    v = 1  # \"\"\":\n    assert v == 1\n    return\n\n{gen_main}    check(x)\n    return\n")),
+        ("ann-sq", format!("def check(v) -> ''':\n    v = 1  # ''':\n    assert v == 1\n    return\n\n{gen_main}    check(x)\n    return\n")),
+    ] {
+        cases.push(parse(
+            &format!("miscompiles-string-syntax-python-reads-otherwise-is-rejected-{tag}"),
+            &src,
+            Expect::ParseError("Python"),
+        ));
+    }
+    cases.push(parse(
+        "miscompiles-string-syntax-accepted",
+        &format!("{gen_main}    print(\"x # it's\", x)  # a \"quote\", a 'quote', a \\ and \"\"\"\n    return\n"),
+        Expect::Ok,
+    ));
 }
 
 fn pack64x2(cases: &mut Vec<Case>) {
@@ -1075,9 +1254,28 @@ def main():
 
 fn py_source(cases: &mut Vec<Case>) {
     // py_source.rs, snark_lib_import_forms
-    for (tag, import) in [("import", "import snark_lib"), ("from", "from snark_lib import *")] {
+    for (tag, import) in [
+        ("import", "import snark_lib"),
+        ("from", "from snark_lib import *"),
+        ("comment", "from  snark_lib  import  *  # tooling"),
+    ] {
         let src = format!("{import}\ndef main():\n    return\n");
         cases.push(parse(&format!("py-source-snark-lib-import-forms-{tag}"), &src, Expect::Ok));
+    }
+    // py_source.rs, snark_lib_import_holds_nothing_else
+    let import_main = "def main():\n    p = GEN ** 0\n    x = p[1]\n";
+    for (tag, src) in [
+        ("inline-stmt", format!("{import_main}    from snark_lib import GEN; assert x == 0\n    return\n")),
+        ("nested", format!("{import_main}    from snark_lib import *\n    return\n")),
+        ("top-semi", "from snark_lib import *; assert 1 == 0\ndef main():\n    return\n".to_string()),
+        ("specific", "from snark_lib import GEN\ndef main():\n    return\n".to_string()),
+        ("alias", "import snark_lib as s\ndef main():\n    return\n".to_string()),
+    ] {
+        cases.push(parse(
+            &format!("py-source-snark-lib-import-holds-nothing-else-{tag}"),
+            &src,
+            Expect::ParseError("the `snark_lib` import must be"),
+        ));
     }
     // py_source.rs, other_imports_rejected
     for (tag, import) in [("import", "import math"), ("from", "from utils import *")] {
@@ -1540,6 +1738,30 @@ def main():
     return
 ",
         Expect::CompileError("out of bounds"),
+    ));
+    // stack_bits.rs, a_stored_frame_pointer_is_read_through_its_cell
+    cases.push(parse(
+        "stack-bits-a-stored-frame-pointer-is-read-through-its-cell",
+        "\
+def main():
+    w = StackBuf(1)
+    hint_witness(w, \"v\")
+    out = probe(w[0])
+    p = 1
+    p[1] = out
+    p[GEN] = 1
+    return
+
+def probe(v):
+    run = StackBuf(2)
+    run[0] = v
+    run[1] = v * v
+    ptr = addr(run)
+    keep = HeapBuf(1)
+    keep[1] = ptr
+    return ptr[GEN]
+",
+        Expect::Ok,
     ));
 }
 

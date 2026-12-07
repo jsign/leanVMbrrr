@@ -13,7 +13,7 @@
 use std::fs;
 use std::path::Path;
 
-use stable_pcs::sumcheck::product_sumcheck;
+use stable_primitives::multilinear::product_sumcheck;
 use stable_primitives::field::F128;
 use stable_primitives::transcript::ProverState;
 
@@ -64,16 +64,15 @@ fn main() {
 
         let mut state = ProverState::new([0; 4], [0; 4]);
         let (a_row, b_row, point) = product_sumcheck(&mut state, a, b, width, scale);
-        let stream = state.into_proof().stream;
+        // No Merkle openings: the proof bytes are the scalar stream.
+        let stream = state.into_proof();
         assert_eq!(point.len(), rows.trailing_zeros() as usize);
+        assert_eq!(stream.len() % 16, 0);
         put(&mut out, &point);
         put(&mut out, &a_row);
         put(&mut out, &b_row);
-        out.extend((stream.len() as u32).to_le_bytes());
-        for scalar in &stream {
-            out.extend(scalar.c0.to_le_bytes());
-            out.extend(scalar.c1.to_le_bytes());
-        }
+        out.extend(((stream.len() / 16) as u32).to_le_bytes());
+        out.extend(&stream);
     }
     fs::write(directory.join("cases.bin"), &out).expect("write the vector");
     println!("{} ({} bytes)", directory.join("cases.bin").display(), out.len());

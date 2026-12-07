@@ -22,10 +22,9 @@
 //! `merkle.bin`, two lists:
 //!
 //! - `hash_words`: cases of a word list and its digest.
-//! - `open`: cases `num_leaves, leaf_words, row_words`, the positions as a list, then each path as
-//!   its leaf index, its `leaf_words` words and its `log2(num_leaves)` siblings. The node `i` of
-//!   level `l` is `hash_words([l, i, 0x6e6f6465])`, and word `j` of row `q` is
-//!   `q << 32 | j << 8 | 0x5a`.
+//! - `open`: cases `num_leaves, row_words`, the positions as a list, then the opening byte
+//!   count (`u64`) and its pruned opening bytes zero-padded to whole words. The node `i` of level `l`
+//!   is `hash_words([l, i, 0x6e6f6465])`, and word `j` of row `q` is `q << 32 | j << 8 | 0x5a`.
 //!
 //! `open_<log_n>_<log_inv_rate>.bin`: a stack committed with `commit` then opened with `open`, as
 //! `lean_vm_core` drives them, on a `ProverState` seeded with the IV and the public input:
@@ -34,8 +33,8 @@
 //! - the point claims as a list, each `offset, variables`, then its `variables` coordinates;
 //! - the ring-switched claims: `offset, count, variables`, then `count` points of `variables`
 //!   coordinates each;
-//! - the root `commit` sent, the proof's scalar stream as a list of `E`, and `Proof::to_bytes` as
-//!   its byte count and its bytes, zero-padded to whole words.
+//! - the root `commit` sent (four words), and `ProverState::into_proof` as its byte count and its
+//!   bytes, zero-padded to whole words.
 //!
 //! The stack is `lanes << (log_n - 6)` words, from SplitMix64 seeded with `stack_seed`, a block of
 //! 64 words at a time: a draw `d` picks the block's kind by `d % 8`, `0` all zero, `1` a copy of
@@ -130,7 +129,7 @@ fn ntt(directory: &Path) {
         }
     }
 
-    // `dim, log_d, lanes`: one lane and several, a domain below the basis's.
+    // `dim, log_d, lanes`: one lane and several, each domain matching `dim`.
     let inverses = [
         (1usize, 1usize, 1usize),
         (3, 3, 2),
@@ -138,9 +137,10 @@ fn ntt(directory: &Path) {
         (10, 10, 8),
         (12, 12, 1),
         (9, 9, 48),
+        (7, 7, 64),
+        (11, 11, 2),
+        (16, 16, 1),
     ];
-    let inverses = inverses.into_iter().chain([(9, 7, 64), (14, 11, 2), (18, 16, 1)]);
-    let inverses: Vec<_> = inverses.collect();
     out.word(inverses.len() as u64);
     for (dim, log_d, lanes) in inverses {
         let ntt = AdditiveNttF64::standard(dim);
@@ -165,7 +165,7 @@ fn ntt(directory: &Path) {
         (5, 5, 48, 3),
         (6, 6, 64, 4),
         (7, 7, 1, 1),
-        (8, 7, 3, 2),
+        (7, 7, 3, 2),
         (8, 8, 2, 3),
         (9, 9, 48, 1),
         (10, 10, 64, 2),
@@ -212,37 +212,30 @@ fn merkle(directory: &Path) {
         out.bytes(&digest);
     }
 
-    // `num_leaves, leaf_words, row_words`, positions repeated and in any order.
+    // `num_leaves, row_words`, positions repeated and in any order.
     let cases = [
-        (1usize, 4usize, 4usize),
-        (2, 1, 1),
-        (8, 64, 64),
-        (64, 64, 5),
-        (1024, 32, 32),
-        (16, 8, 3),
+        (1usize, 4usize),
+        (2, 1),
+        (8, 64),
+        (64, 5),
+        (1024, 32),
+        (16, 3),
     ];
     out.word(cases.len() as u64);
-    for (num_leaves, leaf_words, row_words) in cases {
+    for (num_leaves, row_words) in cases {
         let mut positions: Vec<usize> = (0..7).map(|_| rng.next() as usize % num_leaves).collect();
         positions.extend([0, num_leaves - 1, positions[0]]);
         let node = |level: usize, i: usize| hash_words([level as u64, i as u64, 0x6e6f_6465]);
         let row = |q: usize| (0..row_words).map(move |j| (q as u64) << 32 | (j as u64) << 8 | 0x5a);
-        let paths = open_paths(num_leaves, &positions, leaf_words, node, row);
-        for word in [num_leaves, leaf_words, row_words, positions.len()] {
+        let opening = open_paths(num_leaves, &positions, node, row);
+        for word in [num_leaves, row_words, positions.len()] {
             out.word(word as u64);
         }
         for &position in &positions {
             out.word(position as u64);
         }
-        for path in &paths {
-            out.word(path.leaf_index);
-            for word in &path.leaf {
-                out.word(word.0);
-            }
-            for sibling in &path.siblings {
-                out.bytes(sibling);
-            }
-        }
+        out.word(opening.len() as u64);
+        out.bytes(&opening);
     }
     out.write(directory, "merkle.bin");
 }
@@ -348,7 +341,7 @@ fn open_case(directory: &Path, case: (usize, usize, usize, (usize, usize, usize)
     let mut state = ProverState::new(iv, public_input);
     let committed = commit(&mut state, &stack, log_n, log_inv_rate);
     open(&mut state, committed, stack, &claims, &ring);
-    let proof = state.into_proof();
+    let wire = state.into_proof();
 
     let mut out = Out(Vec::new());
     for word in [log_n, log_inv_rate, lanes] {
@@ -370,17 +363,9 @@ fn open_case(directory: &Path, case: (usize, usize, usize, (usize, usize, usize)
     for point in &ring.points {
         out.elements(point);
     }
-    // `commit` sends the root first, as its two halves, the digest's four words.
-    let [low, high] = [proof.stream[0], proof.stream[1]];
-    for word in [low.c0, low.c1, high.c0, high.c1] {
-        out.word(word);
-    }
-    out.word(proof.stream.len() as u64);
-    for scalar in &proof.stream {
-        out.word(scalar.c0);
-        out.word(scalar.c1);
-    }
-    let wire = proof.to_bytes();
+    // `commit` sends the root first, as its two scalars, the digest's four words.
+    assert!(wire.len() >= 32);
+    out.bytes(&wire[..32]);
     out.word(wire.len() as u64);
     out.bytes(&wire);
     out.write(directory, &format!("open_{log_n}_{log_inv_rate}.bin"));

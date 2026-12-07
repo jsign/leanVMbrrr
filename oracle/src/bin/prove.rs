@@ -64,7 +64,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use verifier::layout::{GLOBAL_COLUMN_BASES, MEMORY_0, MEMORY_1, TABLE_WIDTHS};
 use vm_core::cpu::{self, KeccakLane, QKECCAK, Stats, keccak_value};
-use vm_core::{constraints, leaf, tables, witness};
+use vm_core::{constraints, leaf, tables};
 
 /// A program, its witness streams and its public input.
 type Case = (Program, Vec<(String, Vec<Vec<F128>>)>, [F128; 2]);
@@ -92,7 +92,7 @@ fn main() {
         let directory = out.join("stages").join(name);
         fs::create_dir_all(&directory).expect("create the case's directory");
         write(&directory, "stages.bin", &stages);
-        println!("{name}: {} scalars, {} stage bytes", proof.stream.len(), stages.len());
+        println!("{name}: {} proof bytes, {} stage bytes", proof.len(), stages.len());
     }
 }
 
@@ -109,7 +109,7 @@ fn export_run(directory: &Path, (program, witness, public_input): &Case) {
     let (proof, stats) =
         cpu::prove(program, witness, *public_input, vm_core::pcs::TEST_LOG_INV_RATE).expect("the run proves");
     cpu::verify(program, public_input, &proof).expect("upstream's proof verifies");
-    write(directory, "proof.wire", &proof.to_bytes());
+    write(directory, "proof.bin", &proof);
     let mut bytes = Vec::new();
     put_u64(&mut bytes, stats.cycles as u64);
     stats.table_heights.iter().for_each(|&n| put_u64(&mut bytes, n as u64));
@@ -254,7 +254,7 @@ fn prove_staged(
     witness: &[(String, Vec<Vec<F128>>)],
     public_input: [F128; 2],
     log_inv_rate: usize,
-) -> (verifier::Proof, Vec<u8>) {
+) -> (Vec<u8>, Vec<u8>) {
     let exec = cpu::execute(program, witness, public_input).expect("the case runs");
     assert!(exec.unconstrained_reads.is_empty());
     let log_mem = exec.mem.len().trailing_zeros() as usize;
@@ -276,7 +276,7 @@ fn prove_staged(
         let l = &w.layout;
         let cols = w.columns();
         let bus = leaf::prove_balance([&l.push, &l.pull, &l.count], &cols, program.stacked_bytecode(), &mut ps);
-        ps.grind(fiat_shamir::grinding_bits(cpu::n_xi_powers() as u128 - 1));
+        ps.grind(verifier::grinding_bits(cpu::n_xi_powers() as u128 - 1));
         let xi = ps.sample();
         let table_claims = constraints::prove(&airs(&l.taus, &bus, &cols, xi), &bus.point, &mut ps);
         (bus, table_claims)
@@ -297,7 +297,8 @@ fn prove_staged(
     }
     let r_pi = ps.sample();
     let mut slots = finish_claims(&w.layout, bus.claims, &table_claims, r_pi);
-    let witness::Placement { offset, n_vars } = w.layout.placements[QKECCAK];
+    let qkeccak_place = w.layout.placements[QKECCAK];
+    let (offset, n_vars) = (qkeccak_place.offset, qkeccak_place.n_vars);
     let claims = &table_claims[verifier::layout::OP_KECCAK];
     let output = keccak_gkr::OutputClaim {
         instance: claims.chi.clone(),

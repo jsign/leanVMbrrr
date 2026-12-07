@@ -1,2 +1,2 @@
 __jump_tables 0 3
-main 3 27
+main 3 26

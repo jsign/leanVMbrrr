@@ -15,7 +15,7 @@
 //!   aggregation workload runs.
 //! - `<name>/program.bin`, for `fibonacci2m` only: its own program.
 //! - `<name>/streams.bin` and `<name>/public_input.bin`: the witness streams and the public input.
-//! - `<name>/proof.wire`: the stable prover's proof, `Proof::to_bytes`.
+//! - `<name>/proof.bin`: the stable prover's proof.
 //! - `<name>/run.bin`: the rate (`u32`), then `Stats`: the cycles, the six table heights, the
 //!   committed words and the memory used (`u64` each).
 //! - `<name>/inputs.bin`, for the aggregation workloads: what `aggregate` was called with, so the
@@ -27,7 +27,7 @@
 //! - `<name>/output.bin`, for the aggregation workloads: what that `aggregate` returned, the
 //!   claims' `to_bytes` then the `AggregateProof`'s `to_bytes`, each after its length (`u32`).
 //!
-//! `[name]` writes one workload: `xmss1400`, `sphincs500`, `blobs32`, `recursion2`,
+//! `[name]` writes one workload: `xmss1300`, `sphincs500`, `blobs32`, `recursion2`,
 //! `recursion16` or `fibonacci2m`.
 
 // The writers of `program.bin`, `streams.bin` and `public_input.bin`.
@@ -151,7 +151,7 @@ impl Prover for Recording {
         witness: &[(String, Vec<Vec<E>>)],
         public_input: [E; 2],
         log_inv_rate: usize,
-    ) -> Result<(verifier::Proof, Stats), String> {
+    ) -> Result<(Vec<u8>, Stats), String> {
         let (proof, stats) = StableProver::prove(program, witness, public_input, log_inv_rate)?;
         let streams: Vec<(String, Vec<Vec<F128>>)> = witness
             .iter()
@@ -165,7 +165,7 @@ impl Prover for Recording {
             streams: dump::streams_bytes(&streams),
             public_input: dump::public_input_bytes(&public_input.map(to_f128)),
             run: run_bytes(log_inv_rate, &stats),
-            proof: proof.to_bytes(),
+            proof: proof.clone(),
         });
         Ok((proof, stats))
     }
@@ -209,14 +209,14 @@ fn leaf(n_xmss: usize, n_sphincs: usize, n_blobs: usize, seed: u64, log_inv_rate
     (claims, proof)
 }
 
-/// The node of `run_recursion` over `n` leaves of 1,400 leanXMSS signatures at rate 2, as
+/// The node of `run_recursion` over `n` leaves of 1,300 leanXMSS signatures at rate 2, as
 /// `write_leaves` builds them (`bench/src/benchmark.rs`, lines 237 to 267): leaf `k` takes signers
-/// `1400 k..1400 (k + 1)` and the blobs of seed `k`, none here. The node is at rate 1.
+/// `1300 k..1300 (k + 1)` and the blobs of seed `k`, none here. The node is at rate 1.
 fn recursion(n: usize) {
-    let all = signers_cache::get_signers::<Recording>(n * 1400);
+    let all = signers_cache::get_signers::<Recording>(n * 1300);
     let mut children = Vec::new();
     for k in 0..n {
-        let signers = all[k * 1400..(k + 1) * 1400].to_vec();
+        let signers = all[k * 1300..(k + 1) * 1300].to_vec();
         let blobs = blobs(0, k as u64);
         children.push(aggregate_recorded(&[], signers, vec![], &blobs, 2));
     }
@@ -297,7 +297,7 @@ fn write_workload(root: &Path, name: &str) {
     write(&directory, "streams.bin", &recorded.streams);
     write(&directory, "public_input.bin", &recorded.public_input);
     write(&directory, "run.bin", &recorded.run);
-    write(&directory, "proof.wire", &recorded.proof);
+    write(&directory, "proof.bin", &recorded.proof);
 }
 
 fn main() {
@@ -312,7 +312,7 @@ fn main() {
     };
     Recording::init();
     let workloads: [(&str, fn()); 6] = [
-        ("xmss1400", || drop(leaf(1400, 0, 0, 0, 2))),
+        ("xmss1300", || drop(leaf(1300, 0, 0, 0, 2))),
         ("sphincs500", || drop(leaf(0, 500, 0, 0, 1))),
         ("blobs32", || drop(leaf(0, 0, 32, 0, 1))),
         ("recursion2", || recursion(2)),

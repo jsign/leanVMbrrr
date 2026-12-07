@@ -1,0 +1,1 @@
+line 3: function name `3` is not a plain identifier. A top-level constant's name is reserved, and is substituted before parsing, so a function may not reuse one

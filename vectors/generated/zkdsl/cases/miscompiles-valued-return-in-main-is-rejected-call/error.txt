@@ -1,0 +1,1 @@
+line 7: `return` in `main` takes no value: `main` has no caller, so the value would never be computed. Bind it first, or call it as a statement

@@ -1,0 +1,1 @@
+line 4: the `snark_lib` import must be `import snark_lib` or `from snark_lib import *`, unindented and alone on its line: `from snark_lib import GEN; assert x == 0`

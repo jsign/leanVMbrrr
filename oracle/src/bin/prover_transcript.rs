@@ -120,11 +120,9 @@ fn main() {
     out.push(2);
     put_e(&mut out, state.sample());
 
-    let proof = state.into_proof();
-    let mut stream = Vec::new();
-    for &scalar in &proof.stream {
-        put_e(&mut stream, scalar);
-    }
+    // Only scalars were written (no Merkle openings), so the raw proof is the stream bytes.
+    let stream = state.into_proof();
+    assert_eq!(stream.len() % 16, 0);
     for (name, bytes) in [("script.bin", &out), ("stream.bin", &stream)] {
         fs::write(directory.join(name), bytes).expect("write the vector");
         println!("{} ({} bytes)", directory.join(name).display(), bytes.len());

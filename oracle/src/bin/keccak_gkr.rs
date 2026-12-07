@@ -88,10 +88,9 @@ impl Out {
         }
     }
 
-    fn stream(&mut self, values: &[verifier::E]) {
-        for value in values {
-            self.words(&[value.c0, value.c1]);
-        }
+    fn stream(&mut self, bytes: &[u8]) {
+        assert_eq!(bytes.len() % 16, 0);
+        self.0.extend(bytes);
     }
 }
 
@@ -159,10 +158,11 @@ fn batch(rng: &mut SplitMix64, instances: usize, depth: usize, inputs: Inputs) -
         })
         .collect();
     let mut committed = vec![F64(0); 1 << shape.stack_log()];
-    let witness = Witness::generate(shape, &states, &mut committed);
+    stable_keccak_gkr::commit_states(shape, &states, &mut committed[..shape.slots() * shape.n()]);
     for word in &mut committed[shape.slots() * shape.n()..] {
         *word = F64(rng.next());
     }
+    let witness = Witness::from_committed(shape, states.len(), &committed);
     Batch {
         shape,
         states,
@@ -223,8 +223,11 @@ fn reduction(
     let openings = batch.witness.prove(&mut ps, &batch.committed, &output);
     out.elements(&output.instance);
     out.elements(&output.lanes);
-    let stream = ps.into_proof().stream;
-    out.word(stream.len() as u64);
+    // Only scalars were sent (no Merkle openings), so the raw proof is the stream.
+    let stream = ps.into_proof();
+    assert_eq!(stream.len() % 16, 0);
+    let scalars = stream.len() / 16;
+    out.word(scalars as u64);
     out.stream(&stream);
     match &openings.outputs {
         Some(point) => {
@@ -242,14 +245,17 @@ fn reduction(
     };
     let name = format!("reduction_d{depth}_n{instances}{suffix}.bin");
     fs::write(directory.join(&name), &out.0).expect("write the vector");
-    println!("{name}: {} bytes, {} scalars", out.0.len(), stream.len());
+    println!("{name}: {} bytes, {scalars} scalars", out.0.len());
 }
 
 /// A whole batch proof, as `batch_bench::run` makes it (lines 37 to 45), checked by upstream's
 /// verifier before it is written.
 fn batch_proof(directory: &Path, rng: &mut SplitMix64, instances: usize, depth: usize) {
-    let batch = batch(rng, instances, depth, Inputs::Random);
+    let mut batch = batch(rng, instances, depth, Inputs::Random);
     let shape = batch.shape;
+    // Words past `committed_len` are not part of the commitment and remain zero.
+    batch.committed[shape.committed_len()..].fill(F64::ZERO);
+    let held = &batch.committed[..shape.committed_len()];
     let mut out = Out(Vec::new());
     batch.header(&mut out);
     out.word(LOG_INV_RATE as u64);
@@ -258,16 +264,15 @@ fn batch_proof(directory: &Path, rng: &mut SplitMix64, instances: usize, depth: 
     batch.data(&mut out);
 
     let mut ps = batch_transcript(BATCH_LABEL, shape, LOG_INV_RATE);
-    let commitment = stable_pcs::commit(&mut ps, &batch.committed, shape.stack_log(), LOG_INV_RATE);
+    let commitment = stable_pcs::commit(&mut ps, held, shape.stack_log(), LOG_INV_RATE);
     let output = output_claim(&mut ps, shape, &batch.states);
     ps.add_scalars(&output.lanes);
     let openings = batch.witness.prove(&mut ps, &batch.committed, &output);
-    open_commitment(&mut ps, commitment, batch.committed.clone(), openings);
-    let proof = ps.into_proof();
-    verifier::verify_keccak_batch(&iv, shape.n_log(), shape.depth(), LOG_INV_RATE, &proof)
+    open_commitment(&mut ps, commitment, held.to_vec(), openings);
+    let bytes = ps.into_proof();
+    verifier::verify_keccak_batch(&iv, shape.n_log(), shape.depth(), LOG_INV_RATE, &bytes)
         .expect("the batch proof verifies");
 
-    let bytes = proof.to_bytes();
     out.word(bytes.len() as u64);
     let mut padded = bytes.clone();
     padded.resize(bytes.len().div_ceil(8) * 8, 0);

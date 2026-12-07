@@ -92,7 +92,16 @@ pub fn hint_record(pc: u32, hint: &RHint, names: &mut Vec<String>, sizes: &mut V
             size,
             end,
             start_inverse,
-        } => vec![1, *ptr, *size, *end, start_inverse.0 as u32, (start_inverse.0 >> 32) as u32],
+            tail,
+        } => vec![
+            1,
+            *ptr,
+            *size,
+            *end,
+            start_inverse.0 as u32,
+            (start_inverse.0 >> 32) as u32,
+            *tail,
+        ],
         RHint::Alloc { ptr, size } => vec![2, *ptr, *size],
         RHint::AllocDyn { ptr, size } => vec![3, *ptr, *size],
         RHint::AllocArm { ptr, sel, sizes: arms } => {

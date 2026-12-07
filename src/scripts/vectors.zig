@@ -15,7 +15,7 @@ const Io = std.Io;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 /// The upstream commit every generated vector comes from. `README.md` names the same one.
-const upstream_commit = "68b4844b5e35571670eccc33059ba85110ba8289";
+const upstream_commit = "9d84a9bf3f07f812c6ad7b7126787defa8db61f4";
 const upstream_path = ".upstream/leanVM";
 const exporter_path = upstream_path ++ "/formal/lean_vm/scripts/export-rust.sh";
 const scratch_path = ".zig-cache/vectors-scratch";
@@ -26,10 +26,9 @@ const exporters_max = 64;
 /// GitHub rejects files over 100 MB, so no vector is larger.
 const file_bytes_max = 100 * 1000 * 1000;
 
-/// What we keep of each case upstream's exporter writes. It also writes the proof unpruned
-/// (`stream.bin`, `merkle_phases.bin`), which `proof.wire` already holds, and its own wall time.
+/// What we keep of each case upstream's exporter writes. It also writes its own wall time.
 const case_files = [_][]const u8{
-    "bytecode.bin", "public_input.bin", "proof.wire", "memory.bin", "trace.txt",
+    "bytecode.bin", "public_input.bin", "proof.bin", "memory.bin", "trace.txt",
 };
 
 const Entry = struct {

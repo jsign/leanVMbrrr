@@ -1,0 +1,1 @@
+line 3: non-ASCII `𝐱` outside a comment or string literal: Python reads a name NFKC-normalized

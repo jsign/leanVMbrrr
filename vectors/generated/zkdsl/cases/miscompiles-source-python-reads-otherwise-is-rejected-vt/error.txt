@@ -1,0 +1,1 @@
+line 3: control character '\u{b}', which Python reads otherwise: a lone carriage return ends a line, a form feed restarts the indentation

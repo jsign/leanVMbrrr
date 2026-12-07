@@ -1,0 +1,1 @@
+line 1: a `'`, which opens a string in Python: write a string literal as `"…"`, with no backslash, quote or prefix

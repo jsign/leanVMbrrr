@@ -1,2 +1,2 @@
-main 0 23
-__loop0_main 23 20
+main 0 22
+__loop0_main 22 18

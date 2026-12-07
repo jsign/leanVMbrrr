@@ -314,15 +314,15 @@ test "yaml_subset: a case parses, and only in its fixed shape" {
 
 test "yaml_subset: every case of a handler is read once" {
     var cases: Cases = undefined;
-    try cases.open(std.testing.allocator, "upstream/lean_xmss/ethlib/signature_index");
+    try cases.open(std.testing.allocator, "upstream/lean_sphincs/ethlib/key_gen");
     defer cases.close();
     var count: u32 = 0;
     var bytes_sum: u64 = 0;
     while (try cases.next()) |named| : (count += 1) {
-        try std.testing.expect(std.mem.startsWith(u8, named.name, "signature_index_"));
-        bytes_sum += try named.case.input("signature").?.bytes_count();
+        try std.testing.expect(std.mem.startsWith(u8, named.name, "key_gen_"));
+        bytes_sum += try named.case.input("seed").?.bytes_count();
     }
-    try std.testing.expectEqual(8, count);
-    // Six signatures of 2404 bytes, one a byte short and one a byte long.
-    try std.testing.expectEqual(8 * 2404, bytes_sum);
+    try std.testing.expectEqual(4, count);
+    // Two 32-byte seeds, one a byte short and one a byte long.
+    try std.testing.expectEqual(4 * 32, bytes_sum);
 }

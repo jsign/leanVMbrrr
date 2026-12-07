@@ -64,7 +64,7 @@
 //! A hint is its pc, its kind in `RHint`'s order, then its fields, the rest zero. A `BitsDest` is
 //! two fields, its kind (0 `Stack`, 1 `Heap`) and its offset. A name is its index among the names.
 //! 0 `FrameAddress`: `offset`. 1 `AllocFrames`: `ptr`, `size`, `end`, `start_inverse` as two
-//! `u32` (low first). 2 `Alloc`: `ptr`, `size`. 3 `AllocDyn`: `ptr`, `size`. 4 `AllocArm`: `ptr`,
+//! `u32` (low first), `tail`. 2 `Alloc`: `ptr`, `size`. 3 `AllocDyn`: `ptr`, `size`. 4 `AllocArm`: `ptr`,
 //! `sel`, the count of `sizes` and the index of the first among the arm sizes. 5 `CellAddress`:
 //! `ptr`, `cell`. 6 `WitnessStack`: name, `base`, `len`. 7 `WitnessHeap`: name, `ptr`, `lo`,
 //! `len`. 8 `Log2Ceil`: `bits`, `dst`, `nbits`, `floor`. 9 `BitDecompose`: `value`, `bits`,
@@ -579,9 +579,19 @@ mod runs {
             size: 4,
             end: 3,
             start_inverse: verifier::K(g_pow(1).0).inv(),
+            tail: 0,
         };
         let frames_program = assembled(vec![set(3, g(6)), set(4, w(0))], 8, vec![(1, frames)]);
         add("alloc-frames", frames_program, vec![]);
+        let frames_tail = RHint::AllocFrames {
+            ptr: 2,
+            size: 4,
+            end: 3,
+            start_inverse: verifier::K(g_pow(1).0).inv(),
+            tail: 2,
+        };
+        let frames_tail_program = assembled(vec![set(3, g(6)), set(4, w(0))], 8, vec![(1, frames_tail)]);
+        add("alloc-frames-tail", frames_tail_program, vec![]);
         let arm = |pc| (pc, RHint::AllocArm { ptr: 2, sel: 3, sizes: vec![3, 9, 4] });
         let arm_program = |k| assembled(vec![set(3, g(k)), set(4, w(0)), set(5, w(0))], 8, vec![arm(1), (2, RHint::Alloc { ptr: 4, size: 2 })]);
         add("alloc-arm", arm_program(1), vec![]);

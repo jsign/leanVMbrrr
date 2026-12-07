@@ -1,0 +1,1 @@
+line 2: control character '\r', which Python reads otherwise: a lone carriage return ends a line, a form feed restarts the indentation
