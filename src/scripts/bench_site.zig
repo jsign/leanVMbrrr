@@ -3,8 +3,8 @@
 //!
 //!     zig build bench:site -- [--repeat k] [--cooldown s]
 //!
-//! The benchmarks are leanvm.org's: aggregation, 1,400 leanXMSS signatures at rate 1/4 (our
-//! `xmss1400`), and recursion 16 to 1, sixteen leaves of 1,400 leanXMSS signatures at rate 1/4
+//! The benchmarks are leanvm.org's: aggregation, 1,300 leanXMSS signatures at rate 1/4 (our
+//! `xmss1300`), and recursion 16 to 1, sixteen leaves of 1,300 leanXMSS signatures at rate 1/4
 //! into one node at rate 1/2 (our `recursion16`). Each runs at leanvm.org's worker counts: 4, 8
 //! and "full", each prover's default of one worker per core.
 //!
@@ -12,7 +12,7 @@
 //! from `.upstream/leanVM` at the pin) and ours (`bench-prove`) run back to back, with the same
 //! passes and cooldown. Both print upstream's report lines, so one parser reads both: the proving
 //! time and its interval, and the peak memory. Ours fails unless every proof is upstream's
-//! `proof.wire`. The proof size is upstream's: it reports the `AggregateProof` a receiver gets,
+//! `proof.bin`. The proof size is upstream's: it reports the `AggregateProof` a receiver gets,
 //! where ours reports the execution proof inside it.
 //!
 //! The whole run holds an exclusive lock on `lock_path`, which every benchmark on this machine
@@ -24,7 +24,7 @@ const assert = stdx.assert;
 const Io = std.Io;
 
 /// The upstream commit the port follows. `src/scripts/vectors.zig` and `README.md` name it too.
-const upstream_commit = "68b4844b5e35571670eccc33059ba85110ba8289";
+const upstream_commit = "9d84a9bf3f07f812c6ad7b7126787defa8db61f4";
 const upstream_path = ".upstream/leanVM";
 const upstream_bench_path = upstream_path ++ "/target/release/leanvm-bench";
 const output_path = "site/benchmarks.json";
@@ -54,18 +54,18 @@ const Benchmark = struct {
 const benchmarks = [_]Benchmark{
     .{
         .key = "aggregation",
-        .workload = "xmss1400",
-        .upstream = &.{ "aggregate", "--xmss", "1400", "--log-inv-rate", "2" },
-        .title = "aggregation, 1,400 leanXMSS signatures",
+        .workload = "xmss1300",
+        .upstream = &.{ "aggregate", "--xmss", "1300", "--log-inv-rate", "2" },
+        .title = "aggregation, 1,300 leanXMSS signatures",
     },
     .{
         .key = "recursion",
         .workload = "recursion16",
         .upstream = &.{
-            "recursion",           "--n", "16",             "--xmss-per-leaf", "1400",
+            "recursion",           "--n", "16",             "--xmss-per-leaf", "1300",
             "--leaf-log-inv-rate", "2",   "--log-inv-rate", "1",
         },
-        .title = "recursion 16\u{2192}1, over leaves of 1,400 leanXMSS signatures, " ++
+        .title = "recursion 16\u{2192}1, over leaves of 1,300 leanXMSS signatures, " ++
             "leaf rate = 1/4, recursion rate = 1/2",
     },
 };
@@ -453,7 +453,7 @@ fn run_captured(context: *const Context, argv: []const []const u8) ![]const u8 {
 test "bench_site: reads upstream's report and ours" {
     const upstream =
         \\generating leanXMSS keys: 1/32  generating leanXMSS keys: 2/32
-        \\aggregation, 1,400 leanXMSS signatures
+        \\aggregation, 1,300 leanXMSS signatures
         \\  cycles (VM steps)           : 1,143,515 = 2^20.1
         \\  proof size                  : 202.5 KiB
         \\  proving time                : 3.063 s ± 7.8%      peak memory 3.037 GiB

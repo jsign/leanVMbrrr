@@ -28,7 +28,7 @@ const arguments_max = 4;
 
 const usage =
     \\usage: zig build bench:execute -- [workload] [--repeat k]
-    \\  workload: xmss1400, sphincs500, blobs32, recursion2, recursion16 or fibonacci2m
+    \\  workload: xmss1300, sphincs500, blobs32, recursion2, recursion16 or fibonacci2m
     \\    (default: all six)
     \\  --repeat: measured runs after the warm-up, 1 to 64 (default 5)
     \\

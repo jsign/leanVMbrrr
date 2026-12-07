@@ -2,7 +2,7 @@
 
 This is a port of [leanVM](https://github.com/leanEthereum/leanVM) to Zig, written in [Tiger Style](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md). It has no dependencies.
 
-Upstream is pinned at `68b4844b5e35571670eccc33059ba85110ba8289`. The prover gives the same proof bytes as upstream at that commit, and the verifier the same verdicts. Any difference from upstream's behavior is a bug here.
+Upstream is pinned at `9d84a9bf3f07f812c6ad7b7126787defa8db61f4` (`bindings-v0.22.0`). The prover gives the same proof bytes as upstream at that commit, and the verifier the same verdicts. Any difference from upstream's behavior is a bug here.
 
 It's a work in progress. We're still optimizing, and we update the numbers below as we go.
 
@@ -13,7 +13,7 @@ It's a work in progress. We're still optimizing, and we update the numbers below
 - leanXMSS, leanSPHINCS and the VRF tree.
 - Recursive aggregation and the blobs' commitments.
 - The zkDSL compiler, which compiles the aggregation guest.
-- `leanvm-sidecar`, and `liblean_pq_native.a` with the `lpq_*` C ABI. Upstream's Zig and Go binding tests pass against both.
+- `liblean_pq_native.a` with the `lpq_*` C ABI (`include/lean_pq_native.h`), proving and verifying in-process. Upstream's Zig and Go binding tests pass against it.
 
 ## Performance
 
@@ -21,7 +21,7 @@ At one worker we prove 4% to 12% faster than upstream on every workload. At 8 wo
 
 [jsign.github.io/leanVMbrrr](https://jsign.github.io/leanVMbrrr/) compares the two provers on leanvm.org's benchmarks, aggregation and recursion 16 to 1, at 4, 8 and all workers.
 
-We last measured on 2026-11-22, on an AMD Ryzen 7 3800XT (Zen 2, 8 cores, with AVX2 and PCLMULQDQ and without AVX-512) running Linux.
+We last measured on 2026-11-22 (against upstream commit `68b4844b`, when the aggregation workload had 1,400 signatures), on an AMD Ryzen 7 3800XT (Zen 2, 8 cores, with AVX2 and PCLMULQDQ and without AVX-512) running Linux.
 
 Upstream's side is its experimental prover, `leanvm-bench` at the pinned commit, built with upstream's own flags (`target-cpu=native`, thin LTO). Our side is `zig build bench:prove`, which builds ReleaseFast for the host CPU. For each workload the two ran back to back, with 3 measured passes at 8 workers and 1 at one worker, after a discarded warm-up. Every proof of ours matched upstream's bytes.
 
@@ -67,7 +67,7 @@ Peak memory in GiB, at 8 workers:
 
 Verifying the Fibonacci proof takes 3.4 ms against upstream's 7.6 ms.
 
-The sidecar and the library are built ReleaseSafe, which keeps Zig's runtime checks on. On xmss1400 at 8 workers that build proves about 4% slower than the ReleaseFast one measured above.
+The library is built ReleaseSafe, which keeps Zig's runtime checks on. On xmss1400 at 8 workers in that 2026-11-22 measurement, ReleaseSafe proved about 4% slower than ReleaseFast.
 
 ## Building and testing
 
@@ -78,13 +78,12 @@ zig build test                              # every test and the style rules (De
 zig build test -Doptimize=ReleaseSafe       # the same, plus the tests that prove whole workloads
 zig build test -Dtest-filter=verifier       # the tests whose name contains "verifier"
 zig build vectors:check                     # every vector against vectors/manifest.zon
-zig build bench:prove -- xmss1400           # prove a workload and compare its bytes with upstream's
+zig build bench:prove -- xmss1300           # prove a workload and compare its bytes with upstream's
 zig build bench:site                        # site/benchmarks.json: the page's benchmarks, ours against upstream
-zig build leanvm-sidecar                    # zig-out/bin/leanvm-sidecar, the prover behind the bindings
 zig build lib:native                        # zig-out/lib/liblean_pq_native.a, for include/lean_pq_native.h
 ```
 
-`zig build test:binding-zig` and `zig build test:binding-go` run upstream's binding tests on our library. They need the checkout of upstream described below and a running sidecar: start `leanvm-sidecar --socket <path>`, and set `LEANVM_SIDECAR_SOCKET` to that path and `LEANVM_SIDECAR_BIN` to the binary.
+`zig build test:binding-zig` and `zig build test:binding-go` run upstream's binding tests on our library. They need the checkout of upstream described below (and `/usr/local/go/bin` on `PATH` for Go).
 
 ## Test vectors
 
@@ -95,7 +94,7 @@ Regenerating the vectors needs cargo and a checkout of upstream at the pin in `.
 ```bash
 mkdir -p .upstream/leanVM && cd .upstream/leanVM && git init -q
 git remote add origin https://github.com/leanEthereum/leanVM
-git fetch -q --depth 1 origin 68b4844b5e35571670eccc33059ba85110ba8289 && git checkout -q FETCH_HEAD
+git fetch -q --depth 1 origin 9d84a9bf3f07f812c6ad7b7126787defa8db61f4 && git checkout -q FETCH_HEAD
 ```
 
 Then `zig build vectors:generate` rewrites `vectors/generated/` and the manifest, which takes minutes.

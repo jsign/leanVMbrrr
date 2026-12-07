@@ -7,7 +7,7 @@
 //! `arena_bytes` gives for the run's layout, on huge pages and prefaulted by the pool's workers.
 //! Nothing is allocated during a proof. One discarded warm-up pass comes first, then `repeat`
 //! measured passes, each after `cooldown` seconds idle. Every proof must be upstream's
-//! `proof.wire` byte for byte, and the verifier must accept it. Verification is then timed
+//! `proof.bin` byte for byte, and the verifier must accept it. Verification is then timed
 //! `repeat` times on the last proof.
 //!
 //! The report is upstream's lines, then each stage of the last pass next to upstream's on the
@@ -43,16 +43,17 @@ const names_count = workload_file.names_count;
 /// The most measured passes, and the longest cooldown.
 const repeat_max = 64;
 const cooldown_seconds_max = 600;
-const arguments_max = 8;
+const arguments_max = 9;
 const gib: f64 = 1 << 30;
 const mib: f64 = 1 << 20;
 
 const usage =
-    \\usage: zig build bench:prove -- <workload> [--threads n] [--repeat k] [--cooldown s]
-    \\  workload: xmss1400, sphincs500, blobs32, recursion2, recursion16 or fibonacci2m
-    \\  --threads: workers, 0 for one per physical core (default 0)
-    \\  --repeat: measured passes after the warm-up, 1 to 64 (default 1)
-    \\  --cooldown: idle seconds before each measured pass (default 2)
+    \\usage: zig build bench:prove -- <workload> [options]
+    \\  workload: xmss1300, sphincs500, blobs32, recursion2, recursion16 or fibonacci2m
+    \\  --threads n: workers, 0 for one per physical core (default 0)
+    \\  --repeat k: measured passes after the warm-up, 1 to 64 (default 1)
+    \\  --cooldown s: idle seconds before each measured pass (default 2)
+    \\  --low-memory: lower peak memory, slower proving
     \\
 ;
 
@@ -65,12 +66,12 @@ const Shape = struct {
 };
 
 const shapes = [names_count]Shape{
-    .{ .title = "\naggregation, 1,400 leanXMSS signatures", .signatures = 1400 },
+    .{ .title = "\naggregation, 1,300 leanXMSS signatures", .signatures = 1300 },
     .{ .title = "\naggregation, 500 leanSPHINCS signatures", .signatures = 500 },
     .{ .title = "\naggregation, 32 blobs", .blobs = 32 },
-    .{ .title = "\nrecursion 2\u{2192}1, over leaves of 1,400 leanXMSS signatures, " ++
+    .{ .title = "\nrecursion 2\u{2192}1, over leaves of 1,300 leanXMSS signatures, " ++
         "leaf rate = 1/4, recursion rate = 1/2" },
-    .{ .title = "\nrecursion 16\u{2192}1, over leaves of 1,400 leanXMSS signatures, " ++
+    .{ .title = "\nrecursion 16\u{2192}1, over leaves of 1,300 leanXMSS signatures, " ++
         "leaf rate = 1/4, recursion rate = 1/2" },
     .{ .title = "Fibonacci (in the exponent, i.e. modulo 2^64 - 1), N = 2,000,000" },
 };
@@ -130,6 +131,7 @@ const Arguments = struct {
     threads: u32 = 0,
     repeat: u32 = 1,
     cooldown_seconds: u32 = 2,
+    low_memory: bool = false,
 };
 
 fn parse(arguments: []const []const u8) error{Usage}!Arguments {
@@ -137,10 +139,15 @@ fn parse(arguments: []const []const u8) error{Usage}!Arguments {
     const name = std.meta.stringToEnum(Name, arguments[1]) orelse return error.Usage;
     var result: Arguments = .{ .name = name };
     var index: u32 = 2;
-    while (index < arguments.len) : (index += 2) {
+    while (index < arguments.len) {
+        const flag = arguments[index];
+        if (std.mem.eql(u8, flag, "--low-memory")) {
+            result.low_memory = true;
+            index += 1;
+            continue;
+        }
         if (index + 1 >= arguments.len) return error.Usage;
         const value = std.fmt.parseInt(u32, arguments[index + 1], 10) catch return error.Usage;
-        const flag = arguments[index];
         if (std.mem.eql(u8, flag, "--threads")) {
             result.threads = value;
         } else if (std.mem.eql(u8, flag, "--repeat")) {
@@ -148,11 +155,12 @@ fn parse(arguments: []const []const u8) error{Usage}!Arguments {
         } else if (std.mem.eql(u8, flag, "--cooldown")) {
             result.cooldown_seconds = value;
         } else return error.Usage;
+        index += 2;
     }
     if (result.threads > Pool.workers_max) return error.Usage;
     if (result.repeat < 1 or result.repeat > repeat_max) return error.Usage;
     if (result.cooldown_seconds > cooldown_seconds_max) return error.Usage;
-    assert(index >= arguments.len);
+    assert(index == arguments.len);
     return result;
 }
 
@@ -189,7 +197,10 @@ const Bench = struct {
         bench.pinned = worker_count <= cores;
         const cpus = if (bench.pinned) bench.cpus[0..worker_count] else &.{};
         try bench.pool.init(.{ .worker_count = worker_count, .cpus = cpus });
-        const arena_bytes = try bench.workload.arena_bytes(worker_count);
+        const arena_bytes = try bench.workload.arena_bytes_for(.{
+            .worker_count = worker_count,
+            .low_memory = arguments.low_memory,
+        });
         try bench.arena.init(.{ .bytes = arena_bytes });
         bench.arena.prefault(&bench.pool);
         bench.proved = try allocator.create(Proved);
@@ -205,6 +216,7 @@ const Bench = struct {
             .pool = &bench.pool,
             .arena = &bench.arena,
             .proved = bench.proved,
+            .low_memory = bench.arguments.low_memory,
         });
         const elapsed = start.untilNow(bench.io, .awake).nanoseconds;
         try bench.workload.check(bench.proved);
@@ -313,7 +325,7 @@ fn write_report(bench: *const Bench) !void {
     }
     try writer.writeAll("\n    details                   : ");
     try write_details(writer, stats, workload.code_count);
-    const proof_bytes = bench.workload.wire_bytes;
+    const proof_bytes = bench.workload.proof_bytes;
     try writer.print("\n  proof size                  : {d:.1} KiB\n", .{
         @as(f64, @floatFromInt(proof_bytes)) / 1024.0,
     });
@@ -321,7 +333,7 @@ fn write_report(bench: *const Bench) !void {
     try write_throughput(writer, shape, prove_time.mean);
     try writer.writeAll("  verifying                   : ");
     try write_f64(writer, verify_time.mean * 1000.0);
-    try writer.print(" ms\n  proofs                      : {d}, each upstream's proof.wire byte " ++
+    try writer.print(" ms\n  proofs                      : {d}, each upstream's proof.bin byte " ++
         "for byte, and verified\n", .{bench.proofs_checked});
     assert(stats.cycles == workload.stats.cycles);
     assert(bench.proofs_checked == bench.arguments.repeat + 1);

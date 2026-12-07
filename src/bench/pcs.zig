@@ -3,7 +3,7 @@
 //!
 //!     zig build bench:pcs -- [--log-n n] [--lanes l] [--rate r] [--threads t] [--repeat k]
 //!
-//! The default shape is xmss1400's opening: `2^26` words, 43 committed lanes, rate 1/4. The stack
+//! The default shape is xmss1300's opening: `2^26` words, 43 committed lanes, rate 1/4. The stack
 //! is SplitMix64 words with runs of equal blocks, and the claims are shaped like the prover's:
 //! columns of a lane and slices of one, at shared points, the whole stack, and a ring claim over
 //! two lanes. The transcript is seeded with fixed bytes. The work matches a proof's in kind, not
