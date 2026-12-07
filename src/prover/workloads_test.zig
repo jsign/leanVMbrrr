@@ -1,6 +1,6 @@
 //! `prove` on the six benchmark workloads, the aggregation guest on what upstream's benchmark
 //! aggregates and the Fibonacci program, driven by the programs, witness streams and public
-//! inputs `oracle/src/bin/workloads.rs` recorded. Each proof must be upstream's `proof.wire` byte
+//! inputs `oracle/src/bin/workloads.rs` recorded. Each proof must be upstream's `proof.bin` byte
 //! for byte, with the statistics of upstream's run, and the verifier must accept it.
 //!
 //! These proofs take seconds each in release builds and far longer in Debug, so the test runs in

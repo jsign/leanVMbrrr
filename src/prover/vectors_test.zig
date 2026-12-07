@@ -25,7 +25,6 @@ const constraints = @import("constraints.zig");
 const assert = stdx.assert;
 const E = field.E;
 const Bytecode = verifier.Bytecode;
-const Proof = verifier.Proof;
 
 const fixtures_count = 12;
 const corpus_count = 76;
@@ -55,7 +54,6 @@ pub const Harness = struct {
     bytecode_storage: []align(8) u8,
     stream: []E,
     openings: *pcs.Openings,
-    proof_storage: *Proof.Storage,
     verifier_buffer: []align(@alignOf(verifier.Memory)) u8,
     verifier_memory: *verifier.Memory,
     encoded: []u8,
@@ -97,7 +95,6 @@ pub const Harness = struct {
         harness.bytecode_storage = try arena.alignedAlloc(u8, .@"8", Bytecode.storage_size(words));
         harness.stream = try arena.alloc(E, verifier.stream_scalars_max);
         harness.openings = try arena.create(pcs.Openings);
-        harness.proof_storage = try arena.create(Proof.Storage);
         const verifier_limits: verifier.Limits = .{ .bytecode_log_max = limits.bytecode_log };
         const memory_bytes = verifier.Memory.size(verifier_limits);
         harness.verifier_buffer = try arena.alignedAlloc(u8, .of(verifier.Memory), memory_bytes);
@@ -207,6 +204,7 @@ pub const Harness = struct {
         arena: *Arena,
         proved: *prove_file.Proved,
         inspection: ?*prove_file.Inspection = null,
+        low_memory: bool = false,
     }) !void {
         assert(run.arena.used == 0);
         assert(loaded.compiled.prog.len > 0);
@@ -222,6 +220,7 @@ pub const Harness = struct {
             .stream = harness.stream,
             .openings = harness.openings,
             .inspection = run.inspection,
+            .low_memory = run.low_memory,
         }) catch |err| {
             std.debug.print("prover: {t}: {any}\n", .{ err, run.proved.failure });
             return err;
@@ -229,12 +228,16 @@ pub const Harness = struct {
     }
 
     /// The proof's bytes, which the verifier accepts.
-    pub fn encode_and_verify(harness: *Harness, loaded: *const Loaded, proof: *const Proof) ![]u8 {
-        assert(proof.stream.len > 0);
-        const bytes = proof.to_bytes(harness.encoded);
+    pub fn encode_and_verify(
+        harness: *Harness,
+        loaded: *const Loaded,
+        proved: *const prove_file.Proved,
+    ) ![]u8 {
+        assert(proved.proof_len() <= harness.encoded.len);
+        const bytes = proved.write_proof(harness.encoded);
         const memory = harness.verifier_memory;
-        _ = try prove_file.verify(memory, &loaded.program, &loaded.public_input, proof);
-        assert(bytes.len <= harness.encoded.len);
+        _ = try prove_file.verify(memory, &loaded.program, &loaded.public_input, bytes);
+        assert(bytes.len == proved.proof_len());
         return bytes;
     }
 };
@@ -273,16 +276,28 @@ fn case_rate(harness: *Harness, case: *const Case) !u32 {
     return rate;
 }
 
-/// The first scalar at which the two streams differ, or null.
-fn stream_mismatch(want: []align(1) const E, got: []align(1) const E) ?u64 {
-    assert(want.len > 0);
-    assert(got.len > 0);
-    const common = @min(want.len, got.len);
-    for (want[0..common], got[0..common], 0..) |a, b, index| {
-        if (!a.equal(b)) return index;
+fn report_proof_diff(
+    case: *const Case,
+    proved: *const prove_file.Proved,
+    expected: []const u8,
+    bytes: []const u8,
+) !void {
+    assert(expected.len > 0);
+    assert(bytes.len > 0);
+    if (std.mem.findDiff(u8, expected, bytes)) |offset| {
+        const scalars = proved.state.stream_count;
+        const scalar = offset / @sizeOf(E);
+        if (scalar < scalars) {
+            std.debug.print("prover: {s}/{s}: the stream differs at scalar {d} of {d}\n", .{
+                case.set, case.name, scalar, scalars,
+            });
+        } else {
+            std.debug.print("prover: {s}/{s}: Merkle bytes differ at {d} of {d}\n", .{
+                case.set, case.name, offset, expected.len,
+            });
+        }
     }
-    if (want.len != got.len) return common;
-    return null;
+    try std.testing.expectEqualSlices(u8, expected, bytes);
 }
 
 const CaseResult = struct { nanoseconds: u64, peak: u64, bound: u64 };
@@ -301,11 +316,8 @@ fn check_case(harness: *Harness, case: *const Case, run: struct {
     const directory = try std.fmt.bufPrint(&buffer, "generated/vm/programs/{s}", .{case.program()});
     try harness.load(&loaded, directory);
     const rate = try case_rate(harness, case);
-    const wire = try harness.read("generated/{s}/{s}/proof.wire", case.*);
-    defer gpa.free(wire);
-    const expected = Proof.from_bytes(harness.proof_storage, wire) orelse {
-        return error.TestUnexpectedResult;
-    };
+    const expected = try harness.read("generated/{s}/{s}/proof.bin", case.*);
+    defer gpa.free(expected);
     var result: CaseResult = undefined;
     for (run.pools, 0..) |pool, pass| {
         const proved = try gpa.create(prove_file.Proved);
@@ -316,16 +328,8 @@ fn check_case(harness: *Harness, case: *const Case, run: struct {
             .arena = run.arena,
             .proved = proved,
         });
-        const proof = proved.proof();
-        if (stream_mismatch(expected.stream, proof.stream)) |index| {
-            std.debug.print("prover: {s}/{s}: the stream differs at scalar {d} of {d} " ++
-                "(ours {d})\n", .{
-                case.set, case.name, index, expected.stream.len, proof.stream.len,
-            });
-            return error.TestUnexpectedResult;
-        }
-        const bytes = try harness.encode_and_verify(&loaded, &proof);
-        try std.testing.expectEqualSlices(u8, wire, bytes);
+        const bytes = try harness.encode_and_verify(&loaded, proved);
+        try report_proof_diff(case, proved, expected, bytes);
         if (std.mem.eql(u8, case.name, largest_case)) report_stages(case, proved, pool);
         if (pass == 0) result = .{
             .nanoseconds = proved.times.total(),
@@ -445,8 +449,8 @@ test "prover: the hand-assembled programs prove as upstream's, with its stats, a
         const directory = try std.fmt.bufPrint(&buffer, "generated/prove/runs/{s}", .{name});
         var loaded: Loaded = undefined;
         try harness.load(&loaded, directory);
-        const wire = try harness.read("{s}/proof.wire", .{directory});
-        defer gpa.free(wire);
+        const expected = try harness.read("{s}/proof.bin", .{directory});
+        defer gpa.free(expected);
         const stats = try harness.read("{s}/stats.bin", .{directory});
         defer gpa.free(stats);
         for (&pools) |*pool| {
@@ -458,11 +462,22 @@ test "prover: the hand-assembled programs prove as upstream's, with its stats, a
                 .arena = &arena,
                 .proved = proved,
             });
-            const proof = proved.proof();
-            const bytes = try harness.encode_and_verify(&loaded, &proof);
-            try std.testing.expectEqualSlices(u8, wire, bytes);
+            const bytes = try harness.encode_and_verify(&loaded, proved);
+            try std.testing.expectEqualSlices(u8, expected, bytes);
             try expect_stats(stats, &proved.stats);
         }
+        // Check low-memory mode matches standard mode byte-for-byte.
+        const low_proved = try gpa.create(prove_file.Proved);
+        defer gpa.destroy(low_proved);
+        try harness.prove(&loaded, .{
+            .log_inv_rate = prover_pcs.test_log_inv_rate,
+            .pool = &pools[1],
+            .arena = &arena,
+            .proved = low_proved,
+            .low_memory = true,
+        });
+        const low_bytes = try harness.encode_and_verify(&loaded, low_proved);
+        try std.testing.expectEqualSlices(u8, expected, low_bytes);
     }
 }
 

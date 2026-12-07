@@ -47,7 +47,6 @@ const assert = stdx.assert;
 const K = field.K;
 const E = field.E;
 const Digest = keccak.Digest;
-const MerklePath = merkle.MerklePath;
 const Openings = merkle.Openings;
 const WhirConfig = whir_verifier.WhirConfig;
 const FoldChallenges = whir_lanes.FoldChallenges;
@@ -60,7 +59,11 @@ const levels_max = constants.whir_levels_max;
 pub const ProverData = oracle.ProverData;
 pub const CommitMemory = oracle.CommitMemory;
 pub const Resources = oracle.Resources;
-pub const Shape = struct { log_n: u32, log_inv_rate: u32 };
+pub const Shape = struct {
+    log_n: u32,
+    log_inv_rate: u32,
+    low_memory: bool = false,
+};
 
 /// Level `level`'s `count` fold rounds: each round's table, then `(alpha, beta)` after a grind.
 /// `lanes` is level 0's `LaneRounds` or a deeper level's `Dense`. Upstream: `fold_rounds`.
@@ -360,7 +363,7 @@ fn final_level(
     const count = config.queries[config.levels - 1];
     sample_queries(state, level.oracle.block_len(), queries[0..count]);
     const resources: Resources = .{ .pool = context.pool, .arena = context.arena };
-    state.hint_merkle(level.oracle.open(resources, queries[0..count], openings));
+    state.add_merkle_opening(level.oracle.open(resources, queries[0..count], openings));
     // The sumcheck folds its tables in place: the low part goes to scratch.
     const mark = context.arena.mark();
     defer context.arena.release(mark);
@@ -427,7 +430,7 @@ fn next_level(
     const count = config.queries[level.level];
     sample_queries(state, block_len, queries[0..count]);
     const lambda = state.sample();
-    state.hint_merkle(level.oracle.open(resources, queries[0..count], openings));
+    state.add_merkle_opening(level.oracle.open(resources, queries[0..count], openings));
 
     // (next level) `W += lambda eq(z, .) + sum_q lambda^(q+2) W_(x_q)`.
     var powers: [constants.queries_max + 2]E = undefined;
@@ -497,7 +500,6 @@ const Dot = struct {
 const builtin = @import("builtin");
 const testing = @import("../primitives/testing.zig");
 const stack_open = @import("stack_open.zig");
-const verifier_transcript = @import("../verifier/transcript.zig");
 
 const test_arena_bytes = 256 * 1024 * 1024;
 
@@ -513,14 +515,16 @@ fn test_challenges(state: *u64) FoldChallenges {
 }
 
 const TestClaims = struct { log_n: u32, points: []const stack_open.StackClaim };
+const TestVerdict = struct { root: Digest, challenge: E, prefix_len: u64, bytes: []u8 };
 
-/// The proof of the claims on `message`, a stack of `2^log_n` words, as its bytes.
+/// The proof of the claims on `message`, a stack of `2^log_n` words, with the commitment root,
+/// final challenge, and non-level-0 byte prefix.
 fn test_prove(
     gpa: std.mem.Allocator,
     resources: Resources,
     message: []const K,
     claims: TestClaims,
-) ![]u8 {
+) !TestVerdict {
     const arena = resources.arena;
     assert(claims.log_n >= constants.stack_log_min);
     assert(message.len <= @as(u64, 1) << @intCast(claims.log_n));
@@ -544,17 +548,21 @@ fn test_prove(
     const ring: stack_open.RingSwitchOpen = .{ .offset = 0, .points = &.{} };
     const opened: stack_open.Claims = .{ .points = claims.points, .ring = &ring };
     stack_open.open(&context, &committed, message, &opened, openings);
-    const proof = state.proof();
-    const bytes = try gpa.alloc(u8, verifier_transcript.Proof.bytes_max(&proof));
-    errdefer gpa.free(bytes);
-    const written = proof.to_bytes(bytes);
-    assert(written.len <= bytes.len);
-    return gpa.realloc(bytes, written.len);
+    const bytes = try gpa.alloc(u8, state.proof_len());
+    const written = state.write_proof(bytes);
+    assert(written.len == bytes.len);
+    assert(state.phase_count >= 1);
+    return .{
+        .root = committed.prover_data.root(),
+        .challenge = state.sample(),
+        .prefix_len = bytes.len - state.openings[0].len,
+        .bytes = bytes,
+    };
 }
 
 // Upstream: `truncated_lanes_match_an_explicit_zero_tail`. Committing only the lanes that carry
 // data is indistinguishable from committing the whole `2^log_n` witness with an explicit zero
-// tail: same proof, root included.
+// tail: same root and the same transcript (only the level-0 rows differ, by those lanes).
 test "pcs: committing the lanes that carry data matches committing an explicit zero tail" {
     const gpa = std.testing.allocator;
     var arena: Arena = undefined;
@@ -592,10 +600,16 @@ test "pcs: committing the lanes that carry data matches committing an explicit z
         const resources: Resources = .{ .pool = &pool, .arena = &arena };
         const options: TestClaims = .{ .log_n = log_n, .points = &claims };
         const truncated = try test_prove(gpa, resources, witness[0..used], options);
-        defer gpa.free(truncated);
+        defer gpa.free(truncated.bytes);
         const whole = try test_prove(gpa, resources, witness, options);
-        defer gpa.free(whole);
-        try std.testing.expectEqualSlices(u8, whole, truncated);
+        defer gpa.free(whole.bytes);
+        try std.testing.expect(truncated.root.equal(&whole.root));
+        try std.testing.expect(truncated.challenge.equal(whole.challenge));
+        try std.testing.expectEqualSlices(
+            u8,
+            whole.bytes[0..@intCast(whole.prefix_len)],
+            truncated.bytes[0..@intCast(truncated.prefix_len)],
+        );
     }
 }
 

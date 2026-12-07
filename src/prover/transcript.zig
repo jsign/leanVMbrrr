@@ -14,8 +14,6 @@ const field = @import("../field.zig");
 const keccak = @import("../keccak.zig");
 const sponge_file = @import("../sponge.zig");
 const constants = @import("../constants.zig");
-const merkle = @import("../verifier/merkle.zig");
-const verifier_transcript = @import("../verifier/transcript.zig");
 const Pool = @import("../parallel/pool.zig");
 const vectors = @import("../testing/vectors.zig");
 const keccak_kernel = @import("../kernels/keccak.zig");
@@ -24,8 +22,6 @@ const E = field.E;
 const Digest = keccak.Digest;
 const Sponge = sponge_file.Sponge;
 const GrindTemplate = sponge_file.GrindTemplate;
-const MerklePath = merkle.MerklePath;
-const Proof = verifier_transcript.Proof;
 
 const ProverState = @This();
 
@@ -52,8 +48,8 @@ sponge: Sponge,
 /// The proof's scalars, in memory the caller owns. Its length bounds the stream.
 stream: []E,
 stream_count: u32,
-/// One phase per commitment opened. The paths stay in the caller's memory.
-phases: [constants.phases_max][]const MerklePath,
+/// One opening per commitment opened. The bytes stay in the caller's memory.
+openings: [constants.phases_max][]const u8,
 phase_count: u32,
 /// Where a long grind searches.
 pool: *Pool,
@@ -72,7 +68,7 @@ pub fn init(state: *ProverState, options: Options) void {
         .sponge = undefined,
         .stream = options.stream,
         .stream_count = 0,
-        .phases = undefined,
+        .openings = undefined,
         .phase_count = 0,
         .pool = options.pool,
     };
@@ -82,14 +78,39 @@ pub fn init(state: *ProverState, options: Options) void {
     });
 }
 
-/// The proof so far. It reads the caller's memory, so it lives as long as that does.
-pub fn proof(state: *const ProverState) Proof {
+/// The byte length of `write_proof`.
+pub fn proof_len(state: *const ProverState) u64 {
     assert(state.stream_count <= state.stream.len);
     assert(state.phase_count <= constants.phases_max);
-    return .{
-        .stream = state.stream[0..state.stream_count],
-        .merkle_openings = state.phases[0..state.phase_count],
-    };
+    var total: u64 = @as(u64, state.stream_count) * @sizeOf(E);
+    for (state.openings[0..state.phase_count]) |opening| total += opening.len;
+    return total;
+}
+
+/// Write the proof's bytes into `target`: the scalars in stream order, then the Merkle openings
+/// last phase first, so the verifier's two cursors read them from the front and back until they
+/// meet.
+pub fn write_proof(state: *const ProverState, target: []u8) []u8 {
+    const total = state.proof_len();
+    assert(target.len >= total);
+    const stream_bytes = std.mem.sliceAsBytes(state.stream_slice());
+    @memcpy(target[0..stream_bytes.len], stream_bytes);
+    var offset: u64 = stream_bytes.len;
+    var phase = state.phase_count;
+    while (phase > 0) {
+        phase -= 1;
+        const opening = state.openings[phase];
+        @memcpy(target[@intCast(offset)..][0..opening.len], opening);
+        offset += opening.len;
+    }
+    assert(offset == total);
+    return target[0..@intCast(total)];
+}
+
+pub fn stream_slice(state: *const ProverState) []const E {
+    assert(state.stream_count <= state.stream.len);
+    assert(state.phase_count <= constants.phases_max);
+    return state.stream[0..state.stream_count];
 }
 
 pub fn sample(state: *ProverState) E {
@@ -100,13 +121,11 @@ pub fn samples(state: *ProverState, target: []E) void {
     for (target) |*challenge| challenge.* = state.sponge.sample();
 }
 
-/// Hand the next opening phase's Merkle data to the verifier. Not absorbed: its binding is the
-/// Merkle structure itself.
-pub fn hint_merkle(state: *ProverState, paths: []const MerklePath) void {
-    assert(paths.len > 0);
-    assert(paths.len <= constants.queries_max);
+/// Send a Merkle opening (`pcs.merkle.open`). Not absorbed: its binding is the tree itself.
+pub fn add_merkle_opening(state: *ProverState, opening: []const u8) void {
     assert(state.phase_count < constants.phases_max);
-    state.phases[state.phase_count] = paths;
+    assert(opening.len <= std.math.maxInt(u32));
+    state.openings[state.phase_count] = opening;
     state.phase_count += 1;
 }
 
@@ -338,16 +357,16 @@ test "prover transcript: the stream is upstream's, at every worker count" {
         });
         try std.testing.expectEqual(1201, try replay_script(&state, script));
 
-        const made = state.proof();
-        try std.testing.expectEqual(expected.len / 16, made.stream.len);
-        for (made.stream, 0..) |scalar, index| {
+        const made = state.stream_slice();
+        try std.testing.expectEqual(expected.len / 16, made.len);
+        for (made, 0..) |scalar, index| {
             try std.testing.expect(scalar.equal(E.from_bytes(expected[index * 16 ..][0..16])));
         }
-        try std.testing.expectEqual(0, made.merkle_openings.len);
+        try std.testing.expectEqual(expected.len, state.proof_len());
     }
 }
 
-test "prover transcript: a hinted phase reaches the proof" {
+test "prover transcript: an opening reaches the proof in reverse phase order" {
     var pool: Pool = undefined;
     try pool.init(.{ .worker_count = 1 });
     defer pool.deinit();
@@ -360,12 +379,14 @@ test "prover transcript: a hinted phase reaches the proof" {
         .stream = &stream,
         .pool = &pool,
     });
-    const leaf = [_]field.K{.{ .word = 5 }};
-    const paths = [_]MerklePath{.{ .leaf_index = 0, .leaf = &leaf, .siblings = &.{} }};
     const before = state.sponge;
-    state.hint_merkle(&paths);
-    // A hint binds nothing.
+    const first = [_]u8{ 1, 2, 3 };
+    const second = [_]u8{ 4, 5 };
+    state.add_merkle_opening(&first);
+    state.add_merkle_opening(&second);
+    // An opening binds nothing.
     try std.testing.expectEqualSlices(u64, &before.state, &state.sponge.state);
-    try std.testing.expectEqual(1, state.proof().merkle_openings.len);
-    try std.testing.expectEqual(0, state.proof().stream.len);
+    try std.testing.expectEqual(0, state.stream_slice().len);
+    var buffer: [16]u8 = undefined;
+    try std.testing.expectEqualSlices(u8, &.{ 4, 5, 1, 2, 3 }, state.write_proof(&buffer));
 }

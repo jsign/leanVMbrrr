@@ -41,6 +41,7 @@ pub const OpenShape = struct {
     /// The point claims, the OOD sample's not counted, and the ring-switched ones.
     claims_count: u32,
     rings_count: u32,
+    low_memory: bool = false,
 };
 
 /// What `commit_memory` pushes: the level-0 codeword's buffer, if it keeps one, and its cut tree.
@@ -133,6 +134,7 @@ fn levels_bytes(
     const commit_shape = pcs.stack_open.commit_shape(stack_words, .{
         .log_n = shape.log_n,
         .log_inv_rate = shape.log_inv_rate,
+        .low_memory = shape.low_memory,
     }, worker_count);
     const commit_plan = commit_shape.plan();
     var opened = pcs.oracle.open_bytes(.{

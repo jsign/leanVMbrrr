@@ -224,7 +224,7 @@ fn deep_start(shape: Shape, workers_log: u32) u32 {
 }
 
 test "pcs: the plans of the workloads' encodes" {
-    // xmss1400's base encode: one gathered pass, then the deep pass.
+    // xmss1300's base encode: one gathered pass, then the deep pass.
     const plan = Plan.init(.{ .log_d = 22, .lanes = 48, .start = 2 }, 8);
     try std.testing.expectEqual(12, plan.deep_start);
     try std.testing.expectEqual(10, plan.g_max);

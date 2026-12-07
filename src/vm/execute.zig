@@ -299,7 +299,7 @@ pub const Limits = struct {
     };
 
     /// The benchmark workloads: at most 2,755,841 cycles (sphincs500), a memory of `2^22` cells,
-    /// tables of at most `2^21` rows (MUL of fibonacci2m), `2^18` KECCAK rows (xmss1400), and an
+    /// tables of at most `2^21` rows (MUL of fibonacci2m), `2^17` KECCAK rows (xmss1300), and an
     /// aggregation bytecode of `2^19` instructions.
     pub const workloads: Limits = .{
         .cells_log = 22,
@@ -314,7 +314,7 @@ pub const Limits = struct {
     };
 
     /// The benchmarks: `workloads`, and `recursion16`, whose node over sixteen children runs
-    /// 3,263,744 cycles over 5,173,847 cells, so a memory of `2^23`. The sidecar keeps
+    /// 3,263,744 cycles over 5,173,847 cells, so a memory of `2^23`. The C ABI runtime keeps
     /// `workloads`, because it takes the memory of its largest statement at startup.
     pub const benchmarks: Limits = limits: {
         var result = workloads;
@@ -1274,12 +1274,10 @@ fn hint_alloc_frames(machine: *Machine, fp: u32, h: Payload(.alloc_frames)) Fail
     const frames = (if (span.word == 0) null else try machine.log(span)) orelse {
         return machine.fail(.{ .not_a_g_power = .{ .what = .loop_bound, .value = span } });
     };
-    // The frames of the loop's calls, and the final, untaken call's.
-    const count = std.math.add(u32, frames, 1) catch return machine.fail(.out_of_memory);
-    const cells = std.math.mul(u32, h.size, count) catch return machine.fail(.out_of_memory);
+    const count = std.math.mul(u32, h.size, frames) catch return machine.fail(.out_of_memory);
+    const cells = std.math.add(u32, count, h.tail) catch return machine.fail(.out_of_memory);
     try alloc(machine, try machine.cell_at(fp, h.ptr), cells);
     assert(frames < cells_max);
-    assert(cells >= h.size);
 }
 
 /// A dispatched call's frame, sized by the arm `m[fp + sel] = g^k` selects.

@@ -1,6 +1,6 @@
 //! Upstream's six benchmark workloads, loaded for the prover: the program, the
 //! witness streams, the public input and the rate `oracle/src/bin/workloads.rs` recorded, the
-//! statistics of upstream's run, and upstream's `proof.wire`. `bench/prove.zig` measures with it,
+//! statistics of upstream's run, and upstream's `proof.bin`. `bench/prove.zig` measures with it,
 //! and `prover/workloads_test.zig` requires upstream's bytes with it.
 //!
 //! Every buffer a proof needs but the arena is taken once, by `init`, sized from
@@ -25,14 +25,13 @@ const Arena = @import("../memory/arena.zig");
 const assert = stdx.assert;
 const E = field.E;
 const K = field.K;
-const Proof = verifier.Proof;
 const Proved = prove_file.Proved;
 
 pub const limits = &vm.Limits.benchmarks;
 
 /// The benchmark workloads.
 pub const Name = enum(u8) {
-    xmss1400,
+    xmss1300,
     sphincs500,
     blobs32,
     recursion2,
@@ -62,11 +61,9 @@ const program_name_bytes_max = 1 << 16;
 /// memory used.
 const run_bytes = 4 + 9 * 8;
 
-/// The most `Proof.to_bytes` writes: the longest stream, and every phase's paths whole at the
-/// wire format's bounds.
-pub const encoded_bytes_max: u64 = 4 + @as(u64, verifier.stream_scalars_max) * @sizeOf(E) + 4 +
-    constants.phases_max * (4 * 4 + constants.queries_max *
-        (4 + constants.leaf_words_max * @sizeOf(K) + constants.height_max * 32));
+/// The most a serialized proof takes: the longest stream and every phase's openings.
+pub const encoded_bytes_max: u64 =
+    @as(u64, verifier.stream_scalars_max) * @sizeOf(E) + pcs.Openings.bytes_max;
 
 comptime {
     assert(names_count == 6);
@@ -80,8 +77,8 @@ pub const Workload = struct {
     log_inv_rate: u32,
     /// The statistics of upstream's run, from `run.bin`.
     stats: isa.Stats,
-    /// Upstream's proof, `proof.wire`: `wire_buffer[0..wire_bytes]`.
-    wire_bytes: u64,
+    /// Upstream's proof, `proof.bin`: `proof_buffer[0..proof_bytes]`.
+    proof_bytes: u64,
     compiled: isa.CompiledProgram,
     witness: []const isa.Stream,
     public_input: [2]E,
@@ -100,7 +97,7 @@ pub const Workload = struct {
     openings: *pcs.Openings,
     verifier_memory: *verifier.Memory,
     layout: *vm.Layout,
-    wire_buffer: []u8,
+    proof_buffer: []u8,
     encoded: []u8,
 
     /// Takes every buffer, from an allocator the caller frees whole.
@@ -140,7 +137,7 @@ pub const Workload = struct {
         const buffer = try allocator.alignedAlloc(u8, .of(verifier.Memory), memory_bytes);
         target.verifier_memory = verifier.Memory.init(buffer, verifier_limits);
         target.layout = try allocator.create(vm.Layout);
-        target.wire_buffer = try allocator.alloc(u8, encoded_bytes_max);
+        target.proof_buffer = try allocator.alloc(u8, encoded_bytes_max);
         target.encoded = try allocator.alloc(u8, encoded_bytes_max);
         assert(target.storage.cells.len == @as(u64, 1) << @intCast(limits.cells_log));
         assert(target.stream.len == verifier.stream_scalars_max);
@@ -154,7 +151,7 @@ pub const Workload = struct {
         name: Name,
     }) !void {
         assert(workload.stream.len > 0);
-        assert(workload.wire_buffer.len == encoded_bytes_max);
+        assert(workload.proof_buffer.len == encoded_bytes_max);
         const files: Files = .{ .gpa = options.gpa, .io = options.io, .name = options.name };
         workload.name = options.name;
         const program_bytes = try files.read("{s}/program.bin", options.name.program_directory());
@@ -179,10 +176,10 @@ pub const Workload = struct {
             .bytecode_storage = workload.bytecode_storage,
         });
         assert(workload.code_count < workload.compiled.prog.len);
-        assert(workload.wire_bytes <= workload.wire_buffer.len);
+        assert(workload.proof_bytes <= workload.proof_buffer.len);
     }
 
-    /// `run.bin` and `proof.wire`.
+    /// `run.bin` and `proof.bin`.
     fn load_run(workload: *Workload, files: *const Files) !void {
         const run = try files.read("{s}/run.bin", @tagName(files.name));
         defer files.gpa.free(run);
@@ -200,26 +197,33 @@ pub const Workload = struct {
             .total_committed = words[7],
             .memory_used = words[8],
         };
-        const proof = try files.read("{s}/proof.wire", @tagName(files.name));
-        defer files.gpa.free(proof);
-        if (proof.len > workload.wire_buffer.len) return error.WorkloadFile;
-        @memcpy(workload.wire_buffer[0..proof.len], proof);
-        workload.wire_bytes = proof.len;
-        assert(workload.wire_bytes > 0);
+        const loaded = try files.read("{s}/proof.bin", @tagName(files.name));
+        defer files.gpa.free(loaded);
+        if (loaded.len > workload.proof_buffer.len) return error.WorkloadFile;
+        @memcpy(workload.proof_buffer[0..loaded.len], loaded);
+        workload.proof_bytes = loaded.len;
+        assert(workload.proof_bytes > 0);
         assert(words.len == 9);
     }
 
-    pub fn wire(workload: *const Workload) []const u8 {
-        assert(workload.wire_bytes > 0);
-        assert(workload.wire_bytes <= workload.wire_buffer.len);
-        return workload.wire_buffer[0..@intCast(workload.wire_bytes)];
+    pub fn proof(workload: *const Workload) []const u8 {
+        assert(workload.proof_bytes > 0);
+        assert(workload.proof_bytes <= workload.proof_buffer.len);
+        return workload.proof_buffer[0..@intCast(workload.proof_bytes)];
     }
 
     /// The arena a proof of this workload on `worker_count` workers takes, `arena_bytes` of its
     /// layout: the program runs once, as `prove` will run it, to find the layout.
     pub fn arena_bytes(workload: *Workload, worker_count: u32) !u64 {
-        assert(worker_count >= 1);
-        assert(worker_count <= Pool.workers_max);
+        return workload.arena_bytes_for(.{ .worker_count = worker_count });
+    }
+
+    pub fn arena_bytes_for(
+        workload: *Workload,
+        options: struct { worker_count: u32, low_memory: bool = false },
+    ) !u64 {
+        assert(options.worker_count >= 1);
+        assert(options.worker_count <= Pool.workers_max);
         var execution: vm.Execution = undefined;
         try vm.execute(&execution, &.{
             .program = &workload.compiled,
@@ -235,7 +239,8 @@ pub const Workload = struct {
         });
         const result = prove_file.arena_bytes(workload.layout, .{
             .log_inv_rate = workload.log_inv_rate,
-            .worker_count = worker_count,
+            .worker_count = options.worker_count,
+            .low_memory = options.low_memory,
         });
         assert(execution.cycles == workload.stats.cycles);
         assert(result > 0);
@@ -247,6 +252,7 @@ pub const Workload = struct {
         pool: *Pool,
         arena: *Arena,
         proved: *Proved,
+        low_memory: bool = false,
     }) !void {
         assert(run.arena.used == 0);
         assert(workload.compiled.prog.len > 0);
@@ -261,6 +267,7 @@ pub const Workload = struct {
             .gpow = &workload.gpow,
             .stream = workload.stream,
             .openings = workload.openings,
+            .low_memory = run.low_memory,
         }) catch |err| {
             std.debug.print("{t}: {t}: {any}\n", .{ workload.name, err, run.proved.failure });
             return err;
@@ -268,20 +275,19 @@ pub const Workload = struct {
         assert(run.arena.used == 0);
     }
 
-    /// The proof's bytes, which must be upstream's `proof.wire`, with the statistics of
+    /// The proof's bytes, which must be upstream's `proof.bin`, with the statistics of
     /// upstream's run. A difference names the first scalar of the stream that differs.
     pub fn check(workload: *Workload, proved: *const Proved) !void {
-        const proof = proved.proof();
-        assert(Proof.bytes_max(&proof) <= workload.encoded.len);
-        const bytes = proof.to_bytes(workload.encoded);
-        const expected = workload.wire();
+        assert(proved.proof_len() <= workload.encoded.len);
+        const bytes = proved.write_proof(workload.encoded);
+        const expected = workload.proof();
         if (!std.meta.eql(proved.stats, workload.stats)) {
             std.debug.print("{t}: the run's statistics differ from upstream's\n", .{workload.name});
             return error.ProofDiffers;
         }
         if (std.mem.findDiff(u8, expected, bytes)) |offset| {
-            const scalars = std.mem.readInt(u32, expected[0..4], .little);
-            const index = if (offset < 4) 0 else (offset - 4) / @sizeOf(E);
+            const scalars = proved.state.stream_count;
+            const index = offset / @sizeOf(E);
             if (index < scalars) {
                 std.debug.print("{t}: the stream differs at scalar {d} of {d}\n", .{
                     workload.name, index, scalars,
@@ -298,10 +304,10 @@ pub const Workload = struct {
 
     /// The verifier's verdict on the proof, upstream's `verify_execution`.
     pub fn verify(workload: *Workload, proved: *const Proved) !void {
-        const proof = proved.proof();
-        assert(proof.stream.len > 0);
+        assert(proved.proof_len() <= workload.encoded.len);
+        const bytes = proved.write_proof(workload.encoded);
         const memory = workload.verifier_memory;
-        _ = try prove_file.verify(memory, &workload.program, &workload.public_input, &proof);
+        _ = try prove_file.verify(memory, &workload.program, &workload.public_input, bytes);
         assert(memory.limits.bytecode_log_max == limits.bytecode_log);
     }
 };

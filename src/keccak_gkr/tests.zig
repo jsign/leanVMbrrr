@@ -216,12 +216,14 @@ fn verify_stream(gpa: std.mem.Allocator, case: *const Case, openings: *const Ope
     const shape = case.shape;
     assert(case.stream.len > reduction_prefix + 64);
     assert(openings.inputs_count == shape.stack_log());
-    const proof: verifier.Proof = .{ .stream = case.stream, .merkle_openings = &.{} };
+    const storage = try gpa.create(verifier_transcript.ReadStorage);
+    defer gpa.destroy(storage);
     var transcript: verifier_transcript.Transcript = undefined;
-    transcript.init(&proof, &.{
+    transcript.init(std.mem.sliceAsBytes(case.stream), &.{
         .fiat_shamir_iv = case.iv,
         .public_input = case.public_input,
         .checked = true,
+        .storage = storage,
     });
     try transcript.grind_check(grinding_bits(shape.n_log));
     var instance: [constants.table_log_max]E = undefined;
@@ -234,7 +236,7 @@ fn verify_stream(gpa: std.mem.Allocator, case: *const Case, openings: *const Ope
         .instance = instance[0..shape.n_log],
         .output = &output,
     });
-    try transcript.finish();
+    _ = try transcript.finish();
     try testing.expect_elements(openings.inputs(), verified.inputs.point);
     try testing.expect_elements(case.stream[case.stream.len - 64 ..], verified.inputs.slices);
     try std.testing.expectEqual(openings.outputs() == null, verified.outputs == null);
@@ -411,31 +413,33 @@ fn verify_batch(gpa: std.mem.Allocator, batch: *const Batch) !void {
     const memory_buffer = try gpa.alignedAlloc(u8, .of(verifier.Memory), memory_bytes);
     defer gpa.free(memory_buffer);
     const memory = verifier.Memory.init(memory_buffer, limits);
-    const storage = try gpa.create(verifier.Proof.Storage);
-    defer gpa.destroy(storage);
-    const proof = verifier.Proof.from_bytes(storage, batch.proof_bytes) orelse {
-        return error.TestUnexpectedResult;
-    };
-    try verifier.verify_keccak_batch(memory, batch.keccak_batch(), &proof);
+    try verifier.verify_keccak_batch(memory, batch.keccak_batch(), batch.proof_bytes);
 
-    const stream = try gpa.alloc(E, proof.stream.len);
-    defer gpa.free(stream);
-    @memcpy(stream, proof.stream);
-    const tampered: verifier.Proof = .{
-        .stream = stream,
-        .merkle_openings = proof.merkle_openings,
-    };
+    const reduction_scalars: u64 =
+        batch_prefix + verifier_keccak.stream_scalars(batch.shape.keccak_shape());
+    assert(batch.proof_bytes.len >= reduction_scalars * @sizeOf(E));
+    const bad = try gpa.alloc(u8, batch.proof_bytes.len);
+    defer gpa.free(bad);
+    @memcpy(bad, batch.proof_bytes);
+
     var checked: u32 = 0;
     var at: u64 = 2;
-    while (at < stream.len) : (at += stream.len / 31 + 1) {
-        stream[at] = stream[at].add(E.one);
-        defer stream[at] = stream[at].add(E.one);
-        const verdict = verifier.verify_keccak_batch(memory, batch.keccak_batch(), &tampered);
+    while (at < reduction_scalars) : (at += reduction_scalars / 31 + 1) {
+        bad[@intCast(16 * at)] ^= 1;
+        defer bad[@intCast(16 * at)] ^= 1;
+        const verdict = verifier.verify_keccak_batch(memory, batch.keccak_batch(), bad);
         try std.testing.expect(std.meta.isError(verdict));
         if (keccak_check(batch.shape, at)) |expected| {
             try std.testing.expectError(expected, verdict);
             checked += 1;
         }
+    }
+    var byte: u64 = 16 * reduction_scalars;
+    while (byte < bad.len) : (byte += bad.len / 31 + 1) {
+        bad[@intCast(byte)] ^= 1;
+        defer bad[@intCast(byte)] ^= 1;
+        const verdict = verifier.verify_keccak_batch(memory, batch.keccak_batch(), bad);
+        try std.testing.expect(std.meta.isError(verdict));
     }
     // Some of the changes land where the reduction's checks meet them.
     try std.testing.expect(checked >= 4);
@@ -443,10 +447,11 @@ fn verify_batch(gpa: std.mem.Allocator, batch: *const Batch) !void {
 
 /// The reduction inside a batch proof, run on the same transcript: the commitment's root and OOD
 /// sample, the instance and the output lanes, then ours, which must be the proof's next scalars.
-fn reprove_batch(harness: *Harness, batch: *const Batch, proof: *const verifier.Proof) !void {
+fn reprove_batch(harness: *Harness, batch: *const Batch) !void {
     const gpa = harness.gpa;
     const shape = batch.shape;
-    assert(proof.stream.len > batch_prefix);
+    const count = batch_prefix + verifier_keccak.stream_scalars(shape.keccak_shape());
+    assert(batch.proof_bytes.len >= @as(u64, count) * @sizeOf(E));
     assert(batch.committed.len == @as(u64, 1) << @intCast(shape.stack_log()));
     const case: Case = .{
         .shape = shape,
@@ -473,9 +478,11 @@ fn reprove_batch(harness: *Harness, batch: *const Batch, proof: *const verifier.
         .stream = stream,
         .pool = &harness.pool,
     });
-    const expected = try gpa.alloc(E, proof.stream.len);
+    const expected = try gpa.alloc(E, count);
     defer gpa.free(expected);
-    @memcpy(expected, proof.stream);
+    for (expected, 0..) |*slot, i| {
+        slot.* = E.from_bytes(batch.proof_bytes[16 * i ..][0..16]);
+    }
     state.add_scalars(expected[0..2]);
     state.grind(constants.ood_grinding_bits);
     var ood_point: [constants.stack_log_max]E = undefined;
@@ -499,7 +506,6 @@ fn reprove_batch(harness: *Harness, batch: *const Batch, proof: *const verifier.
         .committed = built.committed,
         .output = &output,
     }, &openings);
-    const count = batch_prefix + verifier_keccak.stream_scalars(shape.keccak_shape());
     try std.testing.expectEqual(count, state.stream_count);
     try testing.expect_elements(expected[0..count], state.stream[0..count]);
 }
@@ -518,16 +524,11 @@ test "keccak gkr: whole batch proofs verify, and the reduction in them is ours" 
         try reader.expect_end();
         try verify_batch(gpa, &batch);
 
-        const storage = try gpa.create(verifier.Proof.Storage);
-        defer gpa.destroy(storage);
-        const proof = verifier.Proof.from_bytes(storage, batch.proof_bytes) orelse {
-            return error.TestUnexpectedResult;
-        };
         for (worker_counts) |worker_count| {
             var harness: Harness = undefined;
             try harness.init(gpa, worker_count);
             defer harness.deinit();
-            reprove_batch(&harness, &batch, &proof) catch |err| {
+            reprove_batch(&harness, &batch) catch |err| {
                 std.debug.print("keccak gkr: {s} at {d} workers\n", .{ name, worker_count });
                 return err;
             };
@@ -708,4 +709,304 @@ test "keccak gkr: padding proves as the blocks it stands for" {
             try testing.expect_elements(point, openings[1].outputs().?);
         }
     }
+}
+
+fn state_word(built: *const Witness, round: u32, g: u64, j: u32, w: u32) u64 {
+    assert(round <= keccak.rounds);
+    assert(w < reduction.witness.block_words);
+    const block = built.layer(round, g);
+    const a = block[@as(u64, j) * reduction.witness.block_words + w];
+    if (round == 0) return a;
+    const b = block[@as(u64, verifier_keccak.along(j, 1)) * reduction.witness.block_words + w];
+    const c = block[@as(u64, verifier_keccak.along(j, 2)) * reduction.witness.block_words + w];
+    const iota: u64 = if (j < 64 and positions.iota_bit(round, j)) std.math.maxInt(u64) else 0;
+    return a ^ (~b & c) ^ iota;
+}
+
+fn evaluate_claim(
+    gpa: std.mem.Allocator,
+    built: *const Witness,
+    claim: *const reduction.protocol.Claim,
+    after: bool,
+) !E {
+    const shape = built.shape;
+    assert(claim.point_count == shape.pack_vars() + shape.segment_log());
+    const eq = try gpa.alloc(E, @as(u64, 1) << @intCast(claim.point_count));
+    defer gpa.free(eq);
+    multilinear.eq_table_serial(claim.point_slice(), eq);
+    var acc = E.zero;
+    for (0..shape.segments()) |segment| {
+        const round: u32 = @intCast(shape.depth * (segment + @intFromBool(after)));
+        for (0..shape.n_blocks()) |g| {
+            for (0..bits) |j| {
+                const weight = claim.weights[j];
+                if (weight.equal(E.zero)) continue;
+                var inner = E.zero;
+                for (0..reduction.witness.block_words) |w| {
+                    const word = state_word(built, round, g, @intCast(j), @intCast(w));
+                    if (word == 0) continue;
+                    for (0..4) |p| {
+                        const pack_idx = 4 * w + p + 32 * (g + shape.n_blocks() * segment);
+                        const chunk: u16 = @truncate(word >> @intCast(16 * p));
+                        for (0..16) |i| {
+                            if ((chunk >> @intCast(i)) & 1 == 1) {
+                                inner = inner.add(eq[pack_idx].multiply(claim.mu[i]));
+                            }
+                        }
+                    }
+                }
+                acc = acc.add(inner.multiply(weight));
+            }
+        }
+    }
+    return acc;
+}
+
+fn replay_carries(
+    shape: Shape,
+    step: u32,
+    claim: *const reduction.protocol.Claim,
+    product: *const [verifier_keccak.product_bits]E,
+    claim_value: E,
+) bool {
+    assert(step < shape.depth);
+    assert(claim.point_count >= shape.pack_vars());
+    var projected = E.zero;
+    for (product, 0..) |coefficient, c| {
+        var functional = E.zero;
+        for (verifier_keccak.rmfe_project, claim.mu) |projection, weight| {
+            if ((projection >> @intCast(c)) & 1 == 1) functional = functional.add(weight);
+        }
+        projected = projected.add(functional.multiply(coefficient));
+    }
+    var segments: [1 << reduction.protocol.segment_bits_max]E = undefined;
+    const segment_point = claim.point_slice()[shape.pack_vars()..];
+    const segment_weights = segments[0 .. @as(u64, 1) << @intCast(segment_point.len)];
+    multilinear.eq_table_serial(segment_point, segment_weights);
+    var iota = E.zero;
+    for (segment_weights[0..shape.segments()], 0..) |weight, segment| {
+        const constant = keccak.round_constants[shape.depth * (segment + 1) - step - 1];
+        var flipped = E.zero;
+        for (claim.weights[0..64], 0..) |position_weight, z| {
+            if ((constant >> @intCast(z)) & 1 == 1) flipped = flipped.add(position_weight);
+        }
+        iota = iota.add(weight.multiply(flipped));
+    }
+    return projected.add(iota.multiply(field.sum(&claim.mu))).equal(claim_value);
+}
+
+fn replay_zero_layers(
+    harness: *Harness,
+    built: *const Witness,
+    stream_bytes: []const u8,
+    zeros: []const u32,
+    expected_claim: *const reduction.protocol.Claim,
+) !void {
+    const shape = built.shape;
+    assert(stream_bytes.len > 0);
+    assert(zeros.len >= 1);
+    const storage = try harness.gpa.create(verifier_transcript.ReadStorage);
+    defer harness.gpa.destroy(storage);
+    var transcript: verifier_transcript.Transcript = undefined;
+    transcript.init(stream_bytes, &.{
+        .fiat_shamir_iv = keccak.keccak256("keccak-gkr-zero-test"),
+        .public_input = Digest.zero,
+        .checked = true,
+        .storage = storage,
+    });
+    var instance: [constants.table_log_max]E = undefined;
+    transcript.samples(instance[0..shape.n_log]);
+    var segment: [reduction.protocol.segment_bits_max]E = undefined;
+    transcript.samples(segment[0..shape.segment_log()]);
+    var lane: [verifier_keccak.lane_bits]E = undefined;
+    transcript.samples(&lane);
+    var claims: [2]reduction.protocol.Claim = undefined;
+    reduction.protocol.first_claim(&claims[0], .{
+        .instance = instance[0..shape.n_log],
+        .segment = segment[0..shape.segment_log()],
+        .lane = &lane,
+    });
+    for (zeros) |i| claims[0].point[i] = E.zero;
+    var value = try evaluate_claim(harness.gpa, built, &claims[0], true);
+    for (0..shape.depth) |step| {
+        const claim = &claims[step % 2];
+        const next = &claims[1 - step % 2];
+        value = try replay_layer(&harness.arena, &transcript, .{
+            .shape = shape,
+            .step = @intCast(step),
+            .claim = claim,
+            .value = value,
+        }, next);
+    }
+    _ = try transcript.finish();
+    const final_claim = &claims[shape.depth % 2];
+    try testing.expect_elements(expected_claim.point_slice(), final_claim.point_slice());
+    try testing.expect_elements(&expected_claim.mu, &final_claim.mu);
+    try testing.expect_elements(&expected_claim.weights, &final_claim.weights);
+    try std.testing.expect(value.equal(try evaluate_claim(harness.gpa, built, final_claim, false)));
+}
+
+fn replay_layer(
+    arena: *Arena,
+    transcript: *verifier_transcript.Transcript,
+    options: struct {
+        shape: Shape,
+        step: u32,
+        claim: *const reduction.protocol.Claim,
+        value: E,
+    },
+    next: *reduction.protocol.Claim,
+) !E {
+    const claim = options.claim;
+    assert(claim != @as(*const reduction.protocol.Claim, next));
+    assert(claim.point_count > reduction.skip.skip);
+    var product: [verifier_keccak.product_bits]E = undefined;
+    try transcript.next_scalars(&product);
+    try std.testing.expect(replay_carries(
+        options.shape,
+        options.step,
+        claim,
+        &product,
+        options.value,
+    ));
+    try transcript.grind_check(grinding_bits(verifier_keccak.product_bits - 1));
+    const s = transcript.sample();
+    reduction.protocol.instance_weights(s, &next.mu);
+    const kappa = field.sum(&next.mu);
+    var value = multilinear.poly_eval(&product, s);
+    next.point_count = claim.point_count;
+    value = try verifier_transcript.sumcheck(
+        transcript,
+        .{ .claim = value, .count = 3, .equalities = claim.point_slice() },
+        next.point[0..claim.point_count],
+    );
+    var local: [verifier_keccak.local_bits]E = undefined;
+    value = try verifier_transcript.sumcheck(
+        transcript,
+        .{ .claim = value, .count = 4, .equalities = null },
+        &local,
+    );
+    var t: [3]E = undefined;
+    try transcript.next_scalars(&t);
+    var eq_local: [1 << verifier_keccak.local_bits]E = undefined;
+    multilinear.eq_table_serial(&local, &eq_local);
+    var at_local = E.zero;
+    for (claim.weights, 0..) |weight, j| at_local = at_local.add(eq_local[j].multiply(weight));
+    const chi = kappa.multiply(t[0]).add(kappa.add(t[1]).multiply(t[2]));
+    try std.testing.expect(at_local.multiply(chi).equal(value));
+    try transcript.grind_check(grinding_bits(2));
+    const beta = transcript.sample();
+    reduction.protocol.next_weights(arena, &next.weights, .{ .local = &local, .beta = beta });
+    return t[0].add(beta.multiply(t[1].add(beta.multiply(t[2]))));
+}
+
+fn check_zero_coordinates(harness: *Harness, zeros: []const u32) !void {
+    const gpa = harness.gpa;
+    assert(zeros.len >= 1);
+    const inputs = try random_inputs(gpa, 1500, 23);
+    defer gpa.free(inputs);
+    const shape = Shape.init(inputs.len, 2);
+    const committed = try gpa.alloc(K, @as(u64, 1) << @intCast(shape.stack_log()));
+    defer gpa.free(committed);
+    @memset(committed, .{ .word = 0 });
+    const blocks_len = Witness.blocks_words(shape, inputs.len);
+    const blocks = try gpa.alignedAlloc(u64, .fromByteUnits(64), blocks_len);
+    defer gpa.free(blocks);
+    var built: Witness = undefined;
+    built.generate(&harness.pool, &harness.arena, .{
+        .shape = shape,
+        .inputs = inputs,
+        .committed = committed,
+        .blocks = blocks,
+    });
+    const stream = try gpa.alloc(E, stream_capacity(shape, reduction_prefix));
+    defer gpa.free(stream);
+    var state: ProverState = undefined;
+    state.init(.{
+        .fiat_shamir_iv = keccak.keccak256("keccak-gkr-zero-test"),
+        .public_input = Digest.zero,
+        .stream = stream,
+        .pool = &harness.pool,
+    });
+    var instance: [constants.table_log_max]E = undefined;
+    state.samples(instance[0..shape.n_log]);
+    var segment: [reduction.protocol.segment_bits_max]E = undefined;
+    state.samples(segment[0..shape.segment_log()]);
+    var lane: [verifier_keccak.lane_bits]E = undefined;
+    state.samples(&lane);
+    const mark = harness.arena.mark();
+    defer harness.arena.release(mark);
+    const claim = prove_zero_layers(harness, &built, &state, .{
+        .instance = instance[0..shape.n_log],
+        .segment = segment[0..shape.segment_log()],
+        .lane = &lane,
+        .zeros = zeros,
+    });
+    try replay_zero_layers(
+        harness,
+        &built,
+        std.mem.sliceAsBytes(state.stream_slice()),
+        zeros,
+        claim,
+    );
+}
+
+fn prove_zero_layers(
+    harness: *Harness,
+    built: *const Witness,
+    state: *ProverState,
+    options: struct {
+        instance: []const E,
+        segment: []const E,
+        lane: *const [verifier_keccak.lane_bits]E,
+        zeros: []const u32,
+    },
+) *const reduction.protocol.Claim {
+    const shape = built.shape;
+    assert(options.zeros.len >= 1);
+    const claims = harness.arena.push(reduction.protocol.Claim, 3);
+    reduction.protocol.first_claim(&claims[0], .{
+        .instance = options.instance,
+        .segment = options.segment,
+        .lane = options.lane,
+    });
+    for (options.zeros) |i| claims[0].point[i] = E.zero;
+    const rows = reduction.table.Tables.rows(shape);
+    const pads_words = @as(u64, reduction.table.row_words) << @intCast(shape.segment_log());
+    const tables: reduction.table.Tables = .{
+        .table = harness.arena.push(u64, rows * reduction.table.row_words),
+        .half = harness.arena.push(u64, rows * reduction.table.row_words / 2),
+        .pads = harness.arena.push(u64, pads_words),
+    };
+    var claim: *const reduction.protocol.Claim = &claims[0];
+    for (0..shape.depth) |step| {
+        const next = &claims[1 + step % 2];
+        reduction.layer.prove_layer(&harness.pool, &harness.arena, state, .{
+            .witness = built,
+            .step = @intCast(step),
+            .claim = claim,
+            .tables = &tables,
+        }, next);
+        claim = next;
+    }
+    assert(claim != &claims[0]);
+    return claim;
+}
+
+// Upstream: `layers_reduce_at_zero_coordinates` of `tests.rs`.
+test "keccak gkr: layers reduce at zero coordinates" {
+    const gpa = std.testing.allocator;
+    var harness: Harness = undefined;
+    try harness.init(gpa, 1);
+    defer harness.deinit();
+    const y_vars = Shape.init(1500, 2).pack_vars() + Shape.init(1500, 2).segment_log();
+    if (builtin.mode == .debug) {
+        try check_zero_coordinates(&harness, &.{reduction.skip.skip});
+        try check_zero_coordinates(&harness, &.{ reduction.skip.skip, reduction.skip.skip + 1 });
+        return;
+    }
+    for (reduction.skip.skip..y_vars) |i| {
+        try check_zero_coordinates(&harness, &.{@intCast(i)});
+    }
+    try check_zero_coordinates(&harness, &.{ reduction.skip.skip, reduction.skip.skip + 1 });
 }

@@ -915,8 +915,8 @@ fn test_depth(pool: *Pool, arena: *Arena, mu: u32, streams: [2][]E) !void {
             const want = test_mle(arena, tree, point.*);
             try std.testing.expect(want.equal(value));
         }
-        try std.testing.expect(state.proof().stream[0].equal(test_product(dense[0])));
-        try std.testing.expect(state.proof().stream[1].equal(test_product(dense[2])));
+        try std.testing.expect(state.stream_slice()[0].equal(test_product(dense[0])));
+        try std.testing.expect(state.stream_slice()[1].equal(test_product(dense[2])));
     }
     for (points[0], points[1]) |a, b| try std.testing.expect(a.equal(b));
 }

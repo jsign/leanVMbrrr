@@ -33,7 +33,6 @@ const Keep = encode_file.Keep;
 const Codeword = encode_file.Codeword;
 const Encoder = passes.Encoder;
 const CutTree = merkle.CutTree;
-const MerklePath = merkle.MerklePath;
 const Openings = merkle.Openings;
 
 const folding_factor_initial = constants.folding_factor_initial;
@@ -41,7 +40,8 @@ const folding_factor_initial = constants.folding_factor_initial;
 /// codeword before its deep layers, which saves the opening a rebuild from the stack. Above it,
 /// the codeword dominates the peak, and when the plan allows the commitment keeps none and
 /// encodes half of the cosets at a time. Upstream: `KEEP_CODEWORD_MAX_BYTES`.
-pub const keep_codeword_bytes_max = 1 << 30;
+pub const keep_codeword_bytes_max: u64 = 1 << 32;
+pub const keep_codeword_bytes_low_memory: u64 = keep_codeword_bytes_max / 4;
 
 /// The pool, and the arena scratch comes from.
 pub const Resources = struct { pool: *Pool, arena: *Arena };
@@ -94,14 +94,14 @@ pub const ProverData = struct {
         }, target);
     }
 
-    /// The Merkle paths of the rows at `queries`, into `openings`. Upstream: the opening of
-    /// `recursive_prover_with_prepared_basis` and `LigeroWitness::open`.
+    /// The pruned Merkle opening of the rows at `queries`, into `openings`. Upstream: the opening
+    /// of `recursive_prover_with_prepared_basis` and `LigeroWitness::open`.
     pub fn open(
         data: *const ProverData,
         resources: Resources,
         queries: []const u64,
         openings: *Openings,
-    ) []const MerklePath {
+    ) []const u8 {
         assert(data.image_words <= data.row_words);
         assert(queries.len <= constants.queries_max);
         const arena = resources.arena;
@@ -154,6 +154,7 @@ pub const Shape = struct {
     log_inv_rate: u32,
     lanes_count: u32,
     worker_count: u32,
+    low_memory: bool = false,
 
     fn log_rows(shape: *const Shape) u32 {
         assert(shape.log_n <= constants.stack_log_max);
@@ -188,7 +189,11 @@ pub const Shape = struct {
         assert(shape.lanes_count >= 1);
         assert(shape.lanes_count <= 1 << folding_factor_initial);
         const bytes = 8 * (@as(u64, shape.row_words()) << @intCast(shape.log_domain()));
-        return if (bytes > keep_codeword_bytes_max) .nothing else .before_deep;
+        const max_keep = if (shape.low_memory)
+            keep_codeword_bytes_low_memory
+        else
+            keep_codeword_bytes_max;
+        return if (bytes > max_keep) .nothing else .before_deep;
     }
 
     /// The words of the encode's buffer, and whether the codeword keeps it.

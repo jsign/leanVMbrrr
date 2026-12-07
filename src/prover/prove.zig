@@ -25,7 +25,6 @@ const keccak = @import("../keccak.zig");
 const sponge = @import("../sponge.zig");
 const verifier = @import("../verifier/verifier.zig");
 const verifier_layout = @import("../verifier/layout.zig");
-const verifier_transcript = @import("../verifier/transcript.zig");
 const isa = @import("../isa/isa.zig");
 const vm = @import("../vm/vm.zig");
 const keccak_gkr = @import("../keccak_gkr/keccak_gkr.zig");
@@ -43,7 +42,6 @@ const K = field.K;
 const E = field.E;
 const Digest = keccak.Digest;
 const Layout = vm.Layout;
-const Proof = verifier_transcript.Proof;
 const Form = constraints.Form;
 const linux = std.os.linux;
 
@@ -124,11 +122,19 @@ pub const Proved = struct {
     /// Why the last `prove` failed, when it returned an error.
     failure: Failure,
 
-    pub fn proof(proved: *const Proved) Proof {
-        const result = proved.state.proof();
-        assert(result.stream.len > 0);
-        assert(result.merkle_openings.len > 0);
-        return result;
+    /// How many bytes `write_proof` writes.
+    pub fn proof_len(proved: *const Proved) u64 {
+        const length = proved.state.proof_len();
+        assert(length > 0);
+        assert(proved.state.stream_count > 0);
+        return length;
+    }
+
+    /// Encodes the proof into the front of `target` and returns the written slice.
+    pub fn write_proof(proved: *const Proved, target: []u8) []u8 {
+        assert(proved.state.stream_count > 0);
+        assert(target.len >= proved.state.proof_len());
+        return proved.state.write_proof(target);
     }
 };
 
@@ -163,6 +169,8 @@ pub const Options = struct {
     openings: *pcs.Openings,
     /// When given, what the stages hand on that the proof's stream does not show, for a test.
     inspection: ?*Inspection = null,
+    /// Recomputes level 0's codeword instead of retaining it, saving memory at a speed cost.
+    low_memory: bool = false,
 };
 
 /// What the stages hand on, copied out: the bus's point and claims, the table sumcheck's claims,
@@ -249,6 +257,7 @@ pub fn prove(target: *Proved, options: *const Options) Error!void {
     target.arena_bound_bytes = arena_bytes(layout, .{
         .log_inv_rate = options.log_inv_rate,
         .worker_count = options.pool.worker_count,
+        .low_memory = options.low_memory,
     });
     if (available < target.arena_bound_bytes) {
         target.failure = .{ .arena_too_small = .{
@@ -267,7 +276,7 @@ pub fn prove(target: *Proved, options: *const Options) Error!void {
     }
     prove_witness(target, options, &execution, layout);
     assert(target.arena_peak_bytes <= target.arena_bound_bytes);
-    assert(target.state.proof().stream.len == scalars);
+    assert(target.state.stream_slice().len == scalars);
 }
 
 /// "Execute program", then the layout, which follows from the run's sizes alone, so that a run
@@ -348,7 +357,11 @@ fn prove_witness(
     const arena = options.arena;
     const outputs = &arena.push(Outputs, 1)[0];
     const q = arena.push(K, layout.shape.committed_len());
-    const shape: pcs.Shape = .{ .log_n = layout.shape.mu, .log_inv_rate = options.log_inv_rate };
+    const shape: pcs.Shape = .{
+        .log_n = layout.shape.mu,
+        .log_inv_rate = options.log_inv_rate,
+        .low_memory = options.low_memory,
+    };
     const commit_memory = pcs.commit_memory(arena, q.len, shape, options.pool.worker_count);
     // A codeword row is at most the leaf's lanes, a lane block's `2^(mu - 6)` rows at the rate.
     assert(commit_memory.codeword.len <= @as(u64, 1) << @intCast(shape.log_n + shape.log_inv_rate));
@@ -663,11 +676,11 @@ pub fn verify(
     memory: *verifier.Memory,
     program: *const isa.Program,
     public_input: *const [2]E,
-    proof: *const Proof,
+    proof: []const u8,
 ) verifier.Error!*const verifier.Summary {
     const bytes = public_input_bytes(public_input);
     assert(program.bytecode.len() == program.stacked_bytecode.len);
-    assert(proof.stream.len > 0);
+    assert(proof.len > 0);
     return verifier.verify_execution(memory, &program.bytecode, &bytes, proof);
 }
 
@@ -692,7 +705,11 @@ pub fn stream_scalars(layout: *const Layout) u32 {
 }
 
 /// The rate and the workers a proof's arena is sized for, beside its layout.
-pub const Sizes = struct { log_inv_rate: u32, worker_count: u32 };
+pub const Sizes = struct {
+    log_inv_rate: u32,
+    worker_count: u32,
+    low_memory: bool = false,
+};
 
 /// The bytes `prove` pushes on the arena for a run of this layout at this rate on
 /// `worker_count` workers: the layout and the stages' outputs, the stack, the commitment, the
@@ -702,7 +719,11 @@ pub fn arena_bytes(layout: *const Layout, sizes: Sizes) u64 {
     assert(sizes.log_inv_rate >= constants.log_inv_rate_min);
     const workers = sizes.worker_count;
     const stack_words = layout.shape.committed_len();
-    const shape: pcs.Shape = .{ .log_n = layout.shape.mu, .log_inv_rate = sizes.log_inv_rate };
+    const shape: pcs.Shape = .{
+        .log_n = layout.shape.mu,
+        .log_inv_rate = sizes.log_inv_rate,
+        .low_memory = sizes.low_memory,
+    };
     const base = eq.bytes_of(Layout, 1) + eq.bytes_of(Outputs, 1) +
         eq.bytes_of(K, stack_words) + prover_pcs.commit_memory_bytes(stack_words, shape, workers);
     const steps = @as(u64, 1) << @intCast(layout.taus[op_keccak]);
@@ -722,6 +743,7 @@ pub fn arena_bytes(layout: *const Layout, sizes: Sizes) u64 {
         .lanes_count = layout.shape.n_lanes,
         .claims_count = stack_claims_max,
         .rings_count = 1,
+        .low_memory = sizes.low_memory,
     }, workers));
     assert(stages >= virt);
     return base + stages;

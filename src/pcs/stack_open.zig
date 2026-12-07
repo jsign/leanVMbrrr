@@ -104,6 +104,7 @@ pub fn commit_shape(stack_words: u64, shape: Shape, worker_count: u32) oracle.Sh
         .log_inv_rate = shape.log_inv_rate,
         .lanes_count = @intCast(stack_words / lane_words),
         .worker_count = worker_count,
+        .low_memory = shape.low_memory,
     };
 }
 
@@ -280,18 +281,18 @@ const CheckedClaims = struct {
     ring: *const RingSwitchOpen,
 };
 
-/// Every claim lies inside the stack, and the ring claims inside the committed lanes.
+/// Every claim lies inside the stack. `q_keccak` may reach past the committed lanes.
 fn check_claims(claims: *const CheckedClaims) void {
     const qkeccak_vars = claims.ring.qkeccak_vars();
     const qkeccak = @as(u64, 1) << @intCast(qkeccak_vars);
-    // `q_keccak` is aligned and lies inside the committed lanes.
+    const stack_total = @as(u64, 1) << @intCast(claims.log_n);
     assert(claims.ring.offset % qkeccak == 0);
-    assert(claims.ring.offset + qkeccak <= claims.stack.len);
+    assert(claims.ring.offset + qkeccak <= stack_total);
     for (claims.ring.points) |point| assert(point.len == qkeccak_vars);
     for (claims.points) |claim| {
         const length = @as(u64, 1) << @intCast(claim.low_point.len);
         assert(claim.offset % length == 0);
-        assert(claim.offset + length <= @as(u64, 1) << @intCast(claims.log_n));
+        assert(claim.offset + length <= stack_total);
     }
     assert(claims.ring.points.len + claims.points.len <= constants.stacked_claims_max);
 }
@@ -299,7 +300,6 @@ fn check_claims(claims: *const CheckedClaims) void {
 const builtin = @import("builtin");
 const keccak = @import("../keccak.zig");
 const ProverState = @import("../prover/transcript.zig");
-const verifier_transcript = @import("../verifier/transcript.zig");
 const testing = @import("../primitives/testing.zig");
 
 /// The cases of `vectors/generated/pcs/`, as `log_n, log_inv_rate`. Debug runs the first alone:
@@ -357,8 +357,7 @@ const TestCase = struct {
     ring_points: [2][]const E,
     ring: RingSwitchOpen,
     root: []const u64,
-    stream: []const E,
-    wire: []const u8,
+    proof: []const u8,
 
     fn read(target: *TestCase, reader: *testing.Reader) void {
         const log_n: u32 = @intCast(reader.word());
@@ -379,14 +378,13 @@ const TestCase = struct {
         for (target.ring_points[0..ring_count]) |*point| point.* = reader.elements(ring_vars);
         target.ring = .{ .offset = ring_offset, .points = target.ring_points[0..ring_count] };
         target.root = reader.words_slice(4);
-        target.stream = reader.elements(reader.count());
-        const wire_bytes = reader.word();
-        target.wire = reader.bytes(wire_bytes);
+        const proof_bytes = reader.word();
+        target.proof = reader.bytes(proof_bytes);
     }
 };
 
-/// Commits and opens the case's stack at `worker_count` workers, and checks the root, the stream
-/// and the proof's bytes against upstream's.
+/// Commits and opens the case's stack at `worker_count` workers, and checks the root and the
+/// proof's bytes against upstream's.
 fn test_case_at(
     gpa: std.mem.Allocator,
     case: *const TestCase,
@@ -395,7 +393,6 @@ fn test_case_at(
 ) !void {
     const lane_vars = case.shape.log_n - constants.folding_factor_initial;
     assert(stack.len == case.lanes << @intCast(lane_vars));
-    assert(case.stream.len <= test_stream_max);
     var pool: Pool = undefined;
     try pool.init(.{ .worker_count = resources.worker_count });
     defer pool.deinit();
@@ -425,18 +422,12 @@ fn test_case_at(
         .ring = &case.ring,
     }, openings);
 
-    const proof = state.proof();
-    try std.testing.expectEqualSlices(
-        u8,
-        std.mem.sliceAsBytes(case.stream),
-        std.mem.sliceAsBytes(proof.stream),
-    );
-    const bytes = try gpa.alloc(u8, verifier_transcript.Proof.bytes_max(&proof));
+    const bytes = try gpa.alloc(u8, state.proof_len());
     defer gpa.free(bytes);
-    try std.testing.expectEqualSlices(u8, case.wire, proof.to_bytes(bytes));
+    try std.testing.expectEqualSlices(u8, case.proof, state.write_proof(bytes));
 }
 
-test "pcs: commit and open give upstream's root, stream and proof bytes at every worker count" {
+test "pcs: commit and open give upstream's root and proof bytes at every worker count" {
     const gpa = std.testing.allocator;
     var arena: Arena = undefined;
     try arena.init(.{ .bytes = test_arena_bytes });
@@ -508,7 +499,7 @@ test "pcs: the OOD value is the padded stack's evaluation" {
         }
         naive = naive.add(weight.multiply_k(word));
     }
-    const sent = state.proof().stream;
+    const sent = state.stream_slice();
     try std.testing.expect(naive.equal(sent[sent.len - 1]));
     arena.release(.{ .used = 0 });
 }

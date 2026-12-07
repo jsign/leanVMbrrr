@@ -9,8 +9,7 @@
 //! leaves out is behind `Transcript.checked`.
 //!
 //! Where upstream allocates, a walk works in a `Memory` its caller owns, whose size follows from
-//! the protocol's limits and from `Limits`. A decoded proof lives in a `Proof.Storage`, and a
-//! prepared `Bytecode` in storage sized for it.
+//! the protocol's limits and from `Limits`. A prepared `Bytecode` lives in storage sized for it.
 //!
 //! Upstream: `crates/verifier/src/lib.rs`.
 
@@ -22,7 +21,6 @@ const sponge = @import("../sponge.zig");
 const multilinear = @import("multilinear.zig");
 const transcript_file = @import("transcript.zig");
 const whir = @import("whir.zig");
-const wire = @import("wire.zig");
 const assert = stdx.assert;
 const Transcript = transcript_file.Transcript;
 const Placement = multilinear.Placement;
@@ -42,7 +40,8 @@ pub const K = field.K;
 pub const Digest = keccak.Digest;
 pub const Bytecode = bytecode.Bytecode;
 pub const MerklePath = merkle.MerklePath;
-pub const Proof = transcript_file.Proof;
+pub const Read = transcript_file.Read;
+pub const committed_lanes = layout.committed_lanes;
 pub const WhirConfig = whir.WhirConfig;
 pub const Subspace = whir.Subspace;
 pub const derive_config = whir.derive_config;
@@ -60,14 +59,10 @@ pub const security_bits = sponge.security_bits;
 pub const VerifierError = error{
     MultilinearSize,
     NotPowerOfTwo,
-    StreamExhausted,
+    ProofExhausted,
     GrindingNonce,
-    MerkleOpeningMissing,
-    MerkleOpeningShape,
-    MerkleOpeningPosition,
     MerkleRootMismatch,
-    StreamNotConsumed,
-    MerkleNotConsumed,
+    ProofNotConsumed,
     GkrLayer,
     BusCountZero,
     BytecodeShare,
@@ -163,6 +158,7 @@ comptime {
 /// - `ood_point`: `constants.stack_log_max`, the committed variables.
 /// - `public_point`: `constants.memory_log_max`. `instance`: `constants.table_log_max`.
 /// - `bus`, `keccak`, `whir`: see their `Memory`.
+/// - `read_storage`, `read_scalars`: where `Summary.read` lives without allocation.
 /// - `bytecode_weights_low`: `bytecode.block_words`, the eq table of the low coordinates of the
 ///   stacked bytecode's point.
 ///
@@ -185,6 +181,8 @@ pub const Memory = struct {
     keccak: keccak_gkr.Memory,
     ring: RingSwitch,
     whir: whir.Memory,
+    read_storage: transcript_file.ReadStorage,
+    read_scalars: [stream_scalars_max]E,
     bytecode_weights_low: [bytecode.block_words]E,
     bytecode_weights_high: []E,
 
@@ -246,7 +244,12 @@ const StackBasis = struct {
     }
 };
 
-const StackedOpening = struct { root: Digest, stack_log: u32, log_inv_rate: u64 };
+const StackedOpening = struct {
+    root: Digest,
+    stack_log: u32,
+    lanes: u32,
+    log_inv_rate: u64,
+};
 
 /// Discharge every claim on the committed stack in one opening: the same powers of one challenge
 /// batch the values into the target, and the weights into the basis WHIR evaluates at its
@@ -270,6 +273,7 @@ fn verify_stacked_opening(
     const basis: StackBasis = .{ .claims = claims, .scales = scales };
     try whir.verify_whir(&memory.whir, transcript, &.{
         .log_n = opening.stack_log,
+        .lanes = opening.lanes,
         .log_inv_rate = opening.log_inv_rate,
         .target = target,
         .root = opening.root,
@@ -300,6 +304,8 @@ pub const Summary = struct {
     bytecode_point_count: u32,
     /// The stream positions the Keccak reduction reads.
     keccak_scalars: Range,
+    /// What the walk read of the proof.
+    read: Read,
 
     pub const Range = struct { start: u32, end: u32 };
 
@@ -318,7 +324,7 @@ pub const Summary = struct {
         for (a.bytecode_point_slice(), b.bytecode_point_slice()) |coordinate_a, coordinate_b| {
             if (!coordinate_a.equal(coordinate_b)) return false;
         }
-        return true;
+        return a.read.equal(&b.read);
     }
 };
 
@@ -374,7 +380,7 @@ pub fn verify_execution(
     memory: *Memory,
     program: *const Bytecode,
     public_input: *const [32]u8,
-    proof: *const Proof,
+    proof: []const u8,
 ) Error!*const Summary {
     assert(memory.limits.bytecode_log_max <= constants.bytecode_log_max);
     assert(memory.bytecode_weights_high.len == Memory.bytecode_weights_high_count(memory.limits));
@@ -389,13 +395,12 @@ pub fn verify_execution(
 /// It walks the same transcript as `verify_execution` and leaves out every check: the sumcheck,
 /// GKR, constraint, Keccak and WHIR terminal identities, the bus count's nonzero check, the proof
 /// of work, the bytecode evaluation and the Merkle roots. It still fails on a proof it cannot
-/// walk: announced sizes out of range, a stream or openings of the wrong length or shape, a
-/// Merkle path at a position the protocol did not open.
+/// walk: announced sizes out of range, or a proof that ends early or has bytes left over.
 pub fn replay_unchecked(
     memory: *Memory,
     program: *const Bytecode,
     public_input: *const [32]u8,
-    proof: *const Proof,
+    proof: []const u8,
 ) Error!*const Summary {
     assert(memory.limits.bytecode_log_max <= constants.bytecode_log_max);
     assert(memory.bytecode_weights_high.len == Memory.bytecode_weights_high_count(memory.limits));
@@ -411,14 +416,12 @@ pub const KeccakBatch = struct {
     log_inv_rate: u64,
 };
 
-/// Exposed for the Keccak reduction's benchmark and tests: a batch of `2^log_steps` permutations
-/// proved alone, a state committed every `depth` rounds, the committed states the whole stack.
-///
-/// The proof is the commitment root and its OOD sample, the output lanes claimed at a challenge
-/// point, the reduction, then the ring switch and its opening, as in an execution proof. Its
-/// public input is the shape, the words `log_steps`, `depth`, `log_inv_rate` and zero, so a proof
-/// of one shape verifies for no other.
-pub fn verify_keccak_batch(memory: *Memory, batch: KeccakBatch, proof: *const Proof) Error!void {
+const BatchShape = struct {
+    shape: keccak_gkr.KeccakShape,
+    stack_log: u32,
+};
+
+fn batch_shape(batch: KeccakBatch) Error!BatchShape {
     if (batch.log_steps < constants.keccak_steps_log_min) return error.CommittedSize;
     if (batch.depth == 0) return error.CommittedSize;
     if (keccak.rounds % batch.depth != 0) return error.CommittedSize;
@@ -436,6 +439,23 @@ pub fn verify_keccak_batch(memory: *Memory, batch: KeccakBatch, proof: *const Pr
     const shape: keccak_gkr.KeccakShape = .{ .log_steps = stack_log - slot_bits, .depth = depth };
     assert(shape.log_steps == batch.log_steps);
     assert(shape.log_steps <= constants.table_log_max);
+    return .{ .shape = shape, .stack_log = stack_log };
+}
+
+/// Exposed for the Keccak reduction's benchmark and tests: a batch of `2^log_steps` permutations
+/// proved alone, a state committed every `depth` rounds, the committed states the stack's first
+/// words and zero past their last lane.
+///
+/// The proof is the commitment root and its OOD sample, the output lanes claimed at a challenge
+/// point, the reduction, then the ring switch and its opening, as in an execution proof. Its
+/// public input is the shape, the words `log_steps`, `depth`, `log_inv_rate` and zero, so a proof
+/// of one shape verifies for no other.
+pub fn verify_keccak_batch(memory: *Memory, batch: KeccakBatch, proof: []const u8) Error!void {
+    const validated = try batch_shape(batch);
+    const shape = validated.shape;
+    const stack_log = validated.stack_log;
+    assert(shape.log_steps >= constants.keccak_steps_log_min);
+    assert(stack_log <= constants.stack_log_max);
 
     var statement: [32]u8 = @splat(0);
     std.mem.writeInt(u64, statement[0..8], batch.log_steps, .little);
@@ -446,6 +466,8 @@ pub fn verify_keccak_batch(memory: *Memory, batch: KeccakBatch, proof: *const Pr
         .fiat_shamir_iv = .{ .bytes = batch.fiat_shamir_iv.* },
         .public_input = .{ .bytes = statement },
         .checked = true,
+        .storage = &memory.read_storage,
+        .scalars = null,
     });
     var halves: [2]E = undefined;
     try transcript.next_scalars(&halves);
@@ -479,15 +501,18 @@ pub fn verify_keccak_batch(memory: *Memory, batch: KeccakBatch, proof: *const Pr
         memory.stack_claim_push(.{ .weight = .{ .eq = outputs.point }, .value = outputs.value });
     }
     memory.stack_claim_push(.{ .weight = .{ .eq = ood_point }, .value = ood_value });
+    const states: u64 = @as(u64, keccak.state_lanes) * shape.segments();
+    const lanes = layout.committed_lanes(states << @intCast(shape.log_steps), stack_log);
     try verify_stacked_opening(memory, &transcript, &.{
         .root = root,
         .stack_log = stack_log,
+        .lanes = lanes,
         .log_inv_rate = batch.log_inv_rate,
     });
-    try transcript.finish();
+    _ = try transcript.finish();
 }
 
-const Walk = struct { public_input: *const [32]u8, proof: *const Proof, checked: bool };
+const Walk = struct { public_input: *const [32]u8, proof: []const u8, checked: bool };
 
 fn walk(memory: *Memory, program: *const Bytecode, options: Walk) Error!*const Summary {
     // A statement the memory was not sized for is refused before any work.
@@ -501,44 +526,27 @@ fn walk(memory: *Memory, program: *const Bytecode, options: Walk) Error!*const S
         .fiat_shamir_iv = program.fiat_shamir_iv,
         .public_input = public_input,
         .checked = options.checked,
+        .storage = &memory.read_storage,
+        .scalars = &memory.read_scalars,
     });
-    const summary = &memory.summary;
-    const claims = &memory.column_claims;
-
-    // 1] memory log-size, table row counts, and log-inv-rate in WHIR
     const log_inverse_rate = try walk_announced(memory, &transcript, program);
     const stack_log = memory.layout.stack_log;
     assert(stack_log >= constants.stack_log_min);
     assert(stack_log <= constants.stack_log_max);
 
-    // 2] parse WHIR commitment: one Merkle root (its OOD sample follows, outside the PCS).
     var halves: [2]E = undefined;
     try transcript.next_scalars(&halves);
     const root = Digest.from_halves(halves);
     const ood_point = memory.ood_point[0..stack_log];
     const ood_value = try read_ood(&transcript, constants.ood_grinding_bits, ood_point);
 
-    // 3] Bus: one batched GKR over the push, pull and count trees, then the leaf decomposition,
-    // which leaves each table a degree-2 claim per tree.
     try bus.verify_bus_balance(&memory.bus, &memory.layout, &transcript, .{
-        .claims = claims,
-        .bytecode_scratch = .{
-            .low_weights = &memory.bytecode_weights_low,
-            .high_weights = memory.bytecode_weights_high,
-        },
+        .claims = &memory.column_claims,
         .diagnostics = &memory.diagnostics,
     });
-
-    // 4] One batched (back-loaded) "table sumcheck" over all six tables, at the bus point.
     try walk_tables(memory, &transcript);
-
-    // 5] binding the public input.
     try walk_public_input(memory, &transcript, &public_input);
-
-    // 6] KECCAK validity, by GKR over the rounds.
     const inputs = try walk_keccak(memory, &transcript);
-
-    // 7] Ring-switching
     try ring_switch.ring_switch(&memory.ring, &transcript, .{
         .point = inputs.point,
         .s = inputs.slices,
@@ -547,17 +555,31 @@ fn walk(memory: *Memory, program: *const Bytecode, options: Walk) Error!*const S
     try verify_stacked_opening(memory, &transcript, &.{
         .root = root,
         .stack_log = stack_log,
+        .lanes = memory.layout.stack_lanes,
         .log_inv_rate = log_inverse_rate,
     });
-    try transcript.finish();
+    try walk_bytecode(memory, program, transcript.checked);
 
-    assert(transcript.stream_offset == options.proof.stream.len);
+    const summary = &memory.summary;
+    summary.read = try transcript.finish();
     const bytecode_point = memory.bus.bytecode_point_slice();
     summary.log_memory = memory.layout.log_memory;
     summary.log_inv_rate = @intCast(log_inverse_rate);
     summary.bytecode_point_count = @intCast(bytecode_point.len);
     @memcpy(summary.bytecode_point[0..bytecode_point.len], bytecode_point);
     return summary;
+}
+
+/// 8] The bus's bytecode claim, last: a pass over the bytecode.
+fn walk_bytecode(memory: *Memory, program: *const Bytecode, checked: bool) Error!void {
+    const bytecode_point = memory.bus.bytecode_point_slice();
+    assert(bytecode_point.len >= constants.bus_bits);
+    if (!checked) return;
+    const value = try program.evaluate(bytecode_point, .{
+        .low_weights = &memory.bytecode_weights_low,
+        .high_weights = memory.bytecode_weights_high,
+    });
+    if (!value.equal(memory.bus.bytecode_value)) return error.BytecodeValue;
 }
 
 /// 1] The announced sizes: the memory's log size, each table's row count, and the rate, which
@@ -579,7 +601,7 @@ fn walk_announced(memory: *Memory, transcript: *Transcript, program: *const Byte
     if (memory.layout.stack_log < constants.stack_log_min) return error.CommittedSize;
     if (memory.layout.stack_log > constants.stack_log_max) return error.CommittedSize;
     assert(memory.layout.log_memory == log_memory);
-    assert(transcript.stream_offset == announced.len);
+    assert(transcript.scalars_count == announced.len);
     return log_inverse_rate;
 }
 
@@ -657,7 +679,7 @@ fn walk_keccak(memory: *Memory, transcript: *Transcript) Error!keccak_gkr.Keccak
     const log_steps = memory.layout.table_log_heights[layout.op_keccak];
     assert(log_steps == memory.layout.keccak.log_steps);
     const values = memory.bus.table_evaluations(layout.op_keccak);
-    summary.keccak_scalars.start = transcript.stream_offset;
+    summary.keccak_scalars.start = transcript.scalars_count;
     const openings = try keccak_gkr.verify_keccak(
         &memory.keccak,
         transcript,
@@ -667,7 +689,7 @@ fn walk_keccak(memory: *Memory, transcript: *Transcript) Error!keccak_gkr.Keccak
             .output = values[layout.keccak_out..][0..keccak.state_lanes],
         },
     );
-    summary.keccak_scalars.end = transcript.stream_offset;
+    summary.keccak_scalars.end = transcript.scalars_count;
     assert(summary.keccak_scalars.start < summary.keccak_scalars.end);
     if (openings.outputs) |outputs| {
         memory.column_claims.push(.{
@@ -705,11 +727,7 @@ test "verifier: verify_keccak_batch rejects an overflowing log_steps" {
     const buffer = try gpa.alignedAlloc(u8, .of(Memory), Memory.size(limits));
     defer gpa.free(buffer);
     const memory = Memory.init(buffer, limits);
-    const storage = try gpa.create(Proof.Storage);
-    defer gpa.destroy(storage);
 
-    const empty: [8]u8 = @splat(0);
-    const proof = Proof.from_bytes(storage, &empty) orelse return error.TestUnexpectedResult;
     const iv: [32]u8 = @splat(0);
     var batch: KeccakBatch = .{
         .fiat_shamir_iv = &iv,
@@ -717,23 +735,23 @@ test "verifier: verify_keccak_batch rejects an overflowing log_steps" {
         .depth = 12,
         .log_inv_rate = constants.log_inv_rate_min,
     };
-    try std.testing.expectError(error.CommittedSize, verify_keccak_batch(memory, batch, &proof));
+    try std.testing.expectError(error.CommittedSize, verify_keccak_batch(memory, batch, &.{}));
     // The shape is checked before the proof is read: a batch too small, a depth that does not
-    // divide the rounds, a stack outside the window. A shape in the window reads the stream.
+    // divide the rounds, a stack outside the window. A shape in the window reads the proof.
     const refused = [_][2]u64{
         .{ 8, 12 }, .{ 9, 0 }, .{ 9, 5 }, .{ 9, 48 }, .{ 9, 12 }, .{ 25, 12 }, .{ 26, 24 },
     };
     for (refused) |shape| {
         batch.log_steps = shape[0];
         batch.depth = shape[1];
-        const verdict = verify_keccak_batch(memory, batch, &proof);
+        const verdict = verify_keccak_batch(memory, batch, &.{});
         try std.testing.expectError(error.CommittedSize, verdict);
     }
     for ([_][2]u64{ .{ 10, 12 }, .{ 24, 12 }, .{ 25, 24 }, .{ 20, 1 } }) |shape| {
         batch.log_steps = shape[0];
         batch.depth = shape[1];
-        const verdict = verify_keccak_batch(memory, batch, &proof);
-        try std.testing.expectError(error.StreamExhausted, verdict);
+        const verdict = verify_keccak_batch(memory, batch, &.{});
+        try std.testing.expectError(error.ProofExhausted, verdict);
     }
 }
 
@@ -746,8 +764,7 @@ test "verifier: a memory's size follows from its limits" {
     }));
     try std.testing.expectEqual(@sizeOf(Memory) + (1 << 14) * @sizeOf(E), Memory.size(.{}));
     // The fixed part is what the protocol's limits come to.
-    try std.testing.expect(@sizeOf(Memory) < 1 << 20);
-    try std.testing.expect(@sizeOf(Proof.Storage) < 1 << 22);
+    try std.testing.expect(@sizeOf(Memory) < 1 << 22);
 }
 
 test {
@@ -761,7 +778,6 @@ test {
     _ = ring_switch;
     _ = transcript_file;
     _ = whir;
-    _ = wire;
     _ = constants;
     _ = @import("vectors_test.zig");
 }

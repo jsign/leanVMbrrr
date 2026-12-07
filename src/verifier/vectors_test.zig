@@ -17,8 +17,6 @@ const assert = stdx.assert;
 const E = field.E;
 const Bytecode = verifier.Bytecode;
 const Memory = verifier.Memory;
-const MerklePath = verifier.MerklePath;
-const Proof = verifier.Proof;
 const Summary = verifier.Summary;
 const constants = verifier.constants;
 
@@ -26,21 +24,21 @@ const fixtures_count = 12;
 const corpus_count = 76;
 const cases_max = 128;
 const name_bytes_max = 64;
-/// No case's wire proof is larger.
-const wire_bytes_max = 1 << 20;
+/// No case's proof is larger.
+const proof_bytes_max = 1 << 20;
 /// No case's bytecode is larger, as a log of its instructions.
 const bytecode_log_max = 12;
 
-/// What every test here verifies with: the memory of a walk, the storage of a decoded proof and
-/// of a prepared bytecode, all taken once.
+/// What every test here verifies with: the memories of a verification and a replay, and storage
+/// for a prepared bytecode, all taken once.
 const Harness = struct {
     gpa: std.mem.Allocator,
     memory_buffer: []align(@alignOf(Memory)) u8,
     memory: *Memory,
-    proof_storage: *Proof.Storage,
+    replay_buffer: []align(@alignOf(Memory)) u8,
+    replay_memory: *Memory,
     bytecode_storage: []align(8) u8,
     bytecode_words: []u64,
-    encoded: []u8,
     names: [cases_max][name_bytes_max]u8,
     name_lengths: [cases_max]u8,
 
@@ -53,14 +51,13 @@ const Harness = struct {
         harness.memory_buffer = try gpa.alignedAlloc(u8, .of(Memory), Memory.size(limits));
         errdefer gpa.free(harness.memory_buffer);
         harness.memory = Memory.init(harness.memory_buffer, limits);
-        harness.proof_storage = try gpa.create(Proof.Storage);
-        errdefer gpa.destroy(harness.proof_storage);
+        harness.replay_buffer = try gpa.alignedAlloc(u8, .of(Memory), Memory.size(limits));
+        errdefer gpa.free(harness.replay_buffer);
+        harness.replay_memory = Memory.init(harness.replay_buffer, limits);
         const storage_size = Bytecode.storage_size(words_max);
         harness.bytecode_storage = try gpa.alignedAlloc(u8, .@"8", storage_size);
         errdefer gpa.free(harness.bytecode_storage);
         harness.bytecode_words = try gpa.alloc(u64, words_max);
-        errdefer gpa.free(harness.bytecode_words);
-        harness.encoded = try gpa.alloc(u8, 4 * wire_bytes_max);
         assert(harness.memory.limits.bytecode_log_max == bytecode_log_max);
         assert(harness.bytecode_storage.len >= Bytecode.storage_size(harness.bytecode_words.len));
         return harness;
@@ -68,12 +65,11 @@ const Harness = struct {
 
     fn deinit(harness: *Harness) void {
         assert(@intFromPtr(harness.memory) == @intFromPtr(harness.memory_buffer.ptr));
-        assert(harness.encoded.len == 4 * wire_bytes_max);
+        assert(@intFromPtr(harness.replay_memory) == @intFromPtr(harness.replay_buffer.ptr));
         const gpa = harness.gpa;
-        gpa.free(harness.encoded);
         gpa.free(harness.bytecode_words);
         gpa.free(harness.bytecode_storage);
-        gpa.destroy(harness.proof_storage);
+        gpa.free(harness.replay_buffer);
         gpa.free(harness.memory_buffer);
         gpa.destroy(harness);
     }
@@ -132,12 +128,12 @@ const Harness = struct {
     }
 };
 
-/// One case, read from its directory: the prepared bytecode, the public input and the wire
-/// proof. The bytecode lives in the harness, so one case is loaded at a time.
+/// One case, read from its directory: the prepared bytecode, the public input and the proof.
+/// The bytecode lives in the harness, so one case is loaded at a time.
 const Case = struct {
     bytecode: Bytecode,
     public_input: [32]u8,
-    wire: []u8,
+    proof: []u8,
     /// `trace.txt`: the log of the memory's cells, and the rate.
     log_memory: u32,
     log_inv_rate: u32,
@@ -171,14 +167,14 @@ const Case = struct {
         _ = fields.next().?;
         target.log_inv_rate = try std.fmt.parseInt(u32, fields.next().?, 10);
 
-        target.wire = try vectors.read(gpa, try path_join(&path_buffer, stem, "proof.wire"));
-        try std.testing.expect(target.wire.len <= wire_bytes_max);
+        target.proof = try vectors.read(gpa, try path_join(&path_buffer, stem, "proof.bin"));
+        try std.testing.expect(target.proof.len <= proof_bytes_max);
     }
 
     fn deinit(case: *Case, harness: *Harness) void {
-        assert(case.wire.len >= 8);
+        assert(case.proof.len >= 8);
         assert(case.bytecode.len() <= harness.bytecode_words.len);
-        harness.gpa.free(case.wire);
+        harness.gpa.free(case.proof);
     }
 };
 
@@ -190,8 +186,7 @@ fn path_join(buffer: *[256]u8, stem: u64, file: []const u8) ![]const u8 {
     return buffer[0 .. stem + file.len];
 }
 
-/// Every case of a set: its proof decodes, re-encodes to the same bytes, verifies, and replays
-/// to the summary verifying it leaves.
+/// Every case of a set: its proof verifies and replays to the summary verifying it leaves.
 fn verify_set(set: []const u8, count_expected: u32) !void {
     assert(count_expected > 0);
     assert(count_expected <= cases_max);
@@ -206,36 +201,30 @@ fn verify_set(set: []const u8, count_expected: u32) !void {
         try case.load(harness, set, harness.name(index));
         defer case.deinit(harness);
 
-        const proof = Proof.from_bytes(harness.proof_storage, case.wire) orelse {
-            return error.TestUnexpectedResult;
-        };
-        try std.testing.expect(proof.bytes_max() <= harness.encoded.len);
-        try std.testing.expectEqualSlices(u8, case.wire, proof.to_bytes(harness.encoded));
-
         const memory = harness.memory;
-        const verified = (try verifier.verify_execution(
+        const verified = try verifier.verify_execution(
             memory,
             &case.bytecode,
             &case.public_input,
-            &proof,
-        )).*;
+            case.proof,
+        );
         const replayed = try verifier.replay_unchecked(
-            memory,
+            harness.replay_memory,
             &case.bytecode,
             &case.public_input,
-            &proof,
+            case.proof,
         );
         try std.testing.expect(verified.equal(replayed));
         try std.testing.expectEqual(0, memory.diagnostics.gkr_layer);
 
         // What upstream's exporter wrote beside the proof agrees with what the proof announces,
-        // and the Keccak reduction's range lies in the stream.
+        // and the Keccak reduction's range lies in the scalars read.
         try std.testing.expectEqual(case.log_memory, verified.log_memory);
         try std.testing.expectEqual(case.log_inv_rate, verified.log_inv_rate);
         try std.testing.expect(verified.keccak_scalars.start < verified.keccak_scalars.end);
-        try std.testing.expect(verified.keccak_scalars.end < proof.stream.len);
+        try std.testing.expect(verified.keccak_scalars.end < verified.read.scalars.len);
 
-        // The stream is as long as its shape says, and the bound on every shape holds.
+        // The scalar stream is as long as its shape says, and the bound on every shape holds.
         var table_log_height: u32 = 0;
         for (memory.layout.table_log_heights) |height| {
             table_log_height = @max(table_log_height, height);
@@ -246,50 +235,41 @@ fn verify_set(set: []const u8, count_expected: u32) !void {
             .keccak = memory.layout.keccak,
             .stack_log = memory.layout.stack_log,
         };
-        try std.testing.expectEqual(proof.stream.len, verifier.stream_scalars(shape));
+        try std.testing.expectEqual(verified.read.scalars.len, verifier.stream_scalars(shape));
         try std.testing.expectEqual(
             verified.keccak_scalars.end - verified.keccak_scalars.start,
             verifier.keccak_gkr.stream_scalars(shape.keccak),
         );
-        try std.testing.expect(proof.stream.len <= verifier.stream_scalars_max);
-        scalars += proof.stream.len;
-        for (proof.merkle_openings) |paths| openings += paths.len;
+        try std.testing.expect(verified.read.scalars.len <= verifier.stream_scalars_max);
+        scalars += verified.read.scalars.len;
+        for (verified.read.openings) |paths| openings += paths.len;
     }
     try std.testing.expectEqual(count_expected, count);
-    std.debug.print("verifier: {s}: {d} of {d} proofs decode, re-encode, verify and replay " ++
+    std.debug.print("verifier: {s}: {d} of {d} proofs verify and replay " ++
         "({d} scalars, {d} openings)\n", .{ set, count, count_expected, scalars, openings });
 }
 
-test "verifier: the fixtures decode, re-encode, verify and replay" {
+test "verifier: the fixtures verify and replay" {
     try verify_set("fixtures", fixtures_count);
 }
 
-test "verifier: the corpus decodes, re-encodes, verifies and replays" {
+test "verifier: the corpus verifies and replays" {
     try verify_set("corpus", corpus_count);
 }
 
-/// A proof whose stream can be changed: the stream copied out of the wire bytes.
-const Tampered = struct {
-    stream: []E,
-    proof: Proof,
+/// Mutate scalar `position` (at byte `16 * position + 8`) by XORing its high limb with `delta`.
+fn xor_scalar_high(proof: []u8, position: u64, delta: u64) u64 {
+    const at = 16 * position + 8;
+    const limb = std.mem.readInt(u64, proof[@intCast(at)..][0..8], .little);
+    std.mem.writeInt(u64, proof[@intCast(at)..][0..8], limb ^ delta, .little);
+    return limb;
+}
 
-    fn init(gpa: std.mem.Allocator, proof: *const Proof) !Tampered {
-        assert(proof.stream.len > 0);
-        const stream = try gpa.alloc(E, proof.stream.len);
-        @memcpy(stream, proof.stream);
-        assert(stream[0].equal(proof.stream[0]));
-        return .{
-            .stream = stream,
-            .proof = .{ .stream = stream, .merkle_openings = proof.merkle_openings },
-        };
-    }
-
-    fn deinit(tampered: *Tampered, gpa: std.mem.Allocator) void {
-        // The proof reads this stream, whole or a prefix of it.
-        assert(tampered.proof.stream.len <= tampered.stream.len + 1);
-        gpa.free(tampered.stream);
-    }
-};
+/// Restore scalar `position`'s high limb to `limb`.
+fn restore_scalar_high(proof: []u8, position: u64, limb: u64) void {
+    const at = 16 * position + 8;
+    std.mem.writeInt(u64, proof[@intCast(at)..][0..8], limb, .little);
+}
 
 /// Upstream's table: the scalar a tamper changes, and the check that must catch it.
 const Tamper = struct { position: u64, expected: verifier.Error };
@@ -383,12 +363,11 @@ test "verifier: upstream's twelve tampers fail their check on every fixture" {
         var case: Case = undefined;
         try case.load(harness, "fixtures", harness.name(index));
         defer case.deinit(harness);
-        const proof = Proof.from_bytes(harness.proof_storage, case.wire).?;
         const summary = (try verifier.verify_execution(
             memory,
             &case.bytecode,
             &case.public_input,
-            &proof,
+            case.proof,
         )).*;
         rates_seen[summary.log_inv_rate] += 1;
 
@@ -401,17 +380,15 @@ test "verifier: upstream's twelve tampers fail their check on every fixture" {
             .high_weights = scratch[1 << bytecode_log_max ..],
         });
         var bytecode_value_position: ?u64 = null;
-        for (proof.stream, 0..) |scalar, position| {
+        for (summary.read.scalars, 0..) |scalar, position| {
             if (bytecode_value_position == null and scalar.equal(bytecode_value)) {
                 bytecode_value_position = position;
             }
         }
 
-        var tampered = try Tampered.init(gpa, &proof);
-        defer tampered.deinit(gpa);
         const table = tampers(&summary, .{
             .stack_log = memory.layout.stack_log,
-            .end = proof.stream.len,
+            .end = summary.read.scalars.len,
             .bytecode_value = bytecode_value_position.?,
         });
         for (table) |tamper| {
@@ -419,14 +396,13 @@ test "verifier: upstream's twelve tampers fail their check on every fixture" {
             // fails elsewhere: each case takes the first tamper that reaches its check.
             var found = false;
             for (1..65) |delta| {
-                const honest = tampered.stream[tamper.position];
-                tampered.stream[tamper.position] = honest.add(.{ .c0 = 0, .c1 = delta });
-                defer tampered.stream[tamper.position] = honest;
+                const saved = xor_scalar_high(case.proof, tamper.position, delta);
+                defer restore_scalar_high(case.proof, tamper.position, saved);
                 const verdict = verifier.verify_execution(
                     memory,
                     &case.bytecode,
                     &case.public_input,
-                    &tampered.proof,
+                    case.proof,
                 );
                 try std.testing.expect(std.meta.isError(verdict));
                 if (verdict == tamper.expected) {
@@ -450,7 +426,7 @@ test "verifier: upstream's twelve tampers fail their check on every fixture" {
         "fixtures\n", .{ caught, 12 * fixtures_count, count });
 }
 
-test "verifier: flipped bits and truncations of a wire proof fail cleanly" {
+test "verifier: flipped bits and truncations of a proof fail cleanly" {
     const harness = try Harness.init(std.testing.allocator);
     defer harness.deinit();
     const count = try harness.cases("fixtures") orelse return error.SkipZigTest;
@@ -458,7 +434,6 @@ test "verifier: flipped bits and truncations of a wire proof fail cleanly" {
     const flips_per_case: u32 = if (builtin.mode == .debug) 24 else 400;
     var prng: std.Random.DefaultPrng = .init(0x6c65_616e_564d);
     const random = prng.random();
-    var undecodable: u32 = 0;
     var rejected: u32 = 0;
     for (0..count) |index| {
         errdefer std.debug.print("verifier: fixtures/{s} failed\n", .{harness.name(index)});
@@ -467,82 +442,48 @@ test "verifier: flipped bits and truncations of a wire proof fail cleanly" {
         defer case.deinit(harness);
 
         for (0..flips_per_case) |flip| {
-            // A third of the flips land in the header and the announced sizes, where the shape
-            // of the whole proof is decided.
-            const range = if (flip % 3 == 0) @min(case.wire.len, 256) else case.wire.len;
+            // A third of the flips land in the announced sizes, where the shape of the proof is
+            // decided.
+            const range = if (flip % 3 == 0) @min(case.proof.len, 256) else case.proof.len;
             const bit = random.uintLessThan(u64, range * 8);
-            case.wire[bit / 8] ^= @as(u8, 1) << @intCast(bit % 8);
-            defer case.wire[bit / 8] ^= @as(u8, 1) << @intCast(bit % 8);
-            const proof = Proof.from_bytes(harness.proof_storage, case.wire) orelse {
-                undecodable += 1;
-                continue;
-            };
-            // What decodes is the one encoding of what it decodes to.
-            try std.testing.expectEqualSlices(u8, case.wire, proof.to_bytes(harness.encoded));
-            const both = verdicts(harness, &case, &proof);
+            case.proof[bit / 8] ^= @as(u8, 1) << @intCast(bit % 8);
+            defer case.proof[bit / 8] ^= @as(u8, 1) << @intCast(bit % 8);
+            const both = verdicts(harness, &case, case.proof);
             try std.testing.expect(std.meta.isError(both.verify));
-            // A replay walks whatever decodes, to a summary or to an error, and never further
-            // than the proof goes.
+            // A replay walks whatever does not break structure, and never panics.
             both.replay catch {};
             rejected += 1;
         }
         for (0..flips_per_case / 4) |_| {
-            const length = random.uintLessThan(u64, case.wire.len);
-            const decoded = Proof.from_bytes(harness.proof_storage, case.wire[0..length]);
-            try std.testing.expect(decoded == null);
-            undecodable += 1;
+            const length = random.uintLessThan(u64, case.proof.len);
+            const both = verdicts(harness, &case, case.proof[0..length]);
+            try std.testing.expect(std.meta.isError(both.verify));
+            try std.testing.expectEqual(error.ProofExhausted, both.replay);
+            rejected += 1;
         }
     }
     try std.testing.expectEqual(fixtures_count, count);
     try std.testing.expect(rejected > 0);
-    std.debug.print("verifier: mutations: {d} refused by the decoder, {d} decoded and rejected, " ++
-        "none accepted\n", .{ undecodable, rejected });
+    std.debug.print("verifier: mutations: {d} verified failed cleanly, none accepted\n", .{
+        rejected,
+    });
 }
-
-/// A copy of a proof's openings that can be changed, one path at a time.
-const Reopened = struct {
-    phases: [][]const MerklePath,
-    paths: []MerklePath,
-    siblings: []merkle_node,
-
-    const merkle_node = verifier.merkle.Node;
-
-    /// Copies the phases, the paths of `phase` and the siblings of its first path.
-    fn init(gpa: std.mem.Allocator, proof: *const Proof, phase: u32) !Reopened {
-        assert(phase < proof.merkle_openings.len);
-        assert(proof.merkle_openings[phase].len > 0);
-        const phases = try gpa.alloc([]const MerklePath, proof.merkle_openings.len + 1);
-        errdefer gpa.free(phases);
-        @memcpy(phases[0..proof.merkle_openings.len], proof.merkle_openings);
-        const paths = try gpa.dupe(MerklePath, proof.merkle_openings[phase]);
-        errdefer gpa.free(paths);
-        const siblings = try gpa.dupe(merkle_node, paths[0].siblings);
-        phases[phase] = paths;
-        phases[proof.merkle_openings.len] = paths;
-        return .{ .phases = phases, .paths = paths, .siblings = siblings };
-    }
-
-    fn deinit(reopened: *Reopened, gpa: std.mem.Allocator) void {
-        assert(reopened.phases.len >= 2);
-        assert(reopened.paths.len > 0);
-        gpa.free(reopened.siblings);
-        gpa.free(reopened.paths);
-        gpa.free(reopened.phases);
-    }
-};
 
 const Verdicts = struct { verify: verifier.Error!void, replay: verifier.Error!void };
 
-fn verdicts(harness: *Harness, case: *const Case, proof: *const Proof) Verdicts {
-    assert(proof.stream.len > 0);
-    const memory = harness.memory;
+fn verdicts(harness: *Harness, case: *const Case, proof: []const u8) Verdicts {
     const program = &case.bytecode;
     const input = &case.public_input;
     var result: Verdicts = .{ .verify = {}, .replay = {} };
-    if (verifier.verify_execution(memory, program, input, proof)) |_| {} else |err| {
+    if (verifier.verify_execution(harness.memory, program, input, proof)) |_| {} else |err| {
         result.verify = err;
     }
-    if (verifier.replay_unchecked(memory, program, input, proof)) |_| {} else |err| {
+    if (verifier.replay_unchecked(
+        harness.replay_memory,
+        program,
+        input,
+        proof,
+    )) |_| {} else |err| {
         result.replay = err;
     }
     // A replay refuses nothing that verifies.
@@ -565,19 +506,22 @@ test "verifier: every scalar of the stream is bound" {
         var case: Case = undefined;
         try case.load(harness, "fixtures", harness.name(index));
         defer case.deinit(harness);
-        const proof = Proof.from_bytes(harness.proof_storage, case.wire).?;
-        var tampered = try Tampered.init(gpa, &proof);
-        defer tampered.deinit(gpa);
+        const summary = try verifier.verify_execution(
+            harness.memory,
+            &case.bytecode,
+            &case.public_input,
+            case.proof,
+        );
+        const scalars_count = summary.read.scalars.len;
         var position: u64 = index % stride;
-        while (position < tampered.stream.len) : (position += stride) {
-            const honest = tampered.stream[position];
-            tampered.stream[position] = honest.add(.{ .c0 = 1, .c1 = 0 });
-            defer tampered.stream[position] = honest;
+        while (position < scalars_count) : (position += stride) {
+            const saved = xor_scalar_high(case.proof, position, 1);
+            defer restore_scalar_high(case.proof, position, saved);
             const verdict = verifier.verify_execution(
                 harness.memory,
                 &case.bytecode,
                 &case.public_input,
-                &tampered.proof,
+                case.proof,
             );
             try std.testing.expect(std.meta.isError(verdict));
             tampered_count += 1;
@@ -598,72 +542,46 @@ test "verifier: a replay skips the checks and still refuses what it cannot walk"
     var case: Case = undefined;
     try case.load(harness, "fixtures", harness.name(0));
     defer case.deinit(harness);
-    const proof = Proof.from_bytes(harness.proof_storage, case.wire).?;
-    const phases = proof.merkle_openings.len;
-    var tampered = try Tampered.init(gpa, &proof);
-    defer tampered.deinit(gpa);
-    const stream = tampered.stream;
-    const last = stream.len - 1;
+    const summary = try verifier.verify_execution(
+        harness.memory,
+        &case.bytecode,
+        &case.public_input,
+        case.proof,
+    );
+    const scalars_count = summary.read.scalars.len;
+    const last = scalars_count - 1;
 
     // Checks: a replay skips them. The last tail scalar, which nothing after it reads.
-    stream[last] = stream[last].add(E.one);
-    var both = verdicts(harness, &case, &tampered.proof);
+    const saved = xor_scalar_high(case.proof, last, 1);
+    var both = verdicts(harness, &case, case.proof);
     try std.testing.expectEqual(error.WhirTerminal, both.verify);
     try both.replay;
-    stream[last] = proof.stream[last];
-    // The OOD sample's grinding nonce: a replay skips the grind, but the nonce moves every
-    // later challenge, the query positions among them, and the paths are not at those.
-    stream[10] = stream[10].add(E.one);
-    both = verdicts(harness, &case, &tampered.proof);
-    try std.testing.expectEqual(error.GrindingNonce, both.verify);
-    try std.testing.expectEqual(error.MerkleOpeningPosition, both.replay);
-    stream[10] = proof.stream[10];
+    restore_scalar_high(case.proof, last, saved);
 
-    var reopened = try Reopened.init(gpa, &proof, 0);
-    defer reopened.deinit(gpa);
-    var changed: Proof = .{ .stream = proof.stream, .merkle_openings = reopened.phases[0..phases] };
-    // A Merkle sibling: a replay hashes no path.
-    reopened.siblings[0][0] ^= 1;
-    reopened.paths[0].siblings = reopened.siblings;
-    both = verdicts(harness, &case, &changed);
+    // A Merkle byte at the back: a replay skips Merkle hashing.
+    case.proof[case.proof.len - 1] ^= 1;
+    both = verdicts(harness, &case, case.proof);
     try std.testing.expectEqual(error.MerkleRootMismatch, both.verify);
     try both.replay;
+    case.proof[case.proof.len - 1] ^= 1;
 
-    // Reading the proof is not a check: both refuse a path of another shape or at another
-    // position, a missing phase and a phase too many.
-    reopened.paths[0].siblings = reopened.siblings[1..];
-    both = verdicts(harness, &case, &changed);
-    try std.testing.expectEqual(error.MerkleOpeningShape, both.verify);
-    try std.testing.expectEqual(error.MerkleOpeningShape, both.replay);
-    reopened.paths[0] = proof.merkle_openings[0][0];
-    reopened.paths[0].leaf_index ^= 1;
-    both = verdicts(harness, &case, &changed);
-    try std.testing.expectEqual(error.MerkleOpeningPosition, both.verify);
-    try std.testing.expectEqual(error.MerkleOpeningPosition, both.replay);
-    reopened.paths[0] = proof.merkle_openings[0][0];
-    changed.merkle_openings = reopened.phases[0 .. phases - 1];
-    both = verdicts(harness, &case, &changed);
-    try std.testing.expectEqual(error.MerkleOpeningMissing, both.verify);
-    try std.testing.expectEqual(error.MerkleOpeningMissing, both.replay);
-    changed.merkle_openings = reopened.phases[0 .. phases + 1];
-    both = verdicts(harness, &case, &changed);
-    try std.testing.expectEqual(error.MerkleNotConsumed, both.verify);
-    try std.testing.expectEqual(error.MerkleNotConsumed, both.replay);
-
-    // So is the stream's length, and so are the announced sizes.
-    tampered.proof.stream = stream[0..last];
-    both = verdicts(harness, &case, &tampered.proof);
-    try std.testing.expectEqual(error.StreamExhausted, both.verify);
-    try std.testing.expectEqual(error.StreamExhausted, both.replay);
-    const longer = try gpa.alloc(E, stream.len + 1);
+    // The proof's length and announced sizes are not checks: both refuse bad ones.
+    both = verdicts(harness, &case, case.proof[0 .. case.proof.len - 1]);
+    try std.testing.expectEqual(error.MerkleRootMismatch, both.verify);
+    try std.testing.expectEqual(error.ProofExhausted, both.replay);
+    both = verdicts(harness, &case, case.proof[0 .. 16 * 8 - 1]);
+    try std.testing.expectEqual(error.ProofExhausted, both.verify);
+    try std.testing.expectEqual(error.ProofExhausted, both.replay);
+    const mid = 16 * scalars_count;
+    const longer = try gpa.alloc(u8, case.proof.len + 1);
     defer gpa.free(longer);
-    @memcpy(longer[0..stream.len], stream);
-    longer[stream.len] = E.zero;
-    tampered.proof.stream = longer;
-    both = verdicts(harness, &case, &tampered.proof);
-    try std.testing.expectEqual(error.StreamNotConsumed, both.verify);
-    try std.testing.expectEqual(error.StreamNotConsumed, both.replay);
-    tampered.proof.stream = stream;
+    @memcpy(longer[0..mid], case.proof[0..mid]);
+    longer[mid] = 0;
+    @memcpy(longer[mid + 1 ..], case.proof[mid..]);
+    both = verdicts(harness, &case, longer);
+    try std.testing.expectEqual(error.ProofNotConsumed, both.verify);
+    try std.testing.expectEqual(error.ProofNotConsumed, both.replay);
+
     const announced = [_]struct { position: u32, value: E, expected: verifier.Error }{
         .{ .position = 3, .value = .{ .c0 = 0, .c1 = 1 }, .expected = error.AnnouncedHighLimb },
         .{ .position = 7, .value = .{ .c0 = 0, .c1 = 0 }, .expected = error.PcsInverseRate },
@@ -678,13 +596,15 @@ test "verifier: a replay skips the checks and still refuses what it cannot walk"
         .{ .position = 0, .value = .{ .c0 = 30, .c1 = 0 }, .expected = error.CommittedSize },
     };
     for (announced) |change| {
-        stream[change.position] = change.value;
-        both = verdicts(harness, &case, &tampered.proof);
+        const at = 16 * change.position;
+        const original = case.proof[at..][0..16].*;
+        case.proof[at..][0..16].* = change.value.to_bytes();
+        both = verdicts(harness, &case, case.proof);
         try std.testing.expectEqual(change.expected, both.verify);
         try std.testing.expectEqual(change.expected, both.replay);
-        stream[change.position] = proof.stream[change.position];
+        case.proof[at..][0..16].* = original;
     }
-    both = verdicts(harness, &case, &tampered.proof);
+    both = verdicts(harness, &case, case.proof);
     try both.verify;
     try both.replay;
 }
@@ -698,7 +618,6 @@ test "verifier: a statement past the configured limits is refused before any wor
     var case: Case = undefined;
     try case.load(harness, "fixtures", harness.name(0));
     defer case.deinit(harness);
-    const proof = Proof.from_bytes(harness.proof_storage, case.wire).?;
 
     // A memory sized for a bytecode of four instructions.
     const limits: verifier.Limits = .{ .bytecode_log_max = 2 };
@@ -708,11 +627,11 @@ test "verifier: a statement past the configured limits is refused before any wor
     try std.testing.expect(case.bytecode.len() > 4 << constants.bus_bits);
     try std.testing.expectError(
         error.LimitExceeded,
-        verifier.verify_execution(small, &case.bytecode, &case.public_input, &proof),
+        verifier.verify_execution(small, &case.bytecode, &case.public_input, case.proof),
     );
     try std.testing.expectError(
         error.LimitExceeded,
-        verifier.replay_unchecked(small, &case.bytecode, &case.public_input, &proof),
+        verifier.replay_unchecked(small, &case.bytecode, &case.public_input, case.proof),
     );
     // At exactly the bytecode's size it verifies.
     const log_exact = stdx.log2_exact(case.bytecode.len()).? - constants.bus_bits;
@@ -720,5 +639,5 @@ test "verifier: a statement past the configured limits is refused before any wor
     const exact_buffer = try gpa.alignedAlloc(u8, .of(Memory), Memory.size(exact_limits));
     defer gpa.free(exact_buffer);
     const exact = Memory.init(exact_buffer, exact_limits);
-    _ = try verifier.verify_execution(exact, &case.bytecode, &case.public_input, &proof);
+    _ = try verifier.verify_execution(exact, &case.bytecode, &case.public_input, case.proof);
 }

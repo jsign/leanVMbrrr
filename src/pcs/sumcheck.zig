@@ -152,7 +152,7 @@ test "pcs sumcheck: the rows, the point and the stream are upstream's" {
         try expect_elements(expected[0..width], b[0..width]);
         const scalars = cursor.word();
         cursor.elements(expected[0..scalars]);
-        try expect_elements(expected[0..scalars], state.proof().stream);
+        try expect_elements(expected[0..scalars], state.stream_slice());
     }
     try std.testing.expectEqual(9, cases);
     try std.testing.expectEqual(bytes.len, cursor.offset);

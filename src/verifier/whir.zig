@@ -441,6 +441,7 @@ pub const Basis = struct {
 
 pub const Opening = struct {
     log_n: u64,
+    lanes: u32,
     log_inv_rate: u64,
     target: E,
     root: Digest,
@@ -462,6 +463,7 @@ const Level = struct {
     /// The variables its message keeps after its folds.
     mu: u32,
     block_length: u64,
+    row_words: u32,
     leaf_words: u32,
     queries_count: u32,
 
@@ -519,6 +521,8 @@ pub fn verify_whir(
         level.block_length = @as(u64, 1) << @intCast(level.mu + config.log_inv_rates[index]);
         const lanes = @as(u32, 1) << @intCast(level.fold_count);
         level.leaf_words = if (index == 0) lanes else 2 * lanes;
+        level.row_words = if (index == 0) opening.lanes else level.leaf_words;
+        assert(level.row_words <= level.leaf_words);
         level.queries_count = config.queries[index];
 
         if (index == config.levels - 1) {
@@ -594,6 +598,7 @@ fn glue_level(
         .root = &state.root,
         .block_length = level.block_length,
         .queries = queries,
+        .row_words = level.row_words,
         .leaf_words = level.leaf_words,
     });
     assert(paths.len == queries.len);
@@ -656,6 +661,7 @@ fn final_level(
         .root = &state.root,
         .block_length = level.block_length,
         .queries = queries,
+        .row_words = level.row_words,
         .leaf_words = level.leaf_words,
     });
     assert(paths.len == queries.len);

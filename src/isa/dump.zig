@@ -248,7 +248,8 @@ fn hint_decode(fields: [record_words - 1]u32, context: struct {
             .size = f[1],
             .end = f[2],
             .start_inverse = .{ .word = @as(u64, f[4]) << 32 | f[3] },
-        } }, 5 },
+            .tail = f[5],
+        } }, 6 },
         2 => .{ .{ .alloc = .{ .ptr = f[0], .size = f[1] } }, 2 },
         3 => .{ .{ .alloc_dyn = .{ .ptr = f[0], .size = f[1] } }, 2 },
         4 => .{ .{ .alloc_arm = .{

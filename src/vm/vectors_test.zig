@@ -26,7 +26,7 @@ const Bytecode = verifier_bytecode.Bytecode;
 
 const fixtures_count = 12;
 const corpus_count = 76;
-const runs_count = 114;
+const runs_count = 115;
 const directories_max = 128;
 const name_bytes_max = 96;
 const limits = &vm.Limits.tests;
@@ -368,11 +368,10 @@ fn check_announced(harness: *Harness, case: *const Case, execution: *const vm.Ex
     try std.testing.expectEqual(log_mem, try std.fmt.parseInt(u32, fields.next().?, 10));
     try std.testing.expectEqual(execution.cycles, try std.fmt.parseInt(u64, fields.next().?, 10));
     const rate = try std.fmt.parseInt(u64, fields.next().?, 10);
-    const wire = try harness.read("generated/{s}/{s}/proof.wire", case.*);
-    defer gpa.free(wire);
-    // The wire's stream is its length, then its scalars.
-    var cursor: Cursor = .{ .bytes = wire };
-    try std.testing.expect(cursor.word32() >= 8);
+    const proof = try harness.read("generated/{s}/{s}/proof.bin", case.*);
+    defer gpa.free(proof);
+    var cursor: Cursor = .{ .bytes = proof };
+    try std.testing.expect(proof.len >= 8 * 16);
     try std.testing.expect(cursor.element().equal(.{ .c0 = log_mem, .c1 = 0 }));
     for (execution.rows()) |count| {
         try std.testing.expect(cursor.element().equal(.{ .c0 = count, .c1 = 0 }));
@@ -639,7 +638,7 @@ fn expect_known_answers(name: []const u8, execution: *const vm.Execution) !void 
         for (28..39) |c| try std.testing.expect(memory.word(c).equal(E.zero));
     } else if (eql(u8, name, "pack64x2")) {
         const rows = execution.rows();
-        try std.testing.expectEqual([3]u64{ 1, 2, 2 }, [3]u64{ rows[0], rows[1], rows[4] });
+        try std.testing.expectEqual([3]u64{ 1, 1, 2 }, [3]u64{ rows[0], rows[1], rows[4] });
     } else if (std.mem.startsWith(u8, name, "range-check-complement-")) {
         // With `x = g^0`, a bound `k` touches `g^(k - 1)`: `2^16` cells at `k = 2^16`, and
         // `2^17` one past it.

@@ -223,6 +223,8 @@ pub const Layout = struct {
     /// Where each column sits, `null` for a column nothing commits: the KECCAK output lanes.
     placements: [columns_count]?Placement,
     stack_log: u32,
+    /// The level-0 lanes the commitment encodes (`committed_lanes`).
+    stack_lanes: u32,
     table_log_heights: [tables_count]u32,
     keccak: KeccakShape,
 };
@@ -1162,7 +1164,25 @@ fn column_kappas(sizes: Sizes, kappas: *[columns_count]u32) void {
 
 /// The stack of columns of these log sizes: each stacked column's offset, and its log size,
 /// floored at the PCS minimum.
-fn stack(kappas: *const [columns_count]u32, offsets: *[columns_count]?u64) u32 {
+const StackShape = struct {
+    stack_log: u32,
+    stack_lanes: u32,
+};
+
+/// The level-0 lanes a commitment to the first `placed` words of a `2^stack_log`-word stack
+/// encodes: lane `l` holds words `l 2^(stack_log - folding_factor_initial)` on, and the lanes
+/// past the placed words are zero.
+pub fn committed_lanes(placed: u64, stack_log: u32) u32 {
+    assert(stack_log >= constants.stack_log_min);
+    assert(stack_log < 64);
+    assert(placed <= (@as(u64, 1) << @intCast(stack_log)));
+    const lane_words = @as(u64, 1) << @intCast(stack_log - constants.folding_factor_initial);
+    const lanes = stdx.div_ceil(placed, lane_words);
+    assert(lanes <= (@as(u64, 1) << constants.folding_factor_initial));
+    return @intCast(lanes);
+}
+
+fn stack(kappas: *const [columns_count]u32, offsets: *[columns_count]?u64) StackShape {
     var block_kappas: [stacked_blocks_count]u32 = undefined;
     for (&block_kappas, stacked_blocks) |*kappa, block| kappa.* = kappas[block];
     var block_offsets: [stacked_blocks_count]u64 = undefined;
@@ -1171,7 +1191,14 @@ fn stack(kappas: *const [columns_count]u32, offsets: *[columns_count]?u64) u32 {
     for (stacked_blocks, block_offsets) |block, offset| offsets[block] = offset;
     assert(offsets[qkeccak] != null);
     assert(total_log < 64);
-    return @max(constants.stack_log_min, total_log);
+    const stack_log = @max(constants.stack_log_min, total_log);
+    assert(stack_log >= total_log);
+    var placed: u64 = 0;
+    for (block_kappas) |kappa| placed += @as(u64, 1) << @intCast(kappa);
+    return .{
+        .stack_log = stack_log,
+        .stack_lanes = committed_lanes(placed, stack_log),
+    };
 }
 
 /// The stack of the smallest execution of a bytecode of `2^log_bytecode` instructions: the least
@@ -1186,9 +1213,9 @@ pub fn min_execution_stacked_log(log_bytecode: u32) u32 {
         .table_log_heights = &table_log_floors,
     }, &kappas);
     var offsets: [columns_count]?u64 = undefined;
-    const stack_log = stack(&kappas, &offsets);
-    assert(stack_log >= constants.stack_log_min);
-    return stack_log;
+    const stacked = stack(&kappas, &offsets);
+    assert(stacked.stack_log >= constants.stack_log_min);
+    return stacked.stack_log;
 }
 
 pub fn build_layout(
@@ -1224,7 +1251,9 @@ pub fn build_layout(
         .table_log_heights = &target.table_log_heights,
     }, &kappas);
     var offsets: [columns_count]?u64 = undefined;
-    target.stack_log = stack(&kappas, &offsets);
+    const stacked = stack(&kappas, &offsets);
+    target.stack_log = stacked.stack_log;
+    target.stack_lanes = stacked.stack_lanes;
     for (&target.placements, kappas, offsets, 0..) |*placement, kappa, offset, column_index| {
         placement.* = null;
         if (qkeccak_slot(@intCast(column_index))) |slot| {
@@ -1323,7 +1352,7 @@ test "verifier: the smallest execution's stack, and a layout at its floors" {
     try std.testing.expectEqual(0, kappas[global_column_bases[op_jump]]);
     try std.testing.expectEqual(9, kappas[columns_count - 1]);
     var offsets: [columns_count]?u64 = undefined;
-    try std.testing.expectEqual(16, stack(&kappas, &offsets));
+    try std.testing.expectEqual(16, stack(&kappas, &offsets).stack_log);
     // The largest block leads the stack, and the columns it carries have no block.
     try std.testing.expectEqual(0, offsets[qkeccak].?);
     try std.testing.expectEqual(null, offsets[global_column_bases[op_keccak]]);

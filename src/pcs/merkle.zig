@@ -14,7 +14,7 @@ const keccak = @import("../keccak.zig");
 const hash = @import("../primitives/hash.zig");
 const verifier_merkle = @import("../verifier/merkle.zig");
 const kernels_hash = @import("../kernels/pcs_hash.zig");
-const Pool = @import("../parallel/pool.zig");
+const verifier_transcript = @import("../verifier/transcript.zig");
 const assert = stdx.assert;
 const K = field.K;
 const E = field.E;
@@ -396,37 +396,34 @@ pub const CutOpening = struct {
         @memcpy(target, @as([]const K, @ptrCast(image)));
     }
 
-    /// The paths of `positions`, into `openings`.
+    /// The pruned opening of `positions`, into `openings`.
     pub fn open(
         opening: *const CutOpening,
         positions: []const u64,
         openings: *Openings,
-    ) []const MerklePath {
+    ) []const u8 {
         assert(opening.image_words <= opening.row_words);
         assert(opening.rows.len == opening.groups.len * opening.row_words);
         return merkle_open(opening, .{
             .leaf_count = opening.tree.leaves_count(),
-            .leaf_words = opening.leaf_words,
             .row_words = opening.image_words,
         }, positions, openings);
     }
 };
 
-/// Where the paths of a proof live: they must outlive it, so the caller owns this, and it holds
-/// as many paths as a proof may carry.
+/// Where the pruned openings of a proof live: they must outlive it, so the caller owns this,
+/// and it holds as many bytes as a proof may carry.
 pub const Openings = struct {
-    paths: [paths_max]MerklePath,
-    leaves: [paths_max * constants.leaf_words_max]K,
-    siblings: [paths_max * constants.height_max]Node,
-    paths_count: u32,
-    leaves_count: u32,
-    siblings_count: u32,
+    pub const bytes_max = constants.phases_max * constants.queries_max *
+        (constants.leaf_words_max * @sizeOf(K) + constants.height_max * keccak.digest_bytes);
+
+    bytes: [bytes_max]u8,
+    used: u32,
 
     pub fn init(target: *Openings) void {
         assert(@intFromPtr(target) % @alignOf(Openings) == 0);
-        target.paths_count = 0;
-        target.leaves_count = 0;
-        target.siblings_count = 0;
+        assert(bytes_max <= std.math.maxInt(u32));
+        target.used = 0;
     }
 };
 
@@ -434,48 +431,107 @@ const merkle_open = open;
 
 pub const OpenShape = struct {
     leaf_count: u64,
-    leaf_words: u32,
     row_words: u32,
 };
 
-/// Prover side: the paths of `positions` in a tree of `leaf_count` leaves held in pieces, added
-/// to `openings`. `source.node(level, i)` is node `i` of `level`, leaves at level 0, and the leaf
-/// at `q` is the `row_words` words `source.row(q, target)` writes behind the zeros that make it
-/// `leaf_words` long. Upstream: `fiat_shamir_prover::merkle::open`.
+fn sort_unique_positions(positions: []const u64, target: *[constants.queries_max]u64) u32 {
+    assert(positions.len > 0);
+    assert(positions.len <= constants.queries_max);
+    @memcpy(target[0..positions.len], positions);
+    std.sort.insertion(u64, target[0..positions.len], {}, std.sort.asc(u64));
+    var count: u32 = 1;
+    for (target[1..positions.len]) |pos| {
+        if (pos == target[count - 1]) continue;
+        target[count] = pos;
+        count += 1;
+    }
+    assert(count <= positions.len);
+    return count;
+}
+
+fn has_sibling_present(nodes: []const u64, index: u32) bool {
+    assert(index < nodes.len);
+    const node = nodes[index];
+    if (node & 1 == 0) return index + 1 < nodes.len and nodes[index + 1] == node + 1;
+    return index > 0 and nodes[index - 1] == node - 1;
+}
+
+fn ascend_nodes(nodes: []u64) u32 {
+    assert(nodes.len > 0);
+    var count: u32 = 0;
+    for (nodes) |node| {
+        const parent = node >> 1;
+        if (count == 0 or nodes[count - 1] != parent) {
+            nodes[count] = parent;
+            count += 1;
+        }
+    }
+    assert(count <= nodes.len);
+    return count;
+}
+
+fn count_open_siblings(initial: []const u64, height: u32) u32 {
+    assert(initial.len > 0);
+    assert(initial.len <= constants.queries_max);
+    var nodes: [constants.queries_max]u64 = undefined;
+    @memcpy(nodes[0..initial.len], initial);
+    var count: u32 = @intCast(initial.len);
+    var siblings: u32 = 0;
+    for (0..height) |_| {
+        for (0..count) |idx| {
+            if (!has_sibling_present(nodes[0..count], @intCast(idx))) siblings += 1;
+        }
+        count = ascend_nodes(nodes[0..count]);
+    }
+    return siblings;
+}
+
+/// Prover side: the pruned opening of `positions` in a tree of `leaf_count` leaves, written into
+/// `openings`. The verifier's transcript reads it from the back, rows then missing siblings,
+/// bottom level first, left to right, so the last token read comes first.
+/// Upstream: `fiat_shamir_prover::merkle::open`.
 pub fn open(
     source: anytype,
     shape: OpenShape,
     positions: []const u64,
     openings: *Openings,
-) []const MerklePath {
+) []const u8 {
     assert(std.math.isPowerOfTwo(shape.leaf_count));
-    assert(shape.row_words <= shape.leaf_words);
-    assert(shape.leaf_words <= constants.leaf_words_max);
+    assert(shape.row_words <= constants.leaf_words_max);
     const height: u32 = @intCast(@ctz(shape.leaf_count));
     assert(height <= constants.height_max);
-    assert(openings.paths_count + positions.len <= paths_max);
-    const first = openings.paths_count;
-    for (positions) |q| {
-        assert(q < shape.leaf_count);
-        const leaf = openings.leaves[openings.leaves_count..][0..shape.leaf_words];
-        const zeros = shape.leaf_words - shape.row_words;
-        @memset(leaf[0..zeros], K.zero);
-        source.row(q, leaf[zeros..]);
-        const siblings = openings.siblings[openings.siblings_count..][0..height];
-        for (siblings, 0..) |*sibling, depth| {
-            sibling.* = source.node(@intCast(depth), (q >> @intCast(depth)) ^ 1);
-        }
-        openings.paths[openings.paths_count] = .{
-            .leaf_index = q,
-            .leaf = leaf,
-            .siblings = siblings,
-        };
-        openings.paths_count += 1;
-        openings.leaves_count += shape.leaf_words;
-        openings.siblings_count += height;
+    if (positions.len == 0) return openings.bytes[openings.used..][0..0];
+
+    var nodes: [constants.queries_max]u64 = undefined;
+    const distinct = sort_unique_positions(positions, &nodes);
+    assert(height == 64 or nodes[distinct - 1] < shape.leaf_count);
+    const siblings = count_open_siblings(nodes[0..distinct], height);
+    const row_bytes: u64 = @as(u64, shape.row_words) * @sizeOf(K);
+    const total: u64 = distinct * row_bytes + @as(u64, siblings) * keccak.digest_bytes;
+    assert(openings.used + total <= Openings.bytes_max);
+
+    const out = openings.bytes[openings.used..][0..@intCast(total)];
+    var cursor: u64 = total;
+    var row_buf: [constants.leaf_words_max]K = undefined;
+    for (nodes[0..distinct]) |q| {
+        cursor -= row_bytes;
+        source.row(q, row_buf[0..shape.row_words]);
+        const raw = std.mem.sliceAsBytes(row_buf[0..shape.row_words]);
+        @memcpy(out[@intCast(cursor)..][0..@intCast(row_bytes)], raw);
     }
-    assert(openings.paths_count == first + positions.len);
-    return openings.paths[first..openings.paths_count];
+    var count = distinct;
+    for (0..height) |level| {
+        for (nodes[0..count], 0..) |node, idx| {
+            if (has_sibling_present(nodes[0..count], @intCast(idx))) continue;
+            cursor -= keccak.digest_bytes;
+            const digest = source.node(@intCast(level), node ^ 1);
+            out[@intCast(cursor)..][0..keccak.digest_bytes].* = digest;
+        }
+        count = ascend_nodes(nodes[0..count]);
+    }
+    assert(cursor == 0);
+    openings.used += @intCast(total);
+    return out;
 }
 
 const testing = @import("../primitives/testing.zig");
@@ -516,22 +572,15 @@ test "pcs: hash_words and the opened paths match upstream" {
     for (0..cases) |_| {
         const shape: OpenShape = .{
             .leaf_count = reader.word(),
-            .leaf_words = @intCast(reader.word()),
             .row_words = @intCast(reader.word()),
         };
         const positions = reader.words_slice(reader.count());
+        const expected_len = reader.word();
+        const expected = reader.bytes(expected_len);
         openings.init();
         const source: TestSource = .{};
-        const paths = open(&source, shape, positions, openings);
-        try std.testing.expectEqual(positions.len, paths.len);
-        for (paths) |*path| {
-            try std.testing.expectEqual(reader.word(), path.leaf_index);
-            const leaf = reader.elements_k(shape.leaf_words);
-            try std.testing.expectEqualSlices(u64, @ptrCast(leaf), @ptrCast(path.leaf));
-            for (path.siblings) |*sibling| {
-                try std.testing.expectEqualSlices(u8, reader.bytes(32), sibling);
-            }
-        }
+        const opening = open(&source, shape, positions, openings);
+        try std.testing.expectEqualSlices(u8, expected, opening);
     }
     try reader.expect_end();
 }
@@ -640,8 +689,25 @@ fn test_cut_paths(
     };
     opening.init();
     openings.init();
-    const paths = opening.open(&positions, openings);
+    const opened = opening.open(&positions, openings);
+    const read_storage = try gpa.create(verifier_transcript.ReadStorage);
+    defer gpa.destroy(read_storage);
+    var transcript: verifier_transcript.Transcript = undefined;
+    transcript.init(opened, &.{
+        .fiat_shamir_iv = Digest.zero,
+        .public_input = Digest.zero,
+        .checked = true,
+        .storage = read_storage,
+    });
     const root = tree.root();
+    const paths = try transcript.merkle(.{
+        .root = &root,
+        .block_length = leaves,
+        .queries = &positions,
+        .row_words = shape.row_words,
+        .leaf_words = shape.leaf_words,
+    });
+    _ = try transcript.finish();
     for (paths, positions) |*path, q| {
         try std.testing.expectEqual(q, path.leaf_index);
         try std.testing.expect(path.root().equal(&root));

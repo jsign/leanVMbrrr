@@ -21,7 +21,7 @@ const E = field.E;
 
 const limits = &vm.Limits.benchmarks;
 const workloads = [_][]const u8{
-    "xmss1400", "sphincs500", "blobs32", "recursion2", "recursion16", "fibonacci2m",
+    "xmss1300", "sphincs500", "blobs32", "recursion2", "recursion16", "fibonacci2m",
 };
 /// The streams' values and entries: `blobs32`'s, the largest, hold about 525,000 values.
 const stream_values_max = 1 << 20;
@@ -93,12 +93,12 @@ fn expect_run(run: []const u8, proof: []const u8, execution: *const vm.Execution
     try std.testing.expectEqual(word64(run, 8), execution.mem_used);
     try std.testing.expectEqual(0, execution.unconstrained_reads_count);
 
-    // The stream starts with `log_mem`, the six row counts and the rate, each one scalar.
+    // The proof starts with `log_mem`, the six row counts and the rate, each one scalar.
     const announced = 2 + rows.len;
-    try std.testing.expect(proof.len >= 4 + 16 * announced);
+    try std.testing.expect(proof.len >= 16 * announced);
     const scalar = struct {
         fn at(bytes: []const u8, index: u64) u64 {
-            return std.mem.readInt(u64, bytes[@intCast(4 + 16 * index)..][0..8], .little);
+            return std.mem.readInt(u64, bytes[@intCast(16 * index)..][0..8], .little);
         }
     };
     const log_mem = stdx.log2_exact(execution.mem.len()).?;
@@ -138,7 +138,7 @@ fn run_workload(gpa: std.mem.Allocator, storage: *Storage, name: []const u8) !u6
 
     const run = try read(gpa, "generated/workloads/{s}/run.bin", .{name});
     defer gpa.free(run);
-    const proof = try read(gpa, "generated/workloads/{s}/proof.wire", .{name});
+    const proof = try read(gpa, "generated/workloads/{s}/proof.bin", .{name});
     defer gpa.free(proof);
     try expect_run(run, proof, &execution);
     return elapsed_ns;

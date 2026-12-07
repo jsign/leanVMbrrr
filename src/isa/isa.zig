@@ -131,9 +131,9 @@ pub const BitsDest = union(enum) {
 pub const RHint = union(enum) {
     /// Announce a pointer into a reserved run of frames.
     frame_address: struct { offset: u32 },
-    /// Reserve `log_g(m[end] * start_inverse) + 1` consecutive frames of `size` cells, the last
-    /// the final, untaken call's.
-    alloc_frames: struct { ptr: u32, size: u32, end: u32, start_inverse: K },
+    /// Reserve `log_g(m[end] * start_inverse)` consecutive frames of `size` cells, then `tail`
+    /// cells more, the final, untaken call's frame, of which the call writes only those.
+    alloc_frames: struct { ptr: u32, size: u32, end: u32, start_inverse: K, tail: u32 },
     /// Allocate a fresh region of `size` cells and write `g^base` to the cell.
     alloc: struct { ptr: u32, size: u32 },
     /// `alloc` with the cell count read at run time as the g-power exponent of `m[fp + size]`.

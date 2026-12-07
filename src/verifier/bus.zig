@@ -12,7 +12,6 @@ const multilinear = @import("multilinear.zig");
 const transcript_file = @import("transcript.zig");
 const keccak_gkr = @import("keccak_gkr.zig");
 const verifier = @import("verifier.zig");
-const Bytecode = @import("bytecode.zig").Bytecode;
 const assert = stdx.assert;
 const E = field.E;
 const Layout = layout_file.Layout;
@@ -288,6 +287,8 @@ pub const Memory = struct {
     /// its point.
     bytecode_point: [bytecode_point_max]E,
     bytecode_point_count: u32,
+    /// The value the proof claims at `bytecode_point`, checked last.
+    bytecode_value: E,
     /// `forms[table][tree]`, a coefficient per monomial of the table.
     forms: [tables_count][trees_count][layout_file.monomials_max]E,
     /// What the tables owe each tree, derived.
@@ -335,7 +336,6 @@ pub const Memory = struct {
 /// What the bus reads beside the layout and the transcript.
 pub const Context = struct {
     claims: *ColumnClaims,
-    bytecode_scratch: Bytecode.Scratch,
     diagnostics: *verifier.Diagnostics,
 };
 
@@ -413,7 +413,7 @@ pub fn verify_bus_balance(
     });
     framework.memory_index = multilinear.index_mle(memory_low);
     framework.bytecode_index = multilinear.index_mle(bytecode_low);
-    framework.bytecode_share = try verify_bytecode_share(memory, layout, transcript, context);
+    framework.bytecode_share = try verify_bytecode_share(memory, layout, transcript);
 
     memory.forms = @splat(@splat(@splat(E.zero)));
     for (0..trees_count) |tree| {
@@ -426,13 +426,11 @@ pub fn verify_bus_balance(
 
 /// The program's share of a bytecode leaf, `sum_x weights[x] P(bytecode_low, x)` over the stacked
 /// bytecode's slots, then a sumcheck over `x`, its low bit first, down to one evaluation of `P`,
-/// the claim an aggregate defers. A replay leaves the one pass over the table out. Returns the
-/// share.
+/// the claim left in `memory.bytecode_value` for the caller to check or defer. Returns the share.
 fn verify_bytecode_share(
     memory: *Memory,
     layout: *const Layout,
     transcript: *Transcript,
-    context: Context,
 ) Error!E {
     assert(memory.point_count >= layout.log_bytecode);
     assert(layout.log_bytecode + bus_bits <= bytecode_point_max);
@@ -447,13 +445,12 @@ fn verify_bytecode_share(
     );
     const bytecode_value = try transcript.next_scalar();
     @memcpy(bytecode_point[0..layout.log_bytecode], memory.point[0..layout.log_bytecode]);
+    memory.bytecode_value = bytecode_value;
     if (transcript.checked) {
         var slots: [bus_slots]E = undefined;
         multilinear.eq_kernel(slot_point, &slots);
         const share = multilinear.dot(&slots, &memory.weights).multiply(bytecode_value);
         if (!claim.equal(share)) return error.BytecodeShare;
-        const value = try layout.bytecode.evaluate(bytecode_point, context.bytecode_scratch);
-        if (!value.equal(bytecode_value)) return error.BytecodeValue;
     }
     return bytecode_share;
 }

@@ -465,6 +465,96 @@ fn fold(pool: *Pool, arena: *Arena, round: *const Round, options: struct {
     });
 }
 
+/// The round's values at `1` on `table`, laid out as `rows`: each pair's second row, weighted by
+/// `eq` at `point`.
+fn value_at_one(
+    arena: *Arena,
+    round: *const Round,
+    options: struct {
+        table: []const u64,
+        rows: Rows,
+        pads: []const u64,
+        point: []const E,
+    },
+) E {
+    const rows = options.rows;
+    assert(rows.m >= 2);
+    assert(rows.m % 2 == 0);
+    const half_m = rows.m / 2;
+    const count = @as(u64, 1) << @intCast(options.point.len);
+    assert(count == rows.segments * half_m);
+    const mark = arena.mark();
+    defer arena.release(mark);
+    const eq = arena.push(E, count);
+    multilinear.eq_table_serial(options.point, eq);
+    var sums: Sums = @splat(@splat(0));
+    for (eq, 0..) |weight, k| {
+        const segment = k / half_m;
+        const r = 2 * (k % half_m) + 1;
+        const high = rows.row(options.table, options.pads, segment, r);
+        round.add(&sums, .{ high, high, high, high }, round.basis.to_poly(weight));
+    }
+    return round.basis.eval(&sums[0]);
+}
+
+/// When a claim coordinate `r` is zero, the claim is `h(0)` alone, so `h(1)` is summed directly
+/// over the rows where that variable is `1`.
+fn round_one_value(
+    arena: *Arena,
+    round: *const Round,
+    options: struct {
+        value: E,
+        zero_value: E,
+        r: E,
+        table: []const u64,
+        rows: Rows,
+        pads: []const u64,
+        point: []const E,
+    },
+) ?E {
+    assert(options.rows.m >= 2);
+    if (!options.r.equal(E.zero)) return null;
+    assert(options.value.equal(options.zero_value));
+    return value_at_one(arena, round, .{
+        .table = options.table,
+        .rows = options.rows,
+        .pads = options.pads,
+        .point = options.point,
+    });
+}
+
+/// Emit one sumcheck round for `prove_rounds`.
+fn table_round(
+    arena: *Arena,
+    state: *ProverState,
+    round: *const Round,
+    sumcheck: *Sumcheck,
+    options: struct {
+        values: Pair,
+        r: E,
+        table: []const u64,
+        rows: Rows,
+        pads: []const u64,
+        point: []const E,
+    },
+) E {
+    const one = round_one_value(arena, round, .{
+        .value = sumcheck.value,
+        .zero_value = options.values.zero,
+        .r = options.r,
+        .table = options.table,
+        .rows = options.rows,
+        .pads = options.pads,
+        .point = options.point,
+    });
+    return sumcheck.round(state, .{
+        .zero = options.values.zero,
+        .one = one,
+        .infinity = options.values.infinity,
+        .r = options.r,
+    });
+}
+
 /// Send the rounds after the skip, and write `T`, the table's last row in the standard basis:
 /// the state at the bound pack and segment. Each pass folds one table into the other.
 pub fn prove_rounds(pool: *Pool, arena: *Arena, state: *ProverState, options: struct {
@@ -496,18 +586,22 @@ pub fn prove_rounds(pool: *Pool, arena: *Arena, state: *ProverState, options: st
     var bound: [2]E = undefined;
     var bound_count: u32 = 0;
     for (skip.skip..claim.point_count) |i| {
-        const challenge = sumcheck.round(state, .{
-            .zero = result.values.zero,
-            .one = null,
-            .infinity = result.values.infinity,
+        bound[bound_count] = table_round(arena, state, options.round, sumcheck, .{
+            .values = result.values,
             .r = claim.point[i],
+            .table = source,
+            .rows = layout,
+            .pads = options.tables.pads,
+            .point = claim.point[i + 1 .. claim.point_count],
         });
-        bound[bound_count] = challenge;
         bound_count += 1;
+        // Only reuse `quad` when the next round's coordinate is non-zero; otherwise fold so
+        // `source` is current for `value_at_one`.
         if (result.quad) |quad| {
-            // The next round's values are known: its variable is bound in the same pass.
-            result = .{ .values = quad.at(challenge), .quad = null };
-            continue;
+            if (i + 1 < claim.point_count and !claim.point[i + 1].equal(E.zero)) {
+                result = .{ .values = quad.at(bound[bound_count - 1]), .quad = null };
+                continue;
+            }
         }
         result = fold(pool, arena, options.round, .{
             .source = source,

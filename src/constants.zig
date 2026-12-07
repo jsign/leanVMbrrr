@@ -107,13 +107,12 @@ comptime {
     assert(residual_log_max < folding_factor_initial + folding_factor_subsequent);
     assert(whir_levels_max == 6);
 
-    // What the protocol opens fits the wire format: a phase per level, level 0's leaf of one word
+    // What the protocol opens fits `ReadStorage`: a phase per level, level 0's leaf of one word
     // a lane and a deeper level's of two, and level 0's tree, the tallest.
     assert(whir_levels_max <= phases_max);
     assert(1 << folding_factor_initial <= leaf_words_max);
     assert(2 << folding_factor_subsequent <= leaf_words_max);
     assert(whir_message_log_max + log_inv_rate_max <= height_max);
-    // A position travels as a `u32`.
     assert(height_max <= 32);
 
     // A grind checks the low bits of one lane.

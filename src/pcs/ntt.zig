@@ -272,7 +272,8 @@ pub const AdditiveNtt = struct {
         assert(lanes > 0);
         assert(data.len % lanes == 0);
         const log_d = primitives.log2_strict(data.len / lanes);
-        assert(log_d <= ntt.dimension);
+        // A table transforms exactly its own domain: a smaller one has other twiddles.
+        assert(log_d == ntt.dimension);
         var layer: u32 = log_d;
         while (layer > 0) {
             layer -= 1;
@@ -507,6 +508,7 @@ test "pcs: the in-place encode matches the scalar transform, and the inverse und
     const debug = @import("builtin").mode == .debug;
     for (if (debug) shapes[0 .. shapes.len - 1] else shapes[0..]) |shape| {
         const log_d, const lanes, const rate = shape;
+        ntt.standard(log_d);
         const words = @as(u64, lanes) << @intCast(log_d);
         const message = try gpa.alloc(K, words >> @intCast(rate));
         defer gpa.free(message);

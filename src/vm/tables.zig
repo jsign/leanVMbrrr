@@ -17,6 +17,7 @@
 const std = @import("std");
 const stdx = @import("../stdx.zig");
 const field = @import("../field.zig");
+const primitives_field = @import("../primitives/field.zig");
 const keccak = @import("../keccak.zig");
 const verifier_layout = @import("../verifier/layout.zig");
 const isa = @import("../isa/isa.zig");
@@ -335,9 +336,12 @@ pub const FillContext = struct {
     gpow: []const K,
     prog: []const Op,
 
+    /// `g^i`, from `gpow` or computed past it: a `DEREF`'s `o2` can exceed every cell the run used.
     fn g_at(context: *const FillContext, k: u64) u64 {
-        assert(k < context.gpow.len);
-        const result = context.gpow[@intCast(k)].word;
+        const result = if (k < context.gpow.len)
+            context.gpow[@intCast(k)].word
+        else
+            primitives_field.g_pow(k).word;
         assert(result != 0);
         return result;
     }
