@@ -69,7 +69,7 @@ pub fn expr_step(l: *Lowerer, f: *Expr) Error!void {
         .mul_b => return frames.ret_off(l, try l.pure(.mul, f.la, l.r_off)),
         .div_b => {
             const q = try l.fresh();
-            try l.emit(.{ .mul = .{ .a = q, .b = l.r_off, .c = f.la } });
+            try l.emit(.{ .solve = .{ .x = q, .b = l.r_off, .c = f.la } });
             return frames.ret_off(l, q);
         },
         .call => {
@@ -533,10 +533,17 @@ pub fn heap_base_step(l: *Lowerer, f: *HeapBase) Error!void {
             if (try eval_file.gaddr_of(l, f.arr)) |ga| {
                 if (ga.base) |base| {
                     if (std.math.add(u128, ga.exp, f.extra)) |exp| {
-                        if (exp <= lower.fold_max) return frames.ret_pair(
-                            l,
-                            .{ .ptr = base, .o2 = @intCast(exp) },
-                        );
+                        if (exp <= lower.fold_max) {
+                            if (ga.run != null) {
+                                if (l.scope.find_mat(base, ga.exp)) |own| {
+                                    return frames.ret_pair(
+                                        l,
+                                        .{ .ptr = own, .o2 = @intCast(f.extra) },
+                                    );
+                                }
+                            }
+                            return frames.ret_pair(l, .{ .ptr = base, .o2 = @intCast(exp) });
+                        }
                     } else |_| {}
                 }
             }

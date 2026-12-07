@@ -46,7 +46,7 @@ pub const root_node = 0;
 /// cells, so two reservations may share a pointer cell, but then also their site.
 pub const Site = struct {
     /// Where the statement at depth `0` holding it starts.
-    stmt_start: u32,
+    stmt_start: Position,
     /// The source line of its statement.
     line: u32,
     /// The name its statement binds.
@@ -57,7 +57,7 @@ pub const Site = struct {
 /// that instruction's hints, its pointer cell, and whether it is a callee's frame.
 pub const Reservation = struct { instruction: u32, hint: u32, ptr: Off, frame: bool, late: bool };
 
-const Position = struct { instruction: u32, hint: u32 };
+pub const Position = struct { instruction: u32, hint: u32 };
 
 fn before(a: Position, b: Position) bool {
     assert(a.instruction < 1 << 31);
@@ -99,6 +99,12 @@ pub fn enter_arm(l: *Lowerer, arm: struct { branch: u32, index: u32 }) Error!voi
     const branch = l.branches.items[arm.branch];
     assert(arm.index < branch.arms);
     assert(branch.parent == l.path);
+    const existing = l.arm_nodes.items[branch.arm_nodes_start + arm.index];
+    if (existing != no_node) {
+        assert(l.paths.items[existing].parent == l.path);
+        l.path = existing;
+        return;
+    }
     const node = l.paths.count;
     try l.paths.push(.{
         .parent = l.path,
@@ -165,12 +171,44 @@ pub fn hoist_heap_bufs(l: *Lowerer) Error!void {
     const at: Position = if (l.code_paths.items[first.instruction] == root_node)
         position(first)
     else
-        .{ .instruction = first_site.stmt_start, .hint = 0 };
+        first_site.stmt_start;
     assert(l.code_paths.items[at.instruction] == root_node);
     try check_passes(l, at, first_site);
     try check_sized(l, at, first_site);
     try reorder(l, at);
     assert(lates <= sites.len);
+}
+
+/// Move the `HeapBuf` reservations at depth 0 past the function's first branch to just before its
+/// jump, keeping their order, where their size is known there and they pass no `HeapBuf` that
+/// stays. Best effort: one that cannot move stays. Upstream: `hoist_past_first_branch`.
+pub fn hoist_past_first_branch(l: *Lowerer) Error!void {
+    assert(l.code_paths.count == l.here());
+    const k = for (l.code_paths.items[0..l.here()], 0..) |path_node, index| {
+        if (path_node != root_node) break @as(u32, @intCast(index));
+    } else return;
+    const b: u32 = blk: {
+        var index = k;
+        while (index > 0) {
+            index -= 1;
+            if (l.code.items[l.code_start + index].op == .jump) break :blk index;
+        }
+        return;
+    };
+    try collect(l);
+    const at: Position = .{ .instruction = b, .hint = 0 };
+    var moved: u32 = 0;
+    for (l.hoist_sites.used()) |*site| {
+        if (site.instruction <= b or site.frame) continue;
+        if (l.code_paths.items[site.instruction] != root_node or
+            returns_between(l, b, site.instruction)) break;
+        const sized = try sized_by(l, site, at) orelse break;
+        hints_of(l, site.instruction)[site.hint] = sized;
+        site.late = true;
+        moved += 1;
+    }
+    if (moved > 0) try reorder(l, at);
+    assert(l.code_paths.items[b] == root_node);
 }
 
 /// Each reservation of the function, in code order.
@@ -233,16 +271,7 @@ fn check_sized(l: *Lowerer, at: Position, first: Site) Error!void {
         if (!late.late) continue;
         const reached = l.code_paths.items[late.instruction] == root_node and
             !returns_between(l, at.instruction, late.instruction);
-        const hint = &hints_of(l, late.instruction)[late.hint];
-        const sized: ?ir.Hint = switch (hint.*) {
-            .alloc_buffer_dyn => |a| if (try written_at(l, at, a.size))
-                hint.*
-            else if (constant_exponent(l, a.size, late.instruction)) |k|
-                .{ .alloc_buffer = .{ .ptr = a.ptr, .size = k } }
-            else
-                null,
-            else => hint.*,
-        };
+        const sized = try sized_by(l, late, at);
         if (!reached or sized == null) {
             const site = l.reservations.get(late.ptr).?;
             return l.context.fail("line {d}: `HeapBuf` `{s}` in `{s}` follows the function's " ++
@@ -254,9 +283,24 @@ fn check_sized(l: *Lowerer, at: Position, first: Site) Error!void {
                 first.line,
             });
         }
-        hint.* = sized.?;
+        hints_of(l, late.instruction)[late.hint] = sized.?;
     }
     assert(at.instruction < l.here());
+}
+
+fn sized_by(l: *Lowerer, site: *const Reservation, at: Position) Error!?ir.Hint {
+    const hint = hints_of(l, site.instruction)[site.hint];
+    assert(at.instruction <= l.here());
+    assert(site.instruction < l.here());
+    return switch (hint) {
+        .alloc_buffer_dyn => |a| if (try written_at(l, at, a.size))
+            hint
+        else if (constant_exponent(l, a.size, site.instruction)) |k|
+            .{ .alloc_buffer = .{ .ptr = a.ptr, .size = k } }
+        else
+            null,
+        else => hint,
+    };
 }
 
 /// Whether a `return` lies in `from..to`.
@@ -423,7 +467,8 @@ fn touched(op: ir.LOp, cell: Off) bool {
     return switch (op) {
         .set => |s| s.o == cell,
         .xor, .mul => |t| t.a == cell or t.b == cell or t.c == cell,
-        .mul_next_frame => |t| t.a == cell or t.b == cell,
+        .solve => |s| s.x == cell or s.b == cell or s.c == cell,
+        .copy => |c| c.src == cell or c.one == cell or c.dst == cell,
         .deref => |d| d.o1 == cell,
         .slot => |s| s.x == cell,
         .jump, .keccak => false,

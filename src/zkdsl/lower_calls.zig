@@ -216,7 +216,7 @@ fn const_arg(l: *Lowerer, a: ExprId) Error!?ExprId {
         .lit, .gpow => a,
         .gen => try l.context.nodes.add_expr(.{ .gpow = .from(1) }),
         else => {
-            const k = try eval_file.try_const_index(l, a) orelse return null;
+            const k = try eval_file.try_const_int(l, a) orelse return null;
             return try l.context.nodes.lit(k);
         },
     };
@@ -770,11 +770,18 @@ fn lower_call_emit(l: *Lowerer, f: *LowerCall, params: []const ast.Param) Error!
     const end = try Abi.end(l.context, callee_arg_cells, 0);
     if (l.loop_bounds.get(f.target)) |bounds| {
         const count: ir.LoopCount = if (bounds.hi) |hi| .{
-            .constant = hi - bounds.lo + 1,
+            .constant = hi - bounds.lo,
         } else .{ .bound = .{ .cell = pairs[3], .start = bounds.lo } };
         try hoist.reserve(
             l,
-            .{ .alloc_loop_frames = .{ .ptr = nfp, .callee = f.target, .count = count } },
+            .{
+                .alloc_loop_frames = .{
+                    .ptr = nfp,
+                    .callee = f.target,
+                    .count = count,
+                    .tail = end + 1,
+                },
+            },
         );
     } else {
         try hoist.reserve(l, .{ .alloc_frame = .{ .ptr = nfp, .callee = f.target } });
@@ -820,19 +827,15 @@ fn lower_call_next_frame(
     try l.set(entry, .{ .entry = f.target });
     var index: u32 = 0;
     while (index < pairs.len) : (index += 2) {
-        try l.emit(.{ .mul_next_frame = .{ .a = pairs[index + 1], .b = one, .c = pairs[index] } });
+        try l.copy_next_frame(.{ .src = pairs[index + 1], .one = one, .off = pairs[index] });
     }
-    try l.emit(
-        .{
-            .mul_next_frame = .{
-                .a = nfp,
-                .b = one,
-                .c = try Abi.end(l.context, callee_arg_cells, 0),
-            },
-        },
-    );
-    try l.emit(.{ .mul_next_frame = .{ .a = 1, .b = one, .c = Abi.ret_fp } });
-    try l.emit(.{ .mul_next_frame = .{ .a = 0, .b = one, .c = Abi.ret_pc } });
+    try l.copy_next_frame(.{
+        .src = nfp,
+        .one = one,
+        .off = try Abi.end(l.context, callee_arg_cells, 0),
+    });
+    try l.copy_next_frame(.{ .src = 1, .one = one, .off = Abi.ret_fp });
+    try l.copy_next_frame(.{ .src = 0, .one = one, .off = Abi.ret_pc });
     try l.emit(.{ .jump = .{ .oc = oc, .od = entry, .of = nfp } });
 }
 

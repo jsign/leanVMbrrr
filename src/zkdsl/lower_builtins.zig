@@ -169,7 +169,9 @@ fn builtin_hint(l: *Lowerer, f: *Builtin) Error!void {
         } } }),
         .digits => {
             const start_e = l.list(f.args)[5];
-            if (try eval_file.try_const_index(l, start_e)) |k| return digits_hint(l, f, k, null);
+            if (try eval_file.try_const_int(l, start_e) != null) {
+                return digits_hint(l, f, try eval_file.const_index(l, start_e), null);
+            }
             f.state = .start_cell;
             return frames.push(l, .{ .expr = .{ .e = start_e } });
         },

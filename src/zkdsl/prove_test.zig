@@ -1,6 +1,6 @@
 //! End to end: the programs this compiler compiles prove as upstream's compiled ones do. Every
 //! case of `vectors/generated/fixtures` and `vectors/generated/corpus` that runs a test program
-//! is proved from the program compiled here, and the proof is upstream's `proof.wire` byte for
+//! is proved from the program compiled here, and the proof is upstream's `proof.bin` byte for
 //! byte. The hand-assembled chain programs are not the compiler's and are left out.
 //!
 //! Upstream: `crates/zkdsl_compiler/tests/suite/vm_proofs.rs` and `py_source.rs`, which prove the
@@ -87,7 +87,7 @@ fn prove_case(context: Context, set: []const u8, name: []const u8) !void {
     loaded.compiled = try zkdsl.compile(context.compiler, program);
     try load_inputs(harness, &loaded, program_name);
     const rate = std.fmt.parseInt(u32, name[suffix + "-rate".len ..], 10) catch unreachable;
-    const wire = try tests.read(gpa, "generated/{s}/{s}/proof.wire", .{ set, name });
+    const wire = try tests.read(gpa, "generated/{s}/{s}/proof.bin", .{ set, name });
     defer gpa.free(wire);
     const proved = try gpa.create(prove_file.Proved);
     defer gpa.destroy(proved);
@@ -95,8 +95,7 @@ fn prove_case(context: Context, set: []const u8, name: []const u8) !void {
         &loaded,
         .{ .log_inv_rate = rate, .pool = context.pool, .arena = context.arena, .proved = proved },
     );
-    const proof = proved.proof();
-    const bytes = try harness.encode_and_verify(&loaded, &proof);
+    const bytes = try harness.encode_and_verify(&loaded, proved);
     std.testing.expectEqualSlices(u8, wire, bytes) catch |e| {
         std.debug.print("zkdsl: {s}/{s}: the proof differs from upstream's\n", .{ set, name });
         return e;

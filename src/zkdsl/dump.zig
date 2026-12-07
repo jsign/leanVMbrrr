@@ -120,8 +120,8 @@ fn hint_record(pc: u32, hint: *const isa.RHint, arm_sizes: u32) [record_words]u3
     const f = r[2..];
     switch (hint.*) {
         .frame_address => |h| f[0] = h.offset,
-        .alloc_frames => |h| f[0..5].* = .{
-            h.ptr, h.size, h.end, low(h.start_inverse.word), high(h.start_inverse.word),
+        .alloc_frames => |h| f[0..6].* = .{
+            h.ptr, h.size, h.end, low(h.start_inverse.word), high(h.start_inverse.word), h.tail,
         },
         .alloc => |h| f[0..2].* = .{ h.ptr, h.size },
         .alloc_dyn => |h| f[0..2].* = .{ h.ptr, h.size },

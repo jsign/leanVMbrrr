@@ -20,6 +20,7 @@ const eval_file = @import("lower_eval.zig");
 const frames_file = @import("lower_frames.zig");
 const compile_file = @import("compile.zig");
 const hoist = @import("hoist.zig");
+const opt_file = @import("opt.zig");
 const assert = stdx.assert;
 
 pub const Budget = struct {
@@ -107,6 +108,7 @@ pub fn lower_bytes(budget: *Budget, limits: anytype) void {
     budget.array(ir.Hint, limits.lower_scratch_max);
     budget.array(ast.Sym, lower.lower_depth_max);
     budget.array(ast.Sym, limits.lower_scratch_max);
+    budget.array(u32, limits.lower_scratch_max);
     budget.array(frames_file.Frame, lower.lower_depth_max);
     budget.array(ir.Off, limits.lower_scratch_max);
     budget.array(scope_file.Binding, limits.lower_scratch_max);
@@ -132,6 +134,21 @@ pub fn lower_bytes(budget: *Budget, limits: anytype) void {
     budget.array(u32, limits.arm_sizes_max);
     budget.array(u32, lower.queue_max);
     budget.array(compile_file.Lowered, lower.queue_max);
+    opt_bytes(budget, limits);
+}
+
+fn opt_bytes(budget: *Budget, limits: anytype) void {
+    assert(budget.bytes < 1 << 48);
+    budget.array(bool, limits.code_max);
+    budget.array(bool, @as(u64, limits.code_max) + 1);
+    budget.array(u32, @as(u64, limits.code_max) + 1);
+    budget.array(u32, @as(u64, limits.code_max) + 1);
+    budget.array(u32, limits.opt_cells_max);
+    budget.array(bool, limits.opt_cells_max);
+    budget.array(bool, limits.opt_cells_max);
+    budget.array(u32, limits.opt_cells_max);
+    budget.array(opt_file.RefEntry, 4 * @as(u64, limits.code_max));
+    assert(limits.opt_cells_max > 0);
 }
 
 /// The reservations' sites and the branches they lie in (`hoist.zig`).

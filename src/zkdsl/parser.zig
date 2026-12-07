@@ -194,29 +194,96 @@ fn split_lines(context: *Context, parser: *Parser, source: []const u8) Error!voi
         if (iterator.index == null and piece.len == 0) break;
         line_number += 1;
         const raw = text.strip_suffix(piece, "\r") orelse piece;
-        const no_comment = text.strip_comment(raw);
-        const trimmed = text.trim(no_comment);
-        if (trimmed.len == 0) continue;
-        const rest = text.strip_prefix(
-            trimmed,
-            "import ",
-        ) orelse text.strip_prefix(trimmed, "from ");
-        if (rest) |after| {
-            var words = std.mem.tokenizeAny(u8, after, " \t\n\r\x0B\x0C");
-            const module = words.next() orelse "";
-            if (!std.mem.eql(u8, module, "snark_lib")) {
-                const result = context.fail("file imports are not supported (only the " ++
-                    "`snark_lib` " ++
-                    "stub): `{s}`", .{trimmed});
-                context.locate(line_number);
-                return result;
-            }
-            continue;
+        if (try parse_source_line(context, line_number, raw)) |line| {
+            try parser.lines.push(line);
         }
-        const indent: u32 = @intCast(no_comment.len - text.trim_start(no_comment).len);
-        try parser.lines.push(.{ .source_line = line_number, .indent = indent, .text = trimmed });
     }
     assert(parser.lines.count <= line_number);
+}
+
+fn format_control_char(c: u8, buffer: *[8]u8) []const u8 {
+    assert(c < 0x20 or c == 0x7F);
+    return switch (c) {
+        0 => "'\\0'",
+        '\r' => "'\\r'",
+        else => std.fmt.bufPrint(buffer, "'\\u{{{x}}}'", .{c}) catch unreachable,
+    };
+}
+
+fn parse_source_line(context: *Context, line_number: u32, raw: []const u8) Error!?Line {
+    if (text.ascii_control_char(raw)) |bad| {
+        var buffer: [8]u8 = undefined;
+        return fail_at(
+            context,
+            line_number,
+            "control character {s}, which Python reads otherwise: a lone carriage return " ++
+                "ends a line, a form feed restarts the indentation",
+            .{format_control_char(bad, &buffer)},
+        );
+    }
+    const no_comment = text.strip_comment(raw);
+    if (text.python_string_mismatch(no_comment)) |what| {
+        return fail_at(
+            context,
+            line_number,
+            "{s}: write a string literal as `\"\u{2026}\"`, with no backslash, quote or prefix",
+            .{what},
+        );
+    }
+    if (text.non_ascii_code(no_comment)) |bad| {
+        return fail_at(
+            context,
+            line_number,
+            "non-ASCII `{s}` outside a comment or string literal: Python reads a name " ++
+                "NFKC-normalized",
+            .{bad},
+        );
+    }
+    const trimmed = text.trim(no_comment);
+    if (trimmed.len == 0) return null;
+    const indent: u32 = @intCast(no_comment.len - text.trim_start(no_comment).len);
+    if (std.mem.indexOfScalar(u8, no_comment[0..indent], '\t') != null) {
+        return fail_at(context, line_number, "a tab in the indentation: indent with spaces", .{});
+    }
+    if (try skip_import_line(context, line_number, indent, trimmed)) return null;
+    return .{ .source_line = line_number, .indent = indent, .text = trimmed };
+}
+
+fn skip_import_line(
+    context: *Context,
+    line_number: u32,
+    indent: u32,
+    trimmed: []const u8,
+) Error!bool {
+    var words = std.mem.tokenizeAny(u8, trimmed, " \t\n\r\x0B\x0C");
+    const first = words.next() orelse return false;
+    const is_import = std.mem.eql(u8, first, "import");
+    if (!is_import and !std.mem.eql(u8, first, "from")) return false;
+    const module = words.next() orelse "";
+    if (!std.mem.eql(u8, module, "snark_lib")) {
+        return fail_at(
+            context,
+            line_number,
+            "file imports are not supported (only the `snark_lib` stub): `{s}`",
+            .{trimmed},
+        );
+    }
+    const documented = if (is_import) words.next() == null else blk: {
+        const w1 = words.next() orelse "";
+        const w2 = words.next() orelse "";
+        break :blk std.mem.eql(u8, w1, "import") and std.mem.eql(u8, w2, "*") and
+            words.next() == null;
+    };
+    if (indent != 0 or !documented) {
+        return fail_at(
+            context,
+            line_number,
+            "the `snark_lib` import must be `import snark_lib` or `from snark_lib import *`, " ++
+                "unindented and alone on its line: `{s}`",
+            .{trimmed},
+        );
+    }
+    return true;
 }
 
 fn fail_at(context: *Context, line: u32, comptime format: []const u8, arguments: anytype) Error {
@@ -488,6 +555,15 @@ fn check_functions(context: *Context, parser: *Parser) Error!void {
             return context.fail("`{s}` is a builtin, so a function of that name could never be " ++
                 "called: the builtin takes every call site. Rename it", .{name});
         }
+        for (parser.const_arrays.used()) |array| {
+            if (array.name == func.name) {
+                return context.fail(
+                    "`{s}` is a top-level constant array, so the name is reserved: rename the " ++
+                        "function",
+                    .{name},
+                );
+            }
+        }
     }
     assert(funcs.len == parser.funcs.count);
 }
@@ -556,6 +632,13 @@ fn function_header(context: *Context, parser: *Parser, options: struct {
     const name_text = text.trim(header[0..open]);
     const close = std.mem.lastIndexOfScalar(u8, header, ')') orelse open;
     if (close <= open) return context.fail("function header needs `)` after `(`", .{});
+    if (!text.is_ident(name_text)) {
+        return context.fail(
+            "function name `{s}` is not a plain identifier. A top-level constant's name is " ++
+                "reserved, and is substituted before parsing, so a function may not reuse one",
+            .{name_text},
+        );
+    }
     const params = try parameters(context, parser, name_text, text.trim(header[open + 1 .. close]));
     parser.at += 1;
     try parser.frames.push(.{ .func = .{
@@ -649,20 +732,7 @@ fn stack_buf_param(
 }
 
 /// A binding or parameter name, validated. Upstream: `binding_name`.
-pub fn binding_name(context: *Context, raw: []const u8, what: []const u8) Error!Sym {
-    assert(context.message_len <= context.message.len);
-    assert(context.nodes.exprs.count <= context.nodes.exprs.items.len);
-    const n = text.trim(raw);
-    if (text.is_ident(n)) {
-        try parse_expr_file.not_reserved(context, n);
-        return context.intern(n);
-    }
-    return context.fail("`{s}` is not a valid {s}: a name must be a plain identifier. " ++
-        "A top-level " ++
-        "constant's name is reserved, and is substituted before parsing, so a " ++
-        "parameter or local " ++
-        "may not reuse one.", .{ n, what });
-}
+pub const binding_name = parse_expr_file.binding_name;
 
 /// Open a block for the statements indented strictly more than `parent`. Upstream: the start of
 /// `Parser::block`.
@@ -1421,6 +1491,12 @@ fn match_pair(context: *Context, parser: *Parser, options: struct {
             "at {d}, " ++
             "got {d}", .{ arms_count, bounds[0] });
     }
+    if (bounds[1] > match_arms_max) {
+        return context.fail(
+            "a match has at most {d} arms, got a range up to {d}",
+            .{ match_arms_max, bounds[1] },
+        );
+    }
     const lambda = text.strip_prefix(text.trim(options.lambda), "lambda ") orelse
         return context.fail("expected `lambda i: \u{2026}` after each range", .{});
     const halves = text.split_once_top(
@@ -1429,7 +1505,6 @@ fn match_pair(context: *Context, parser: *Parser, options: struct {
     ) orelse return context.fail("`lambda` needs `:`", .{});
     const param = try binding_name(context, halves.left, "lambda parameter");
     const body = try parse_expr(context, &parser.expr, halves.right);
-    if (bounds[1] - bounds[0] > match_arms_max) return context.exhausted.fail("match_arms_max");
     var j = bounds[0];
     while (j < bounds[1]) : (j += 1) {
         const literal = try context.nodes.lit(j);

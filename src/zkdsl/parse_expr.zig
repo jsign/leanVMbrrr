@@ -377,6 +377,30 @@ pub fn not_reserved(context: *Context, name: []const u8) Error!void {
     assert(name.len == 0 or name[0] != '_' or name.len < 2 or name[1] != '_');
 }
 
+/// A binding, parameter, counter or comprehension variable name, validated.
+/// Upstream: `binding_name`.
+pub fn binding_name(context: *Context, raw: []const u8, what: []const u8) Error!Sym {
+    assert(context.message_len <= context.message.len);
+    assert(context.nodes.exprs.count <= context.nodes.exprs.items.len);
+    const n = text.trim(raw);
+    if (text.is_ident(n)) {
+        try not_reserved(context, n);
+        if (std.mem.eql(u8, n, "GEN")) {
+            return context.fail(
+                "`GEN` is the generator wherever it stands, so a {s} called `GEN` would " ++
+                    "never be read, where Python reads it from then on. Rename it",
+                .{what},
+            );
+        }
+        return context.intern(n);
+    }
+    return context.fail("`{s}` is not a valid {s}: a name must be a plain identifier. " ++
+        "A top-level " ++
+        "constant's name is reserved, and is substituted before parsing, so a " ++
+        "parameter or local " ++
+        "may not reuse one.", .{ n, what });
+}
+
 fn index_step(context: *Context, parser: *Parser, frame: *Frame, child: ExprId) Error!?ExprId {
     assert(child < context.nodes.exprs.count);
     assert(context.message_len <= context.message.len);
@@ -429,8 +453,10 @@ fn list(context: *Context, parser: *Parser, frame: *Frame) Error!?ExprId {
             &parser.points,
         ) orelse return bad_comp(context, s);
         if (cut != 1) return bad_comp(context, s);
-        if (!text.is_ident(text.trim(variable))) return bad_comp(context, s);
-        frame.name = try context.intern(text.trim(variable));
+        frame.name = binding_name(context, variable, "comprehension variable") catch |e| {
+            if (e == error.Failed) return bad_comp(context, s);
+            return e;
+        };
         const lo = text.part(arguments, parser.points[0..1], 0);
         const hi = text.part(arguments, parser.points[0..1], 1);
         try record_spans(parser, frame, &.{ halves.left, lo, hi }, s);

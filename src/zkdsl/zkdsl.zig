@@ -57,6 +57,7 @@ pub const Limits = struct {
     /// Lowered instructions, every function's, and the hints they carry.
     code_max: u32 = 1 << 20,
     hints_max: u32 = 1 << 17,
+    opt_cells_max: u32 = 1 << 18,
     /// The bytecode, padded to a power of two: the aggregation's largest guest.
     program_max: u32 = 1 << 20,
     program_names_max: u32 = 1 << 10,
@@ -186,6 +187,7 @@ pub const Compiler = struct {
             "pending",
             "inline_calls",
             "rebound",
+            "next_frame_copies",
         }) |name| {
             @field(lowerer, name).truncate(0);
         }
@@ -239,6 +241,11 @@ fn init_lowering(
         allocator,
         lower.queue_max,
         "queue_max",
+        &target.context.exhausted,
+    );
+    try output.opt.init(
+        allocator,
+        .{ .code_max = limits.code_max, .opt_cells_max = limits.opt_cells_max },
         &target.context.exhausted,
     );
     assert(output.ops.len == limits.program_max);

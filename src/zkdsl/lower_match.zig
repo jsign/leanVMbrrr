@@ -65,6 +65,7 @@ pub fn match_step(l: *Lowerer, f: *Match) Error!void {
             return match_targets(l, f);
         },
         .arm => {
+            try hoist.enter_arm(l, .{ .branch = f.branch, .index = f.j });
             if (f.next != null and f.next_first != null) {
                 try l.table_jump_via(f.next_entry.?, .{
                     .xo = f.next.?.xo,
@@ -75,6 +76,7 @@ pub fn match_step(l: *Lowerer, f: *Match) Error!void {
             } else if (f.j + 1 != f.arms.len) {
                 try l.emit(.{ .jump = .{ .oc = f.one, .od = f.join, .of = f.sfp } });
             }
+            hoist.leave_arm(l);
             f.arms_end = @max(f.arms_end, l.next);
             // The next arm may reuse these cells for something other than a `HeapBuf`.
             l.heap_sizes.retain(f.arms_base, keep_below);
@@ -289,8 +291,9 @@ pub const DispatchedCall = struct {
     /// The callees, a list of symbols.
     callees: List,
     rt_args: List,
-    state: enum { start, arg, x } = .start,
+    state: enum { start, x, arg } = .start,
     rcells: List = .{},
+    xo: Off = 0,
     index: u32 = 0,
 };
 
@@ -302,20 +305,21 @@ pub fn dispatched_call_step(l: *Lowerer, f: *DispatchedCall) Error!void {
             try dispatched_checks(l, f);
             f.rcells = try calls.ret_targets(l, f.targets);
             f.index = 0;
+            // The selector runs first, as in an unfused match.
+            f.state = .x;
+            return frames.push(l, .{ .expr = .{ .e = f.x } });
         },
+        .x => f.xo = l.r_off,
         .arg => {
             try l.offs.push(l.r_off);
             f.index += 1;
         },
-        .x => return dispatched_emit(l, f, l.r_off),
     }
-    // The shared frame's arguments, evaluated once, then the scrutinee.
     if (f.index < f.rt_args.len) {
         f.state = .arg;
         return frames.push(l, .{ .expr = .{ .e = l.list(f.rt_args)[f.index] } });
     }
-    f.state = .x;
-    return frames.push(l, .{ .expr = .{ .e = f.x } });
+    return dispatched_emit(l, f, f.xo);
 }
 
 fn param_shapes_equal(l: *Lowerer, a: *const ast.Func, b: *const ast.Func) bool {

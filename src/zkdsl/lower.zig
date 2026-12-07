@@ -143,9 +143,16 @@ pub const Lowerer = struct {
     branches: ast.Stack(hoist.Branch),
     arm_nodes: ast.Stack(u32),
     /// Where the statement being lowered at depth `0` starts, or the chain of `match`es it ends.
-    stmt_start: u32,
+    stmt_start: hoist.Position,
     /// The index of each `return` jump.
     returns: ast.Stack(u32),
+    /// Copies into the next loop frame: their target offsets wait past this frame's end.
+    next_frame_copies: ast.Stack(u32),
+    /// An `addr()` names a frame cell by its offset, so the frame keeps its layout.
+    addr_taken: bool,
+    keep: u32,
+    rets_start: u32,
+    rets_end: u32,
     /// The name the statement being lowered binds, for a `HeapBuf`'s diagnostics.
     let_name: ?Sym,
     /// Where each frame and `HeapBuf` reservation sits, by pointer cell.
@@ -200,6 +207,13 @@ pub const Lowerer = struct {
         try stack(&target.pending, allocator, limits.scratch_max, "lower_scratch_max", exhausted);
         try stack(&target.inline_calls, allocator, lower_depth_max, "lower_depth_max", exhausted);
         try stack(&target.rebound, allocator, limits.scratch_max, "lower_scratch_max", exhausted);
+        try stack(
+            &target.next_frame_copies,
+            allocator,
+            limits.scratch_max,
+            "lower_scratch_max",
+            exhausted,
+        );
         try init_hoist(target, allocator, limits, exhausted);
         try stack(&target.frames, allocator, lower_depth_max, "lower_depth_max", exhausted);
         try stack(&target.offs, allocator, limits.scratch_max, "lower_scratch_max", exhausted);
@@ -218,6 +232,10 @@ pub const Lowerer = struct {
         target.chain_next = null;
         target.chain_in = null;
         target.tail_call = false;
+        target.addr_taken = false;
+        target.keep = 0;
+        target.rets_start = 0;
+        target.rets_end = 0;
         target.cur_line = 0;
         assert(target.frames.count == 0);
         assert(target.code.count == 0);
@@ -281,7 +299,7 @@ pub const Lowerer = struct {
             .{ .count_max = limits.hints_max, .limit = "hints_max", .exhausted = exhausted },
         );
         target.path = hoist.root_node;
-        target.stmt_start = 0;
+        target.stmt_start = .{ .instruction = 0, .hint = 0 };
         target.let_name = null;
         assert(target.paths.count == 0);
         assert(target.reservations.count == 0);
@@ -297,7 +315,7 @@ pub const Lowerer = struct {
         l.arm_nodes.truncate(0);
         l.returns.truncate(0);
         l.reservations.clear();
-        l.stmt_start = 0;
+        l.stmt_start = .{ .instruction = 0, .hint = 0 };
         l.let_name = null;
         assert(l.paths.count == 1);
         assert(l.code_paths.count == 0);
@@ -462,6 +480,12 @@ pub const Lowerer = struct {
     /// The cell holding `a op b`, computed once per scope. Upstream: `pure`.
     pub fn pure(l: *Lowerer, op: PureOp, a: Off, b: Off) Error!Off {
         assert(l.code.count >= l.code_start);
+        if (op == .mul) {
+            if (l.scope.const_cells.get(scope_file.Scope.const_key(E.one))) |one_cell| {
+                if (a == one_cell) return b;
+                if (b == one_cell) return a;
+            }
+        }
         const key = scope_file.Scope.pure_key(op, a, b);
         if (l.scope.pure_cells.get(key)) |o| return o;
         const o = try l.fresh();
@@ -499,11 +523,22 @@ pub const Lowerer = struct {
         return l.const_cell(E.zero);
     }
 
+    /// Cell `off` of the next loop frame `= src`, `one` holding 1. Upstream: `copy_next_frame`.
+    pub fn copy_next_frame(
+        l: *Lowerer,
+        options: struct { src: Off, one: Off, off: Off },
+    ) Error!void {
+        assert(l.code.count >= l.code_start);
+        try l.next_frame_copies.push(l.here());
+        try l.emit(.{ .copy = .{ .src = options.src, .one = options.one, .dst = options.off } });
+        assert(l.next_frame_copies.count > 0);
+    }
+
     /// `dst = src`: multiply by one. Upstream: `copy`.
     pub fn copy(l: *Lowerer, src: Off, dst: Off) Error!void {
         assert(l.code.count >= l.code_start);
         const o = try l.one();
-        try l.emit(.{ .mul = .{ .a = src, .b = o, .c = dst } });
+        try l.emit(.{ .copy = .{ .src = src, .one = o, .dst = dst } });
         assert(l.code.count > 0);
     }
 
@@ -743,6 +778,7 @@ pub const Lowerer = struct {
                 .{try l.debug(0, arg)},
             );
         const fp = try l.self_fp();
+        l.addr_taken = true;
         return .{ .base = fp, .exp = run.base, .run = .{ .start = run.base, .len = run.size } };
     }
 

@@ -238,4 +238,14 @@ pub const Scope = struct {
         assert(scope.mat_entries.count <= scope.mat_entries.items.len);
         return scope.mat_entries.items[index];
     }
+
+    pub fn find_mat(scope: *const Scope, base: Off, exp: u128) ?Off {
+        assert(scope.mat_entries.count <= scope.mat_entries.items.len);
+        var cursor = scope.first_mat(base);
+        while (cursor) |index| : (cursor = scope.next_mat(index)) {
+            const entry = scope.mat(index);
+            if (entry.exp == exp) return entry.cell;
+        }
+        return null;
+    }
 };

@@ -16,6 +16,7 @@ const walks_file = @import("walks.zig");
 const frames = @import("lower_frames.zig");
 const parse_expr_file = @import("parse_expr.zig");
 const hoist = @import("hoist.zig");
+const opt_file = @import("opt.zig");
 const assert = stdx.assert;
 const E = field.E;
 const K = field.K;
@@ -32,6 +33,16 @@ pub const Lowered = struct {
     code_start: u32,
     code_len: u32,
     frame_size: u32,
+    keep: u32,
+    rets_start: u32,
+    rets_end: u32,
+    fixed: bool,
+
+    pub fn caller_writes(low: *const Lowered, x: Off) bool {
+        assert(low.rets_start <= low.rets_end);
+        assert(low.rets_end <= low.keep);
+        return x < low.keep and !(x >= low.rets_start and x < low.rets_end);
+    }
 };
 
 /// Where the compiled program lands, sized by the caller.
@@ -45,12 +56,16 @@ pub const Output = struct {
     lowered: ast.Stack(Lowered),
     /// Each lowered function's entry pc, by its index in `lowered`.
     entries: []u32,
+    opt: opt_file.Scratch,
 };
 
 /// Compile `program` into `output`. Upstream: `compile`.
 pub fn compile(l: *Lowerer, output: *Output, program: ast.Ast) Error!isa.CompiledProgram {
     // A compile that failed may have left its frames and lists.
-    const stacks = .{ "frames", "offs", "bindings", "cells", "syms", "pending", "inline_calls" };
+    const stacks = .{
+        "frames",  "offs",         "bindings",          "cells", "syms", "pending",
+        "rebound", "inline_calls", "next_frame_copies",
+    };
     inline for (stacks) |name| {
         @field(l, name).truncate(0);
     }
@@ -59,6 +74,7 @@ pub fn compile(l: *Lowerer, output: *Output, program: ast.Ast) Error!isa.Compile
     assert(l.frames.count == 0);
     assert(output.lowered.items.len == lower.queue_max);
     try setup(l, output, program);
+    try opt_file.optimize(l, output);
     const main = &output.lowered.items[0];
     // The tables sit past `main`'s own cells; one `SET` per slot writes them at pc 0.
     const tables_base = main.frame_size;
@@ -165,6 +181,15 @@ fn lower_func(l: *Lowerer, func: ast.Func) Error!Lowered {
         const hints_start = l.hints.count;
         try begin_function(l, func, own_start);
         try lower_body(l, func);
+        // A next-frame copy's target sits past this frame's end.
+        for (l.next_frame_copies.used()) |idx| {
+            const dst = &l.code.items[code_start + idx].op.copy.dst;
+            dst.* = std.math.add(
+                u32,
+                l.next,
+                dst.*,
+            ) catch return l.context.fail("frame offset overflow", .{});
+        }
         // A pass that is abandoned below reports nothing of its own.
         const hoisted = hoist.hoist_heap_bufs(l);
         const settled = l.syms.count;
@@ -179,11 +204,16 @@ fn lower_func(l: *Lowerer, func: ast.Func) Error!Lowered {
         }
         if (l.syms.count == settled) {
             try hoisted;
+            try hoist.hoist_past_first_branch(l);
             return .{
                 .name = func.name,
                 .code_start = code_start,
                 .code_len = l.code.count - code_start,
                 .frame_size = l.next,
+                .keep = l.keep,
+                .rets_start = l.rets_start,
+                .rets_end = l.rets_end,
+                .fixed = l.addr_taken,
             };
         }
         // The pass is abandoned, and everything it left for later goes with it.
@@ -218,6 +248,8 @@ fn begin_function(l: *Lowerer, func: ast.Func, own_start: u32) Error!void {
     l.pending.truncate(0);
     l.rebound.truncate(0);
     l.inline_calls.truncate(0);
+    l.next_frame_copies.truncate(0);
+    l.addr_taken = false;
     l.chain_next = null;
     l.chain_in = null;
     l.tail_call = false;
@@ -253,6 +285,9 @@ fn begin_function(l: *Lowerer, func: ast.Func, own_start: u32) Error!void {
     // A loop's caller writes the callee's own fp just past its arguments.
     const loop_frame = l.loop_bounds.contains(func.name);
     l.scope.self_fp_off = if (loop_frame) abi_end else null;
+    l.keep = abi_end + @intFromBool(loop_frame);
+    l.rets_start = try Abi.ret(l.context, l.arg_cells, 0);
+    l.rets_end = abi_end;
     l.next = abi_end + @intFromBool(loop_frame);
     assert(l.next >= 2);
 }
@@ -275,6 +310,14 @@ fn lower_body(l: *Lowerer, func: ast.Func) Error!void {
             )) {
                 return l.context.fail(
                     "line {d}: `return` in `main` is allowed only as its last statement",
+                    .{stmt.line},
+                );
+            }
+            if (stmt.kind == .return_ and stmt.kind.return_.len > 0) {
+                return l.context.fail(
+                    "line {d}: `return` in `main` takes no value: `main` has no caller, so " ++
+                        "the value would never be computed. Bind it first, or call it as a " ++
+                        "statement",
                     .{stmt.line},
                 );
             }
@@ -397,18 +440,12 @@ const Assembler = struct {
         assert(assembler.pc <= assembler.output.ops.len);
         assert(assembler.hints_count <= assembler.output.hints.len);
         return switch (op) {
-            .mul_next_frame => |t| .{ .mul = .{
-                .a = t.a,
-                .b = t.b,
-                .c = std.math.add(
-                    u32,
-                    where.frame_size,
-                    t.c,
-                ) catch return assembler.l.context.fail("frame offset overflow", .{}),
-            } },
             .set => |s| .{ .set = .{ .o = s.o, .k = try assembler.kval(s.k, where) } },
             .xor => |t| .{ .xor = t },
             .mul => |t| .{ .mul = t },
+            .copy => |c| .{ .mul = .{ .a = c.src, .b = c.one, .c = c.dst } },
+            // The known operand first: a range check's `MUL K = x*y` is the shape its proof reads.
+            .solve => |s| .{ .mul = .{ .a = s.b, .b = s.x, .c = s.c } },
             .deref => |d| .{ .deref = d },
             .slot => |s| .{
                 .deref = .{
@@ -453,7 +490,9 @@ const Assembler = struct {
                 const overflow = "loop frames overflow";
                 const frames_count = std.math.cast(u32, n) orelse
                     return assembler.l.context.fail(overflow, .{});
-                const total = std.math.mul(u32, size, frames_count) catch
+                const body = std.math.mul(u32, size, frames_count) catch
+                    return assembler.l.context.fail(overflow, .{});
+                const total = std.math.add(u32, body, a.tail) catch
                     return assembler.l.context.fail(overflow, .{});
                 return .{ .alloc = .{ .ptr = a.ptr, .size = total } };
             },
@@ -462,6 +501,7 @@ const Assembler = struct {
                 .size = size,
                 .end = b.cell,
                 .start_inverse = parse_expr_file.k_pow(K.generator, b.start).invert(),
+                .tail = a.tail,
             } },
         }
     }

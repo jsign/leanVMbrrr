@@ -156,21 +156,23 @@ fn keyword_of(l: *const Lowerer, e: ExprId) ?[]const u8 {
     return name["__kw_".len..];
 }
 
-/// The message length `len=` names, at most the `n` cells' bytes. Upstream: `keccak_len`.
+/// The message length `len=` names, at most the `n` cells' bytes, and below `2^32`.
+/// Upstream: `keccak_len`.
 fn keccak_len(l: *Lowerer, len_kw: ?ExprId, n: u32) Error!u32 {
     assert(l.code.count >= l.code_start);
     assert(l.frames.count <= lower.lower_depth_max);
-    const e = len_kw orelse return 16 * n;
-    const len = try eval_file.try_const_int(l, e) orelse
+    const bytes: u128 = 16 * @as(u128, n);
+    const len = if (len_kw) |e| try eval_file.try_const_int(l, e) orelse
         return l.fail(
             "keccak `len` must be a compile-time integer, got `{s}`",
             .{try l.debug(0, e)},
-        );
-    if (len > 16 * @as(
-        u128,
-        n,
-    )) return l.fail("keccak len= {d} is past the {d} bytes of its {d} cells", .{ len, 16 * n, n });
-    return @intCast(len);
+        ) else bytes;
+    if (len > bytes) return l.fail(
+        "keccak len= {d} is past the {d} bytes of its {d} cells",
+        .{ len, bytes, n },
+    );
+    return std.math.cast(u32, len) orelse
+        l.fail("a keccak message of {d} bytes is not below 2^32", .{len});
 }
 
 /// `keccak(a, b, out, tail=, len=, cap=, pad_tail=)`. Upstream: `lower_keccak`.
@@ -396,8 +398,8 @@ pub fn keccak_cells_step(l: *Lowerer, f: *KeccakCells) Error!void {
     }
 }
 
-/// The most words a list comprehension expands to.
-const comprehension_words_max = 1 << 16;
+/// The most words a list comprehension expands to. Upstream: `MAX_COMPREHENSION_WORDS`.
+const comprehension_words_max: u128 = 1 << 20;
 
 /// A list comprehension as the list literal it spells, or `e` itself.
 fn comprehension(l: *Lowerer, e: ExprId) Error!ExprId {
@@ -417,7 +419,10 @@ fn comprehension(l: *Lowerer, e: ExprId) Error!ExprId {
     ) orelse return l.fail("a list comprehension's bounds must be " ++
         "compile-time integers, got `{s}`", .{try l.debug(0, comp.hi)});
     if (hi > lo and hi - lo > comprehension_words_max) {
-        return l.context.exhausted.fail("comprehension_words_max");
+        return l.fail(
+            "a list comprehension expands to at most {d} words",
+            .{comprehension_words_max},
+        );
     }
     const start = l.syms.count;
     defer l.syms.truncate(start);

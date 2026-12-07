@@ -32,11 +32,13 @@ pub const KVal = union(enum) {
 
 /// Upstream: `LOp`.
 pub const LOp = union(enum) {
-    /// A copy into the next loop frame, outside this frame's own allocation.
-    mul_next_frame: isa.Op.Ternary,
     set: struct { o: Off, k: KVal },
     xor: isa.Op.Ternary,
     mul: isa.Op.Ternary,
+    /// `x * b = c`, `c` already written: the `MUL` back-solves the unwritten `x`.
+    solve: struct { x: Off, b: Off, c: Off },
+    /// `dst = src * one`, a copy: `one` is a cell the lowering set to 1 on every path to here.
+    copy: struct { src: Off, one: Off, dst: Off },
     deref: isa.Op.Deref,
     jump: isa.Op.Jump,
     /// `dst = m[x * g^(tables + first)]`: slot `x = g^j` of the jump table at `first`.
@@ -57,7 +59,7 @@ pub const LoopCount = union(enum) {
 pub const Hint = union(enum) {
     next_frame_address,
     /// Reserve the loop run, the final untaken call's frame included.
-    alloc_loop_frames: struct { ptr: Off, callee: Sym, count: LoopCount },
+    alloc_loop_frames: struct { ptr: Off, callee: Sym, count: LoopCount, tail: u32 },
     alloc_frame: struct { ptr: Off, callee: Sym },
     /// `alloc_frame` for a dispatched call: the frame of `callees[k]`, a run of the node items
     /// (symbols), where `m[fp * g^sel] = g^k` selects the arm.

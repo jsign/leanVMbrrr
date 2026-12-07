@@ -249,6 +249,67 @@ pub fn strip_comment(raw: []const u8) []const u8 {
     return raw;
 }
 
+/// First ASCII control character in `raw` other than `\t`, if any.
+pub fn ascii_control_char(raw: []const u8) ?u8 {
+    assert(raw.len < 1 << 32);
+    for (raw) |c| {
+        if ((c < 0x20 or c == 0x7F) and c != '\t') return c;
+    }
+    return null;
+}
+
+/// First string syntax on a comment-free line that Python reads otherwise, if any.
+/// Upstream: `python_string_mismatch`.
+pub fn python_string_mismatch(line: []const u8) ?[]const u8 {
+    assert(line.len < 1 << 32);
+    var in_str = false;
+    for (line, 0..) |c, i| {
+        if (c == '\\') return "a backslash, which Python reads as an escape";
+        if (in_str) {
+            in_str = c != '"';
+            continue;
+        }
+        switch (c) {
+            '\'' => return "a `'`, which opens a string in Python",
+            '"' => {
+                if (ends_with(trim_end(line[0..i]), "\"")) {
+                    return "two string literals in a row, which Python reads as one " ++
+                        "(`\"\"\"` opens a triple-quoted one)";
+                }
+                if (i > 0 and (is_alphanumeric(line[i - 1]) or line[i - 1] == '_')) {
+                    return "a string prefix, which changes how Python reads the string " ++
+                        "(`f\"{e}\"` evaluates `e`)";
+                }
+                in_str = true;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// First non-ASCII UTF-8 character on a comment-free line outside string literals, as a slice.
+/// Upstream: `non_ascii_code`.
+pub fn non_ascii_code(line: []const u8) ?[]const u8 {
+    assert(line.len < 1 << 32);
+    var in_str = false;
+    var i: u32 = 0;
+    while (i < line.len) {
+        const b = line[i];
+        if (b < 0x80) {
+            if (b == '"') in_str = !in_str;
+            i += 1;
+            continue;
+        }
+        const seq_len: u32 = std.unicode.utf8ByteSequenceLength(b) catch 1;
+        const end: u32 = @min(@as(u32, @intCast(line.len)), i + seq_len);
+        if (!in_str) return line[i..end];
+        i = end;
+    }
+    assert(i == line.len);
+    return null;
+}
+
 /// The first top-level comparison operator in `s`. Upstream: `top_level_cmp`.
 pub fn top_level_cmp(s: []const u8) ?[]const u8 {
     assert(s.len < 1 << 32);

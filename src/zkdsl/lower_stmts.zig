@@ -119,9 +119,7 @@ fn stmt_resume(l: *Lowerer, f: *Stmt, kind: ast.StmtKind) Error!void {
             return frames.push(l, .{ .expr = .{ .e = kind.assert_eq.b } });
         },
         .eq_b => {
-            // `a * 1` into `b`'s own cell: the double write is the assertion.
-            const one = try l.one();
-            try l.emit(.{ .mul = .{ .a = f.la, .b = one, .c = l.r_off } });
+            try l.copy(f.la, l.r_off);
             return frames.finish(l);
         },
         .print => {
@@ -168,7 +166,9 @@ fn stmt_start(l: *Lowerer, f: *Stmt) Error!void {
     assert(l.code.count >= l.code_start);
     const stmt = l.context.nodes.stmt(f.id);
     // A chained `match`, entered from the arms of the one before, starts where its chain does.
-    if (l.path == hoist.root_node and l.chain_in == null) l.stmt_start = l.here();
+    if (l.path == hoist.root_node and l.chain_in == null) {
+        l.stmt_start = .{ .instruction = l.here(), .hint = l.pending.count };
+    }
     f.tail = l.tail_call;
     l.tail_call = false;
     l.cur_line = stmt.line;
@@ -343,10 +343,12 @@ pub fn if_step(l: *Lowerer, f: *If) Error!void {
                 l.patch_local(f.bset, l.here());
                 return frames.finish(l);
             }
+            try hoist.enter_arm(l, .{ .branch = f.branch, .index = 0 });
             const edest = try l.fresh();
             f.eset = l.here();
             try l.set(edest, .{ .local = 0 });
             try l.emit(.{ .jump = .{ .oc = f.one, .od = edest, .of = f.sfp } });
+            hoist.leave_arm(l);
             l.patch_local(f.bset, l.here());
             f.state = .after_b;
             return frames.push_scoped(
@@ -542,7 +544,7 @@ pub fn range_check_step(l: *Lowerer, f: *RangeCheck) Error!void {
     const t1 = try l.fresh();
     const t2 = try l.fresh();
     try l.deref(x, 0, t1, .cell);
-    try l.emit(.{ .mul = .{ .a = x, .b = y, .c = f.kcell } });
+    try l.emit(.{ .solve = .{ .x = y, .b = x, .c = f.kcell } });
     try l.deref(y, 0, t2, .cell);
     return frames.finish(l);
 }
@@ -558,8 +560,8 @@ pub const Unroll = struct {
     started: bool = false,
 };
 
-/// The most statement copies one `unroll` expands to.
-pub const unroll_copies_max = 1 << 22;
+/// The most statement copies one `unroll` expands to. Upstream: `MAX_UNROLL_COPIES`.
+pub const unroll_copies_max = 1 << 20;
 
 pub fn unroll_step(l: *Lowerer, f: *Unroll) Error!void {
     assert(l.frames.count > 0);
@@ -577,6 +579,12 @@ pub fn unroll_step(l: *Lowerer, f: *Unroll) Error!void {
                 .{try l.debug(0, f.hi)},
             );
         if (lo > hi) return l.fail("unroll(a, b) needs a <= b, got ({d}, {d})", .{ lo, hi });
+        if (hi - lo > unroll_copies_max) {
+            return l.fail(
+                "unroll expands to at most {d} copies, got {d}",
+                .{ unroll_copies_max, hi - lo },
+            );
+        }
         f.copies = try expand_copies(l, f, lo, hi);
     }
     if (f.index == f.copies.len) return frames.finish(l);
