@@ -1,10 +1,9 @@
 //! The one-time signature of leanXMSS, WOTS+C: `chains` hash chains of `chain_length - 1` steps,
 //! and a target-sum code in place of the Winternitz checksum.
 //!
-//! A layer's message digest is `Th(P, A, M | R)`, read as `digits` digits of `digit_bits` bits,
-//! little endian. It is a codeword when its last `zero_digits` digits are zero, so those have no
-//! chain, and the others sum to `target_sum`. The signer grinds the randomizer `R` until it is,
-//! one permutation a trial.
+//! A message digest is `Th(P, A, M | R)`, read as `chains` digits of `digit_bits` bits,
+//! little endian. It is a codeword when they sum to `target_sum`. The signer grinds the randomizer
+//! `R` until it is, one permutation a trial.
 //!
 //! Upstream: `crates/lean_xmss/src/wots.rs`.
 
@@ -25,19 +24,16 @@ const chain_length = xmss.chain_length;
 const digit_bits = xmss.digit_bits;
 const hash_bytes = hash.hash_bytes;
 
-/// The bits of a digest that hold the chains' digits.
-const chain_bits = digit_bits * chains;
-/// The low bit of every digit.
-const digits_low: u128 = std.math.maxInt(u128) / 3;
 /// What `Th` absorbs before a message: `P | A`.
 const prefix_bytes = hash.public_param_bytes + hash.address_bytes;
 /// The longest input a randomizer is ground in: `P | A | M | R`.
 const grind_input_bytes_max = prefix_bytes + xmss.message_bytes + xmss.randomizer_bytes;
+const digits_low: u128 = 0x55555555_55555555_55555555_55555555;
 
 comptime {
     // `is_codeword` counts two-bit digits, a digit being its low bit plus twice its high bit.
     assert(digit_bits == 2);
-    assert(chain_bits < 128);
+    assert(digit_bits * chains == 128);
     assert(chains % 2 == 0);
     assert(xmss.target_sum < chains * (chain_length - 1));
     assert(@popCount(digits_low) == 64);
@@ -47,48 +43,25 @@ comptime {
     assert(@sizeOf(Randomizer) == @sizeOf(u128));
 }
 
-/// A one-time key: its layer, 0 the bottom and 1 the top, and its index on that layer, the leaf
-/// index at the bottom and the bottom tree's index at the top. Upstream passes them as `layer`
-/// and `e`.
-pub const OneTimeKey = struct {
-    layer: u32,
-    index: u32,
-
-    /// The bottom key that signs at `leaf_index`. Upstream: `layer_index(leaf_index, 0)`.
-    pub fn bottom(leaf_index: xmss.LeafIndex) OneTimeKey {
-        const result: OneTimeKey = .{ .layer = 0, .index = leaf_index };
-        assert(result.index >> xmss.layer_height == top(leaf_index).index);
-        return result;
-    }
-
-    /// The top key that signs the bottom tree of `leaf_index`.
-    /// Upstream: `layer_index(leaf_index, 1)`.
-    pub fn top(leaf_index: xmss.LeafIndex) OneTimeKey {
-        const result: OneTimeKey = .{ .layer = 1, .index = leaf_index >> xmss.layer_height };
-        assert(result.index < 1 << xmss.layer_height);
-        return result;
-    }
-};
-
-/// The starts of the chains of `key`. One hash of the seed gives two of them: chains `2t` and
-/// `2t + 1` are its two halves. Upstream: `wots_secrets`.
+/// The starts of the chains of `leaf_index`. One hash of the seed gives two of them: chains `2t`
+/// and `2t + 1` are its two halves. Upstream: `wots_secrets`.
 fn wots_secrets(
     public_parameter: *const PublicParam,
     seed: *const SchemeSeed,
-    key: OneTimeKey,
+    leaf_index: xmss.LeafIndex,
     secrets: *[chains]Digest,
 ) void {
-    assert(key.layer <= 1);
+    assert(chains % 2 == 0);
     for (0..chains / 2) |pair_index| {
         const pair = hash.th_pair(public_parameter, .{
             .type = .prf,
-            .layer = key.layer,
-            .field = @intCast(pair_index),
-            .lo = key.index,
+            .hi = @intCast(pair_index),
+            .lo = leaf_index,
         }, seed);
         secrets[2 * pair_index] = pair[0];
         secrets[2 * pair_index + 1] = pair[1];
     }
+    assert(secrets.len == chains);
 }
 
 /// Where a walk on a chain starts and how far it goes.
@@ -104,7 +77,7 @@ pub const ChainWalk = struct {
 /// for every chain of a key. Upstream: `chain`.
 pub fn chain(
     public_parameter: *const PublicParam,
-    key: OneTimeKey,
+    leaf_index: xmss.LeafIndex,
     walk: ChainWalk,
     value: Digest,
 ) Digest {
@@ -118,8 +91,7 @@ pub fn chain(
         var stream: Hasher = undefined;
         hash.hasher(&stream, public_parameter, .{
             .type = .chain,
-            .layer = key.layer,
-            .lo = key.index,
+            .lo = leaf_index,
             .step = @intCast(from),
         });
         stream.update(&current);
@@ -130,33 +102,26 @@ pub fn chain(
 }
 
 /// The Merkle leaf of a one-time key: `Th` over its chain ends. Upstream: `wots_leaf_hash`.
-fn wots_leaf_hash(
+pub fn wots_leaf_hash(
     public_parameter: *const PublicParam,
-    key: OneTimeKey,
+    leaf_index: xmss.LeafIndex,
     ends: *const [chains]Digest,
 ) Digest {
-    assert(key.layer <= 1);
-    const tweak: hash.Tweak = .{ .type = .leaf, .layer = key.layer, .lo = key.index };
+    const tweak: hash.Tweak = .{ .type = .leaf, .lo = leaf_index };
     const payload = std.mem.sliceAsBytes(ends);
     assert(payload.len == chains * hash_bytes);
     return hash.th(public_parameter, tweak, payload);
 }
 
-/// The digest `key` signs: `Th(P, A, M | R)`, `M` the message at the bottom and the bottom root
-/// at the top. Upstream: `message_digest`.
+/// The digest `leaf_index` signs: `Th(P, A, M | R)`. Upstream: `message_digest`.
 pub fn message_digest(
     public_parameter: *const PublicParam,
-    key: OneTimeKey,
+    leaf_index: xmss.LeafIndex,
     randomizer: Randomizer,
-    message: []const u8,
+    message: *const xmss.Message,
 ) Digest {
-    assert(key.layer <= 1);
     var stream: Hasher = undefined;
-    hash.hasher(&stream, public_parameter, .{
-        .type = .message,
-        .layer = key.layer,
-        .lo = key.index,
-    });
+    hash.hasher(&stream, public_parameter, .{ .type = .message, .lo = leaf_index });
     stream.update(message);
     const offset_before = stream.offset;
     stream.update(&randomizer);
@@ -165,25 +130,31 @@ pub fn message_digest(
     return hash.truncate(&stream.finalize());
 }
 
-/// The digest's first `chains` digits, if it is a codeword. Upstream: `codeword`.
+/// The digest's `chains` digits, codeword or not. Upstream: `digits`.
+pub fn digits(digest: *const Digest) [chains]u8 {
+    const value = std.mem.readInt(u128, digest, .little);
+    var result: [chains]u8 = undefined;
+    for (&result, 0..) |*digit, i| {
+        digit.* = @intCast((value >> @intCast(digit_bits * i)) & (chain_length - 1));
+    }
+    assert(result.len == chains);
+    return result;
+}
+
+/// The digest's `chains` digits, if it is a codeword. Upstream: `codeword`.
 pub fn codeword(digest: *const Digest) ?[chains]u8 {
     const value = std.mem.readInt(u128, digest, .little);
     if (!is_codeword(value)) return null;
-
-    var result: [chains]u8 = undefined;
+    const result = digits(digest);
     var sum: u32 = 0;
-    for (&result, 0..) |*digit, i| {
-        digit.* = @intCast((value >> @intCast(digit_bits * i)) & (chain_length - 1));
-        sum += digit.*;
-    }
+    for (result) |digit| sum += digit;
     assert(sum == xmss.target_sum);
     return result;
 }
 
-/// Whether the digest `value`, little endian, is a codeword: its digits past the last chain's are
-/// zero, and the others sum to `target_sum`. Upstream: `is_codeword`.
+/// Whether the digest `value`, little endian, is a codeword: its digits sum to `target_sum`.
+/// Upstream: `is_codeword`.
 fn is_codeword(value: u128) bool {
-    if (value >> chain_bits != 0) return false;
     const low: u32 = @popCount(value & digits_low);
     const high: u32 = @popCount(value & ~digits_low);
     assert(low <= chains);
@@ -226,94 +197,134 @@ fn least_trial(stream: *const Hasher, base: u128) ?u64 {
     return grind(&template, stream.offset / 8, base);
 }
 
+/// The value of each chain of key `leaf_index` at its digit's position. Upstream: `wots_open`.
+pub fn wots_open(
+    public_parameter: *const PublicParam,
+    seed: *const SchemeSeed,
+    leaf_index: xmss.LeafIndex,
+    codeword_digits: *const [chains]u8,
+    values: *[chains]Digest,
+) void {
+    wots_secrets(public_parameter, seed, leaf_index, values);
+    for (values, codeword_digits, 0..) |*value, digit, i| {
+        assert(digit < chain_length);
+        const walk: ChainWalk = .{ .chain = @intCast(i), .start = 0, .steps = digit };
+        const opened = chain(public_parameter, leaf_index, walk, value.*);
+        value.* = opened;
+    }
+}
+
+/// `R_0`, the first randomizer key `leaf_index` tries for `message`. Upstream: `first_randomizer`.
+fn first_randomizer(
+    public_parameter: *const PublicParam,
+    seed: *const SchemeSeed,
+    leaf_index: xmss.LeafIndex,
+    message: *const xmss.Message,
+) u128 {
+    var stream: Hasher = undefined;
+    hash.hasher(&stream, public_parameter, .{ .type = .randomizer, .lo = leaf_index });
+    stream.update(&seed.bytes);
+    stream.update(message);
+    assert(stream.offset > xmss.message_bytes);
+    return std.mem.readInt(u128, &hash.truncate(&stream.finalize()), .little);
+}
+
 /// `Ots.sign`: the randomizer of the least admissible trial `R_0 + c`, `R_0` a hash of the seed
 /// and the message, and the chain value each digit opens. Deterministic in its inputs, so signing
 /// one message again gives the same signature and a key never opens two codewords.
 ///
 /// Upstream's `wots_sign` returns `None` when no trial of `randomizer_trials_max` gives a
-/// codeword, with probability below `2^-2954`, and both its callers panic on it. Here that is the
-/// assertion.
+/// codeword, with probability below `exp(-2^14)`: impossible in practice. Here that is the
+/// assertion. Upstream: `wots_sign`.
 pub fn wots_sign(
     public_parameter: *const PublicParam,
     seed: *const SchemeSeed,
-    key: OneTimeKey,
-    message: []const u8,
-    signature: *xmss.LayerSignature,
+    leaf_index: xmss.LeafIndex,
+    message: *const xmss.Message,
+    signature: *xmss.Signature,
 ) void {
-    assert(message.len == xmss.message_bytes or message.len == hash_bytes);
+    const base = first_randomizer(public_parameter, seed, leaf_index, message);
     var stream: Hasher = undefined;
-    hash.hasher(&stream, public_parameter, .{
-        .type = .randomizer,
-        .layer = key.layer,
-        .lo = key.index,
-    });
-    stream.update(&seed.bytes);
-    stream.update(message);
-    const base = std.mem.readInt(u128, &hash.truncate(&stream.finalize()), .little);
-
-    hash.hasher(&stream, public_parameter, .{
-        .type = .message,
-        .layer = key.layer,
-        .lo = key.index,
-    });
+    hash.hasher(&stream, public_parameter, .{ .type = .message, .lo = leaf_index });
     stream.update(message);
     const trial = least_trial(&stream, base);
     assert(trial != null);
     std.mem.writeInt(u128, &signature.randomizer, base +% trial.?, .little);
 
     // The grind and the hash agree on the digest.
-    const digest = message_digest(public_parameter, key, signature.randomizer, message);
-    const digits = codeword(&digest);
-    assert(digits != null);
-
-    wots_secrets(public_parameter, seed, key, &signature.chain_values);
-    for (&signature.chain_values, digits.?, 0..) |*value, digit, i| {
-        const walk: ChainWalk = .{ .chain = @intCast(i), .start = 0, .steps = digit };
-        const opened = chain(public_parameter, key, walk, value.*);
-        value.* = opened;
-    }
+    const digest = message_digest(public_parameter, leaf_index, signature.randomizer, message);
+    const codeword_digits = codeword(&digest);
+    assert(codeword_digits != null);
+    wots_open(public_parameter, seed, leaf_index, &codeword_digits.?, &signature.chain_values);
 }
 
-/// `Ots.leaf`: the leaf a claimed signature recovers, its codeword going to `digits`, or null if
-/// the digest is not a codeword. Upstream: `wots_leaf`.
+/// `Ots.leaf`: the leaf a claimed signature recovers, or null if the digest is not a codeword.
+/// Upstream: `wots_leaf`.
 pub fn wots_leaf(
     public_parameter: *const PublicParam,
-    key: OneTimeKey,
-    message: []const u8,
-    signature: *const xmss.LayerSignature,
-    digits: *[chains]u8,
+    leaf_index: xmss.LeafIndex,
+    message: *const xmss.Message,
+    randomizer: Randomizer,
+    values: *const [chains]Digest,
 ) ?Digest {
-    assert(key.layer <= 1);
-    const digest = message_digest(public_parameter, key, signature.randomizer, message);
-    digits.* = codeword(&digest) orelse return null;
+    const digest = message_digest(public_parameter, leaf_index, randomizer, message);
+    const codeword_digits = codeword(&digest) orelse return null;
 
     var ends: [chains]Digest = undefined;
-    for (&ends, &signature.chain_values, digits, 0..) |*end, *value, digit, i| {
+    for (&ends, values, codeword_digits, 0..) |*end, *value, digit, i| {
         assert(digit < chain_length);
         const walk: ChainWalk = .{
             .chain = @intCast(i),
             .start = digit,
             .steps = chain_length - 1 - digit,
         };
-        end.* = chain(public_parameter, key, walk, value.*);
+        end.* = chain(public_parameter, leaf_index, walk, value.*);
     }
-    return wots_leaf_hash(public_parameter, key, &ends);
+    return wots_leaf_hash(public_parameter, leaf_index, &ends);
 }
 
-/// The leaf of `key`, from the seed: what key generation spends its hashes on.
+/// The leaf of `leaf_index`, from the seed: what key generation spends its hashes on.
 /// Upstream: `wots_public_leaf`.
 pub fn wots_public_leaf(
     public_parameter: *const PublicParam,
     seed: *const SchemeSeed,
-    key: OneTimeKey,
+    leaf_index: xmss.LeafIndex,
 ) Digest {
-    assert(key.layer <= 1);
     var ends: [chains]Digest = undefined;
-    wots_secrets(public_parameter, seed, key, &ends);
+    wots_secrets(public_parameter, seed, leaf_index, &ends);
     for (&ends, 0..) |*end, i| {
         const walk: ChainWalk = .{ .chain = @intCast(i), .start = 0, .steps = chain_length - 1 };
-        const last = chain(public_parameter, key, walk, end.*);
+        const last = chain(public_parameter, leaf_index, walk, end.*);
         end.* = last;
     }
-    return wots_leaf_hash(public_parameter, key, &ends);
+    return wots_leaf_hash(public_parameter, leaf_index, &ends);
+}
+
+// Upstream: `crates/lean_xmss/src/wots.rs:226`, `sign_takes_the_least_trial`.
+test "xmss: sign takes the least trial" {
+    const key_seed: hash.SecretKey = @splat(7);
+    const seed = hash.scheme_seed(&key_seed);
+    const pp = hash.public_param(&seed, xmss.LeafRange.all);
+    const e: xmss.LeafIndex = 5;
+    var message: xmss.Message = @splat(0);
+    std.mem.writeInt(u32, message[0..4], 1083, .little);
+    const base = first_randomizer(&pp, &seed, e, &message);
+
+    var least: ?u64 = null;
+    var batch_hits: u32 = 0;
+    var trial: u64 = 0;
+    while (least == null or trial < (least.? / 64 + 1) * 64) : (trial += 1) {
+        var r: Randomizer = undefined;
+        std.mem.writeInt(u128, &r, base +% trial, .little);
+        if (codeword(&message_digest(&pp, e, r, &message)) != null) {
+            if (least == null) least = trial;
+            batch_hits += 1;
+        }
+    }
+    try std.testing.expect(batch_hits >= 2);
+    var expected: Randomizer = undefined;
+    std.mem.writeInt(u128, &expected, base +% least.?, .little);
+    var signature: xmss.Signature = undefined;
+    wots_sign(&pp, &seed, e, &message, &signature);
+    try std.testing.expectEqualSlices(u8, &expected, &signature.randomizer);
 }

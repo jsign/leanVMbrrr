@@ -1,23 +1,20 @@
-//! leanXMSS over Keccak-256: two layers of XMSS of height 16 over WOTS+C keys. Each leaf of the
-//! top tree signs the root of one bottom tree, whose `2^16` leaves sign messages, so a key signs
-//! at `2^32` leaf indices. A public key is 32 bytes, a signature 2404, and a verification 186
-//! permutations.
+//! leanXMSS over Keccak-256: one XMSS tree of height 32 over WOTS+C keys, as specified in
+//! `doc/lean_xmss`, so a key signs at `2^32` leaf indices. A public key is 32 bytes, a signature
+//! 1556, and a verification 100 permutations.
 //!
-//! The secret key holds the top tree and builds a bottom tree, with the top layer's signature of
-//! its root, the first time it signs in it or prepares it, keeping the
-//! `bottom_trees_cached_max` it used last. It stores one level of each tree and hashes the rest
-//! again for each path.
+//! `key_gen` builds the specification's key, hashing all `2^32` one-time keys.
+//! `ExpandedSecretKey.init_pruned` builds a key over a `LeafRange` only, for testnets and custom
+//! setups: its public key is not the specification's. A key's public parameter is a hash of its
+//! seed and its range.
 //!
-//! Nothing here allocates: the caller owns the key, which holds its trees and its scratch space.
-//! Upstream guards the cache of bottom trees with a mutex. Here a key is used by one thread at a
-//! time, and signing takes it by a mutable pointer.
+//! Nothing here allocates: the caller owns the `ExpandedSecretKey` and the `tree` storage sized by
+//! `tree.storage_nodes(leaves)`.
 //!
 //! Upstream: `crates/lean_xmss/src/lib.rs`, `crates/lean_xmss/src/scheme.rs`.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const stdx = @import("../stdx.zig");
-const keccak = @import("../keccak.zig");
 const assert = stdx.assert;
 
 pub const hash = @import("lean_xmss_hash.zig");
@@ -28,7 +25,6 @@ pub const Digest = hash.Digest;
 pub const PublicParam = hash.PublicParam;
 pub const SecretKey = hash.SecretKey;
 pub const secret_key_bytes = hash.secret_key_bytes;
-pub const OneTimeKey = wots.OneTimeKey;
 const hash_bytes = hash.hash_bytes;
 
 /// How many bytes in a `Message`. Upstream: `MESSAGE_LEN`.
@@ -36,10 +32,26 @@ pub const message_bytes = 32;
 /// The message to be signed.
 pub const Message = [message_bytes]u8;
 
-/// The double layer holds `2^32` one-time keys, and a leaf index names one.
+/// The tree holds `2^32` one-time keys, and a leaf index names one.
 pub const LeafIndex = u32;
 
-/// The randomizer a layer's message digest is computed under. Upstream: `RANDOMIZER_LEN`.
+/// An inclusive range of leaf indices. Upstream: `RangeInclusive<LeafIndex>`.
+pub const LeafRange = struct {
+    first: LeafIndex,
+    last: LeafIndex,
+
+    pub const all: LeafRange = .{ .first = 0, .last = std.math.maxInt(LeafIndex) };
+
+    pub fn valid(range: LeafRange) bool {
+        return range.first <= range.last;
+    }
+
+    pub fn contains(range: LeafRange, leaf_index: LeafIndex) bool {
+        return range.first <= leaf_index and leaf_index <= range.last;
+    }
+};
+
+/// The randomizer a message digest is computed under. Upstream: `RANDOMIZER_LEN`.
 pub const randomizer_bytes = 16;
 pub const Randomizer = [randomizer_bytes]u8;
 
@@ -47,68 +59,43 @@ pub const Randomizer = [randomizer_bytes]u8;
 pub const digit_bits = 2;
 /// `2^w`: one more than the steps of a hash chain. Upstream: `CHAIN_LEN`.
 pub const chain_length = 1 << digit_bits;
-/// The digits of a digest: 128 bits in base `2^w`. Upstream: `DIGITS`.
-pub const digits = 8 * hash_bytes / digit_bits;
-/// The last digits, which the signer grinds to zero, so they have no chain.
-/// Upstream: `ZERO_DIGITS`.
-pub const zero_digits = 6;
-/// `v`: the chains of a one-time key. Upstream: `V`.
-pub const chains = digits - zero_digits;
+/// `v`: the chains of a one-time key, one per digit of the digest. Upstream: `V`.
+pub const chains = 8 * hash_bytes / digit_bits;
 /// `T`: the sum of the `v` digits of every codeword. Above the mean, so verification walks fewer
 /// chain steps. Upstream: `TARGET_SUM`.
-pub const target_sum = 106;
-/// Chain steps one verification walks per layer. Upstream: `CHAIN_HASHES`.
+pub const target_sum = 133;
+/// Chain steps one verification walks. Upstream: `CHAIN_HASHES`.
 pub const chain_hashes = chains * (chain_length - 1) - target_sum;
-/// Randomizers tried per layer signature. Upstream: `MAX_RANDOMIZER_TRIALS`.
+/// Randomizers tried per signature. Upstream: `MAX_RANDOMIZER_TRIALS`.
 pub const randomizer_trials_max: u64 = 1 << 32;
 
-/// The height of each layer's tree. Upstream: `LAYER_HEIGHT`.
-pub const layer_height = 16;
-/// log2 of how many signatures a key signs. Upstream: `LOG_LIFETIME`.
-pub const lifetime_log = 2 * layer_height;
+/// log2 of how many leaf indices a key holds: the tree's height. Upstream: `LOG_LIFETIME`.
+pub const lifetime_log = 32;
 
 /// How many bytes in a `PublicKey`. Upstream: `PUB_KEY_SIZE`.
 pub const public_key_bytes = hash_bytes + hash.public_param_bytes;
 const leaf_index_bytes = @sizeOf(LeafIndex);
-/// One layer's signature: the randomizer, the chain values and the path.
-/// Upstream: `LAYER_SIG_SIZE`.
-pub const layer_signature_bytes = randomizer_bytes + (chains + layer_height) * hash_bytes;
-/// The leaf index, then the bottom layer's signature, then the top one's. Upstream: `SIG_SIZE`.
-pub const signature_bytes = leaf_index_bytes + 2 * layer_signature_bytes;
+/// The leaf index, the randomizer, the chain values, then the path. Upstream: `SIG_SIZE`.
+pub const signature_bytes =
+    leaf_index_bytes + randomizer_bytes + (chains + lifetime_log) * hash_bytes;
 
-/// How many bottom trees a secret key keeps. Upstream: `MAX_CACHED_BOTTOM_TREES`.
-pub const bottom_trees_cached_max = 4;
-/// A cached bottom tree, in bytes: its index, the top layer's signature of its root, and its
-/// stored level. Upstream: `CACHED_BOTTOM_SIZE`.
-const cached_bottom_bytes = @sizeOf(u32) + layer_signature_bytes + tree.cached_tree_bytes;
-/// The most bytes `cache_to_bytes` writes.
-pub const cache_bytes_max = tree.cached_tree_bytes + bottom_trees_cached_max * cached_bottom_bytes;
-
-/// Permutations of one verification: the two message digests, then per layer the chains, the
-/// one-time leaf and the path. Upstream: `VERIFY_PERMUTATIONS`.
-pub const verify_permutations = hash.blocks(randomizer_bytes + message_bytes) +
-    hash.blocks(randomizer_bytes + hash_bytes) +
-    2 * (chain_hashes * hash.blocks(2 * hash_bytes) + hash.blocks(chains * hash_bytes) +
-        layer_height * hash.blocks(2 * hash_bytes));
+/// Permutations of one verification: the message digest, the chains, the one-time leaf and the
+/// path. Upstream: `VERIFY_PERMUTATIONS`.
+pub const verify_permutations = hash.blocks(message_bytes + randomizer_bytes) +
+    chain_hashes * hash.blocks(2 * hash_bytes) + hash.blocks(chains * hash_bytes) +
+    lifetime_log * hash.blocks(2 * hash_bytes);
 
 comptime {
-    assert(chains == 58);
+    assert(chains == 64);
     assert(target_sum < chains * (chain_length - 1));
     assert(public_key_bytes == 32);
-    assert(layer_signature_bytes == 1200);
-    assert(signature_bytes == 2404);
-    assert(verify_permutations == 186);
-    // A leaf index is the two layers' indices side by side.
+    assert(signature_bytes == 1556);
+    assert(verify_permutations == 100);
+    // A leaf index is a leaf of the tree.
     assert(lifetime_log == 8 * leaf_index_bytes);
-    assert(cached_bottom_bytes == 5300);
-    assert(cache_bytes_max == 25296);
     // These structures are their own encodings.
     assert(@sizeOf(PublicKey) == public_key_bytes);
     assert(@alignOf(PublicKey) == 1);
-    assert(@sizeOf(LayerSignature) == layer_signature_bytes);
-    assert(@alignOf(LayerSignature) == 1);
-    assert(@offsetOf(LayerSignature, "chain_values") == randomizer_bytes);
-    assert(@offsetOf(LayerSignature, "path") == randomizer_bytes + chains * hash_bytes);
 }
 
 /// A leanXMSS public key: a Merkle root and a public parameter. Upstream: `LeanXmssPublicKey`.
@@ -146,279 +133,189 @@ pub const PublicKey = extern struct {
     }
 };
 
-/// One layer's signature. Its bytes in memory are its encoding. Upstream: `LayerSignature`.
-pub const LayerSignature = extern struct {
-    randomizer: Randomizer,
-    chain_values: [chains]Digest,
-    path: [layer_height]Digest,
-
-    fn to_bytes(signature: *const LayerSignature) *const [layer_signature_bytes]u8 {
-        return std.mem.asBytes(signature);
-    }
-
-    fn from_bytes(bytes: *const [layer_signature_bytes]u8) *const LayerSignature {
-        return std.mem.bytesAsValue(LayerSignature, bytes);
-    }
-};
-
 /// A leanXMSS signature, at one leaf index. Upstream: `LeanXmssSignature`.
 pub const Signature = struct {
     leaf_index: LeafIndex,
-    bottom: LayerSignature,
-    top: LayerSignature,
+    randomizer: Randomizer,
+    chain_values: [chains]Digest,
+    path: [lifetime_log]Digest,
 
     pub fn to_bytes(signature: *const Signature, target: *[signature_bytes]u8) void {
         std.mem.writeInt(LeafIndex, target[0..leaf_index_bytes], signature.leaf_index, .little);
-        const layers = target[leaf_index_bytes..];
-        assert(layers.len == 2 * layer_signature_bytes);
-        layers[0..layer_signature_bytes].* = signature.bottom.to_bytes().*;
-        layers[layer_signature_bytes..].* = signature.top.to_bytes().*;
+        var at: u32 = leaf_index_bytes;
+        target[at..][0..randomizer_bytes].* = signature.randomizer;
+        at += randomizer_bytes;
+        const chains_len = chains * hash_bytes;
+        @memcpy(target[at..][0..chains_len], std.mem.sliceAsBytes(&signature.chain_values));
+        at += chains_len;
+        const path_len = lifetime_log * hash_bytes;
+        @memcpy(target[at..][0..path_len], std.mem.sliceAsBytes(&signature.path));
+        at += path_len;
+        assert(at == signature_bytes);
         assert(std.mem.readInt(LeafIndex, target[0..4], .little) == signature.leaf_index);
     }
 
     /// Every string of `signature_bytes` bytes decodes, and encodes back to itself.
     pub fn from_bytes(target: *Signature, bytes: *const [signature_bytes]u8) void {
-        const layers = bytes[leaf_index_bytes..];
-        assert(layers.len == 2 * layer_signature_bytes);
-        target.* = .{
-            .leaf_index = std.mem.readInt(LeafIndex, bytes[0..leaf_index_bytes], .little),
-            .bottom = LayerSignature.from_bytes(layers[0..layer_signature_bytes]).*,
-            .top = LayerSignature.from_bytes(layers[layer_signature_bytes..]).*,
-        };
-        assert(target.top.path[layer_height - 1][hash_bytes - 1] == bytes[signature_bytes - 1]);
+        target.leaf_index = std.mem.readInt(LeafIndex, bytes[0..leaf_index_bytes], .little);
+        var at: u32 = leaf_index_bytes;
+        target.randomizer = bytes[at..][0..randomizer_bytes].*;
+        at += randomizer_bytes;
+        const chains_len = chains * hash_bytes;
+        @memcpy(std.mem.sliceAsBytes(&target.chain_values), bytes[at..][0..chains_len]);
+        at += chains_len;
+        const path_len = lifetime_log * hash_bytes;
+        @memcpy(std.mem.sliceAsBytes(&target.path), bytes[at..][0..path_len]);
+        at += path_len;
+        assert(at == signature_bytes);
+        assert(target.path[lifetime_log - 1][hash_bytes - 1] == bytes[signature_bytes - 1]);
     }
 
     pub fn equal(a: *const Signature, b: *const Signature) bool {
         if (a.leaf_index != b.leaf_index) return false;
-        if (!std.mem.eql(u8, a.bottom.to_bytes(), b.bottom.to_bytes())) return false;
-        return std.mem.eql(u8, a.top.to_bytes(), b.top.to_bytes());
+        if (!std.mem.eql(u8, &a.randomizer, &b.randomizer)) return false;
+        const a_chains = std.mem.sliceAsBytes(&a.chain_values);
+        if (!std.mem.eql(u8, a_chains, std.mem.sliceAsBytes(&b.chain_values))) return false;
+        return std.mem.eql(u8, std.mem.sliceAsBytes(&a.path), std.mem.sliceAsBytes(&b.path));
     }
 };
 
-/// A bottom tree, with the top layer's signature of its root. Upstream: `BottomTree`.
-const BottomTree = struct {
-    tree: tree.LayerTree,
-    top_signature: LayerSignature,
-};
-
-/// A `SecretKey` with the trees that make signing fast. Upstream: `LeanXmssExpandedSecretKey`.
+/// A `SecretKey` with its upper tree cached in caller-owned storage.
+/// Upstream: `LeanXmssExpandedSecretKey`.
 pub const ExpandedSecretKey = struct {
     key_seed: SecretKey,
     public_key: PublicKey,
-    top: tree.LayerTree,
-    /// The bottom trees the key used last, the least recently used first.
-    bottoms: [bottom_trees_cached_max]BottomTree,
-    bottoms_count: u32,
-    /// Where the levels of a tree are hashed.
-    scratch: tree.Scratch,
+    tree: tree.Tree,
 
-    /// Takes the seed and the top tree, which the caller has put in `secret_key.top`.
-    /// Upstream: `LeanXmssExpandedSecretKey::new`.
-    fn init(secret_key: *ExpandedSecretKey, key_seed: *const SecretKey) void {
-        assert(secret_key.top.place.layer == 1);
-        assert(secret_key.top.place.index == 0);
-        const public_parameter = hash.public_param(&hash.scheme_seed(key_seed));
-        secret_key.key_seed = key_seed.*;
-        secret_key.public_key = .{
-            .merkle_root = secret_key.top.root(&public_parameter, &secret_key.scratch),
+    /// Builds a key over `leaves` into `storage` (`storage.len >= tree.storage_nodes(leaves).?`).
+    /// Upstream: `LeanXmssExpandedSecretKey::pruned`.
+    pub fn init_pruned(
+        target: *ExpandedSecretKey,
+        key_seed: *const SecretKey,
+        leaves: LeafRange,
+        storage: []Digest,
+    ) error{RangeInvalid}!void {
+        if (!leaves.valid()) return error.RangeInvalid;
+        const seed = hash.scheme_seed(key_seed);
+        const public_parameter = hash.public_param(&seed, leaves);
+        target.key_seed = key_seed.*;
+        target.tree.build(&public_parameter, &seed, leaves, storage);
+        target.public_key = .{
+            .merkle_root = target.tree.root(),
             .public_param = public_parameter,
         };
-        secret_key.bottoms_count = 0;
+        assert(target.tree.leaves.valid());
     }
 
-    /// Loads a key from its seed, its public key and the bytes of `cache_to_bytes`. An error if
-    /// the length is wrong or the bytes do not match the key, and `target` is then undefined.
-    ///
-    /// Each tree's stored level is checked: the top tree's must hash to the public key's root,
-    /// and each bottom tree's to a root its top-layer signature signs under the public key. The
-    /// levels below are hashed from the seed, so a loaded key signs as a built one.
-    ///
-    /// As upstream, the bytes may hold more bottom trees than the key keeps, and the same tree
-    /// twice: they are cached in order, as if each had just been used.
+    /// Builds the specification's key over all `2^32` leaves.
+    pub fn init_full(
+        target: *ExpandedSecretKey,
+        key_seed: *const SecretKey,
+        storage: []Digest,
+    ) void {
+        target.init_pruned(key_seed, LeafRange.all, storage) catch unreachable;
+        assert(target.tree.leaves.first == 0);
+        assert(target.tree.leaves.last == std.math.maxInt(LeafIndex));
+    }
+
+    fn init_from_cached(
+        target: *ExpandedSecretKey,
+        key_seed: *const SecretKey,
+        public_key: *const PublicKey,
+        leaves: LeafRange,
+        cached_bytes: []const u8,
+        storage: []Digest,
+    ) error{CacheInvalid}!void {
+        if (!leaves.valid()) return error.CacheInvalid;
+        const seed = hash.scheme_seed(key_seed);
+        const public_parameter = hash.public_param(&seed, leaves);
+        // The public parameter first: another seed or range is refused before the level hashes.
+        if (!std.mem.eql(u8, &public_key.public_param, &public_parameter)) {
+            return error.CacheInvalid;
+        }
+        try target.tree.load(&public_parameter, &seed, leaves, cached_bytes, storage);
+        target.key_seed = key_seed.*;
+        target.public_key = .{
+            .merkle_root = target.tree.root(),
+            .public_param = public_parameter,
+        };
+        assert(std.mem.eql(u8, &target.public_key.public_param, &public_parameter));
+    }
+
+    /// Loads a key from its seed, its public key and `cache_to_bytes`, into caller-owned
+    /// `storage` (`storage.len >= tree.cache_storage_nodes(bytes).?`).
+    /// Upstream: `LeanXmssExpandedSecretKey::from_cache_bytes`.
     pub fn from_cache_bytes(
         target: *ExpandedSecretKey,
         key_seed: *const SecretKey,
         public_key: *const PublicKey,
         bytes: []const u8,
+        storage: []Digest,
     ) error{CacheInvalid}!void {
-        if (bytes.len < tree.cached_tree_bytes) return error.CacheInvalid;
-        const bottoms = bytes[tree.cached_tree_bytes..];
-        if (bottoms.len % cached_bottom_bytes != 0) return error.CacheInvalid;
-
-        target.top.from_bytes(.{ .layer = 1, .index = 0 }, bytes[0..tree.cached_tree_bytes]);
-        target.init(key_seed);
+        if (bytes.len < 8) return error.CacheInvalid;
+        const leaves: LeafRange = .{
+            .first = std.mem.readInt(u32, bytes[0..4], .little),
+            .last = std.mem.readInt(u32, bytes[4..8], .little),
+        };
+        try init_from_cached(target, key_seed, public_key, leaves, bytes[8..], storage);
         if (!target.public_key.equal(public_key)) return error.CacheInvalid;
-
-        const bottoms_count = bottoms.len / cached_bottom_bytes;
-        for (0..bottoms_count) |i| {
-            const bottom = bottoms[i * cached_bottom_bytes ..][0..cached_bottom_bytes];
-            try target.cache_bottom(bottom);
-        }
-        assert(target.bottoms_count <= bottoms_count);
-        assert(target.bottoms_count <= bottom_trees_cached_max);
+        assert(target.tree.leaves.contains(leaves.first));
     }
 
-    /// Checks one bottom tree of a cache against the public key, and caches it.
-    fn cache_bottom(
-        secret_key: *ExpandedSecretKey,
-        bytes: *const [cached_bottom_bytes]u8,
-    ) error{CacheInvalid}!void {
-        const index = std.mem.readInt(u32, bytes[0..4], .little);
-        const top_signature = LayerSignature.from_bytes(bytes[4..][0..layer_signature_bytes]);
-        const nodes = bytes[4 + layer_signature_bytes ..];
-        assert(nodes.len == tree.cached_tree_bytes);
-        if (index >> layer_height != 0) return error.CacheInvalid;
-
-        const public_key = &secret_key.public_key;
-        const place: tree.Place = .{ .layer = 0, .index = index };
-        const bottom_root = tree.stored_root(
-            &public_key.public_param,
-            place,
-            std.mem.bytesAsValue([tree.cached_nodes]Digest, nodes),
-            &secret_key.scratch,
-        );
-        const top_key: OneTimeKey = .{ .layer = 1, .index = index };
-        const root = layer_root(
-            &public_key.public_param,
-            top_key,
-            &bottom_root,
-            top_signature,
-            null,
-        ) orelse return error.CacheInvalid;
-        if (!std.mem.eql(u8, &root, &public_key.merkle_root)) return error.CacheInvalid;
-
-        // A tree that is already cached stays, and counts as used.
-        if (secret_key.use_cached(index) != null) return;
-        if (secret_key.bottoms_count == bottom_trees_cached_max) secret_key.evict();
-        const cached = &secret_key.bottoms[secret_key.bottoms_count];
-        cached.tree.from_bytes(place, nodes);
-        cached.top_signature = top_signature.*;
-        secret_key.bottoms_count += 1;
+    /// How many bytes `cache_to_bytes` writes for this key.
+    pub fn cache_bytes(secret_key: *const ExpandedSecretKey) u64 {
+        const nodes = secret_key.tree.cached();
+        assert(nodes.len >= 1);
+        assert(nodes.len <= tree.cached_nodes_max);
+        return 8 + @as(u64, nodes.len) * hash_bytes;
     }
 
-    /// The cached trees, which hold no secret: the top tree's stored level, then each bottom
-    /// tree's index, top-layer signature and stored level, the least recently used first.
-    /// Returns the bytes written. Upstream: `cache_to_bytes`.
-    pub fn cache_to_bytes(
-        secret_key: *const ExpandedSecretKey,
-        target: *[cache_bytes_max]u8,
-    ) []const u8 {
-        assert(secret_key.bottoms_count <= bottom_trees_cached_max);
-        target[0..tree.cached_tree_bytes].* = std.mem.asBytes(&secret_key.top.nodes).*;
-        var offset: u32 = tree.cached_tree_bytes;
-        for (secret_key.bottoms[0..secret_key.bottoms_count]) |*bottom| {
-            const bytes = target[offset..][0..cached_bottom_bytes];
-            std.mem.writeInt(u32, bytes[0..4], bottom.tree.place.index, .little);
-            bytes[4..][0..layer_signature_bytes].* = bottom.top_signature.to_bytes().*;
-            bytes[4 + layer_signature_bytes ..].* = std.mem.asBytes(&bottom.tree.nodes).*;
-            offset += cached_bottom_bytes;
-        }
-        assert(offset == tree.cached_tree_bytes + secret_key.bottoms_count * cached_bottom_bytes);
-        return target[0..offset];
+    /// Encodes the range and the stored level at `cached_level`. Holds no secret.
+    /// Upstream: `LeanXmssExpandedSecretKey::cache_to_bytes`.
+    pub fn cache_to_bytes(secret_key: *const ExpandedSecretKey, target: []u8) []const u8 {
+        const total = secret_key.cache_bytes();
+        assert(target.len >= total);
+        std.mem.writeInt(u32, target[0..4], secret_key.tree.leaves.first, .little);
+        std.mem.writeInt(u32, target[4..8], secret_key.tree.leaves.last, .little);
+        const nodes = std.mem.sliceAsBytes(secret_key.tree.cached());
+        @memcpy(target[8..][0..nodes.len], nodes);
+        return target[0..@intCast(total)];
     }
 
-    /// Makes signing at `leaf_index` faster later, by building and caching its bottom tree now.
-    /// Upstream: `prepare`.
-    pub fn prepare(secret_key: *ExpandedSecretKey, leaf_index: LeafIndex) void {
-        const bottom = secret_key.bottom_tree(leaf_index);
-        assert(bottom.tree.place.index == leaf_index >> layer_height);
-        assert(secret_key.bottoms_count >= 1);
-    }
-
-    /// The bottom tree `leaf_index` is in, with the top layer's signature of its root: the
-    /// cached one, or built and cached. Upstream: `bottom_tree` and `cache`.
-    fn bottom_tree(secret_key: *ExpandedSecretKey, leaf_index: LeafIndex) *const BottomTree {
-        const top_key = OneTimeKey.top(leaf_index);
-        if (secret_key.use_cached(top_key.index)) |cached| return cached;
-
-        const public_parameter = &secret_key.public_key.public_param;
-        const seed = hash.scheme_seed(&secret_key.key_seed);
-        const scratch = &secret_key.scratch;
-        if (secret_key.bottoms_count == bottom_trees_cached_max) secret_key.evict();
-        const bottom = &secret_key.bottoms[secret_key.bottoms_count];
-        const place: tree.Place = .{ .layer = 0, .index = top_key.index };
-        bottom.tree.build(public_parameter, &seed, place, scratch);
-        const bottom_root = bottom.tree.root(public_parameter, scratch);
-        wots.wots_sign(public_parameter, &seed, top_key, &bottom_root, &bottom.top_signature);
-        const top_root = secret_key.top.path(
-            public_parameter,
-            &seed,
-            top_key.index,
-            scratch,
-            &bottom.top_signature.path,
-        );
-        // The public key's root is the top tree's, whatever the seed gives below its stored level.
-        assert(std.mem.eql(u8, &top_root, &secret_key.public_key.merkle_root));
-        secret_key.bottoms_count += 1;
-        assert(secret_key.bottoms_count <= bottom_trees_cached_max);
-        return bottom;
-    }
-
-    /// Bottom tree `index` if cached, moved to the most recently used end.
-    /// Upstream: `use_cached`.
-    fn use_cached(secret_key: *ExpandedSecretKey, index: u32) ?*const BottomTree {
-        assert(index < 1 << layer_height);
-        assert(secret_key.bottoms_count <= bottom_trees_cached_max);
-        const cached = secret_key.bottoms[0..secret_key.bottoms_count];
-        for (cached, 0..) |*bottom, at| {
-            if (bottom.tree.place.index != index) continue;
-            std.mem.rotate(BottomTree, cached[at..], 1);
-            const last = &cached[cached.len - 1];
-            assert(last.tree.place.index == index);
-            return last;
-        }
-        return null;
-    }
-
-    /// Drops the least recently used bottom tree of a full cache.
-    fn evict(secret_key: *ExpandedSecretKey) void {
-        assert(secret_key.bottoms_count == bottom_trees_cached_max);
-        const second = secret_key.bottoms[1].tree.place.index;
-        std.mem.rotate(BottomTree, &secret_key.bottoms, 1);
-        secret_key.bottoms_count -= 1;
-        assert(secret_key.bottoms[0].tree.place.index == second);
+    /// The leaf indices this key signs at. Upstream: `LeanXmssExpandedSecretKey::leaf_indices`.
+    pub fn leaf_indices(secret_key: *const ExpandedSecretKey) LeafRange {
+        assert(secret_key.tree.leaves.valid());
+        assert(secret_key.tree.cached().len >= 1);
+        return secret_key.tree.leaves;
     }
 };
 
-/// Hashes the top tree of the key of `key_seed` into `secret_key`, whose `public_key` is then
-/// the public key. Upstream: `key_gen`.
-pub fn key_gen(key_seed: *const SecretKey, secret_key: *ExpandedSecretKey) void {
-    const seed = hash.scheme_seed(key_seed);
-    const public_parameter = hash.public_param(&seed);
-    const top: tree.Place = .{ .layer = 1, .index = 0 };
-    secret_key.top.build(&public_parameter, &seed, top, &secret_key.scratch);
-    secret_key.init(key_seed);
-    assert(secret_key.bottoms_count == 0);
-    assert(std.mem.eql(u8, &secret_key.public_key.public_param, &public_parameter));
+/// Hashes all `2^32` one-time keys into `secret_key` (`storage` sized by
+/// `tree.storage_nodes(LeafRange.all).?`). Upstream: `key_gen`.
+pub fn key_gen(
+    key_seed: *const SecretKey,
+    secret_key: *ExpandedSecretKey,
+    storage: []Digest,
+) void {
+    secret_key.init_full(key_seed, storage);
+    assert(secret_key.leaf_indices().first == 0);
+    assert(secret_key.leaf_indices().last == std.math.maxInt(LeafIndex));
 }
 
 /// Signs `message` at `leaf_index`. Never use the same key and leaf index to sign two different
-/// messages. Signing is deterministic. The first signature in a bottom tree builds that tree.
-///
-/// Panics when none of a layer's `2^32` randomizer trials gives a codeword, with probability
-/// below `2^-2954`: impossible in practice. Upstream: `sign`.
+/// messages. Signing is deterministic. Upstream: `sign`.
 pub fn sign(
-    secret_key: *ExpandedSecretKey,
+    secret_key: *const ExpandedSecretKey,
     message: *const Message,
     leaf_index: LeafIndex,
     signature: *Signature,
 ) void {
-    const bottom = secret_key.bottom_tree(leaf_index);
-    assert(bottom.tree.place.index == leaf_index >> layer_height);
+    assert(secret_key.tree.leaves.contains(leaf_index));
     const public_parameter = &secret_key.public_key.public_param;
     const seed = hash.scheme_seed(&secret_key.key_seed);
-    const bottom_key = OneTimeKey.bottom(leaf_index);
-
     signature.leaf_index = leaf_index;
-    signature.top = bottom.top_signature;
-    wots.wots_sign(public_parameter, &seed, bottom_key, message, &signature.bottom);
-    _ = bottom.tree.path(
-        public_parameter,
-        &seed,
-        leaf_index,
-        &secret_key.scratch,
-        &signature.bottom.path,
-    );
+    wots.wots_sign(public_parameter, &seed, leaf_index, message, signature);
+    secret_key.tree.path(public_parameter, &seed, leaf_index, &signature.path);
     assert(signature.leaf_index == leaf_index);
 }
 
@@ -429,467 +326,491 @@ pub fn verify(
     signature: *const Signature,
 ) bool {
     const public_parameter = &public_key.public_param;
-    const bottom_key = OneTimeKey.bottom(signature.leaf_index);
-    const top_key = OneTimeKey.top(signature.leaf_index);
-    assert(bottom_key.index == signature.leaf_index);
-    assert(top_key.index == signature.leaf_index >> layer_height);
-
-    const bottom_root = layer_root(
+    const e = signature.leaf_index;
+    var current = wots.wots_leaf(
         public_parameter,
-        bottom_key,
+        e,
         message,
-        &signature.bottom,
-        null,
+        signature.randomizer,
+        &signature.chain_values,
     ) orelse return false;
-    const root = layer_root(
-        public_parameter,
-        top_key,
-        &bottom_root,
-        &signature.top,
-        null,
-    ) orelse return false;
-    return std.mem.eql(u8, &root, &public_key.merkle_root);
-}
 
-/// What a layer's signature opens on the way to its root: its codeword, and the two children of
-/// each node on its path, from the leaf up. Upstream's `layer_root` returns the first and shows
-/// the second to a closure.
-pub const LayerOpening = struct {
-    codeword: [chains]u8,
-    children: [layer_height][2]Digest,
-};
-
-/// The root a layer's signature by `key` reaches, or null if its digest is not a codeword.
-/// `opening`, if given, takes what the signature opens on the way. Upstream: `layer_root`, over
-/// `keccak256::path_fold`.
-pub fn layer_root(
-    public_parameter: *const PublicParam,
-    key: OneTimeKey,
-    message: []const u8,
-    signature: *const LayerSignature,
-    opening: ?*LayerOpening,
-) ?Digest {
-    // A layer signs the message at the bottom and the bottom tree's root at the top, but a
-    // message of any length has a digest, as upstream's does.
-    assert(key.layer <= 1);
-    var codeword: [chains]u8 = undefined;
-    const leaf = wots.wots_leaf(public_parameter, key, message, signature, &codeword) orelse {
-        return null;
-    };
-    if (opening) |opened| opened.codeword = codeword;
-
-    var current = leaf;
     for (&signature.path, 0..) |*sibling, level_below| {
-        // Bit `level_below` of the index says whether the node is the right child.
-        const right = (key.index >> @intCast(level_below)) & 1 == 1;
+        const right = (e >> @intCast(level_below)) & 1 == 1;
         const pair: [2]Digest = if (right) .{ sibling.*, current } else .{ current, sibling.* };
-        if (opening) |opened| opened.children[level_below] = pair;
-        const position: tree.NodePosition = .{
-            .layer = key.layer,
-            .level = @intCast(level_below + 1),
-            .index = @intCast(@as(u64, key.index) >> @intCast(level_below + 1)),
-        };
+        const level: u32 = @intCast(level_below + 1);
+        const position: tree.NodePosition = .{ .level = level, .index = tree.above(e, level) };
         current = tree.node(public_parameter, position, &pair);
     }
-    return current;
+    return std.mem.eql(u8, &current, &public_key.merkle_root);
 }
 
 const testing = std.testing;
 const vectors = @import("../testing/vectors.zig");
-const yaml = @import("../testing/yaml_subset.zig");
 
-/// How many EthLib cases each handler has: 58 in all.
-const ethlib_cases = struct {
-    const key_gen = 4;
-    const sign = 6;
-    const signature_index = 8;
-    const verify = 40;
-};
-
-comptime {
-    assert(ethlib_cases.key_gen + ethlib_cases.sign == 10);
-    assert(ethlib_cases.signature_index + ethlib_cases.verify + 10 == 58);
-}
-
-/// A tree is `2^16` one-time keys, which a Debug build hashes too slowly to do in every test run.
-const trees_in_tests = builtin.mode != .debug;
-
-/// Upstream: `test_message` in `crates/lean_xmss/tests/lean_xmss/scheme.rs`.
 fn test_message() Message {
     var message: Message = undefined;
-    for (&message, 0..) |*byte, i| byte.* = @intCast(i * 3 + 7);
+    for (&message, 0..) |*byte, i| byte.* = @truncate(i * 3 + 7);
     assert(message[0] == 7);
     assert(message[message_bytes - 1] == 100);
     return message;
 }
 
-/// The bottom tree indices a cache holds, the least recently used first.
-fn test_cached(secret_key: *const ExpandedSecretKey, target: *[4]u32) []const u32 {
-    assert(secret_key.bottoms_count <= bottom_trees_cached_max);
-    var cache: [cache_bytes_max]u8 = undefined;
-    const bytes = secret_key.cache_to_bytes(&cache);
-    const bottoms = bytes[tree.cached_tree_bytes..];
-    assert(bottoms.len == secret_key.bottoms_count * cached_bottom_bytes);
-    for (target[0..secret_key.bottoms_count], 0..) |*index, i| {
-        index.* = std.mem.readInt(u32, bottoms[i * cached_bottom_bytes ..][0..4], .little);
-    }
-    return target[0..secret_key.bottoms_count];
-}
-
-test "xmss: ethlib key_gen" {
-    const gpa = testing.allocator;
-    const secret_key = try gpa.create(ExpandedSecretKey);
-    defer gpa.destroy(secret_key);
-
-    var cases: yaml.Cases = undefined;
-    try cases.open(gpa, "upstream/lean_xmss/ethlib/key_gen");
-    defer cases.close();
-    var count: u32 = 0;
-    var skipped: u32 = 0;
-    while (try cases.next()) |named| : (count += 1) {
-        errdefer std.debug.print("case {s}\n", .{named.name});
-        var seed_buffer: [secret_key_bytes + 16]u8 = undefined;
-        const seed = try named.case.bytes("seed", &seed_buffer);
-        if (seed.len != secret_key_bytes) {
-            // A seed of any other length is rejected.
-            try testing.expect(named.case.output == .null);
-        } else if (!trees_in_tests) {
-            skipped += 1;
-        } else {
-            key_gen(seed[0..secret_key_bytes], secret_key);
-            try named.case.output.expect_bytes(&secret_key.public_key.to_bytes());
-        }
-    }
-    try testing.expectEqual(ethlib_cases.key_gen, count);
-    if (skipped > 0) return error.SkipZigTest;
-}
-
-test "xmss: ethlib sign" {
-    const gpa = testing.allocator;
-    const secret_key = try gpa.create(ExpandedSecretKey);
-    defer gpa.destroy(secret_key);
-    // A key is generated once per seed: generation builds the whole top tree.
-    var secret_key_seed: ?SecretKey = null;
-
-    var cases: yaml.Cases = undefined;
-    try cases.open(gpa, "upstream/lean_xmss/ethlib/sign");
-    defer cases.close();
-    var count: u32 = 0;
-    var skipped: u32 = 0;
-    while (try cases.next()) |named| : (count += 1) {
-        errdefer std.debug.print("case {s}\n", .{named.name});
-        var seed_buffer: [secret_key_bytes + 16]u8 = undefined;
-        var message_buffer: [message_bytes + 16]u8 = undefined;
-        const seed = try named.case.bytes("seed", &seed_buffer);
-        const message = try named.case.bytes("message", &message_buffer);
-        const leaf_index = std.math.cast(LeafIndex, try named.case.integer("leaf_index")) orelse {
-            return error.LeafIndexTooLarge;
-        };
-        if (seed.len != secret_key_bytes or message.len != message_bytes) {
-            try testing.expect(named.case.output == .null);
-            continue;
-        }
-        if (!trees_in_tests) {
-            skipped += 1;
-            continue;
-        }
-        if (secret_key_seed == null or !std.mem.eql(u8, &secret_key_seed.?, seed)) {
-            key_gen(seed[0..secret_key_bytes], secret_key);
-            secret_key_seed = seed[0..secret_key_bytes].*;
-        }
-        var signature: Signature = undefined;
-        sign(secret_key, message[0..message_bytes], leaf_index, &signature);
-        var signature_encoded: [signature_bytes]u8 = undefined;
-        signature.to_bytes(&signature_encoded);
-        try named.case.output.expect_bytes(&signature_encoded);
-    }
-    try testing.expectEqual(ethlib_cases.sign, count);
-    if (skipped > 0) return error.SkipZigTest;
-}
-
-test "xmss: ethlib signature_index" {
-    var cases: yaml.Cases = undefined;
-    try cases.open(testing.allocator, "upstream/lean_xmss/ethlib/signature_index");
-    defer cases.close();
-    var count: u32 = 0;
-    while (try cases.next()) |named| : (count += 1) {
-        errdefer std.debug.print("case {s}\n", .{named.name});
-        var signature_buffer: [signature_bytes + 16]u8 = undefined;
-        const signature_encoded = try named.case.bytes("signature", &signature_buffer);
-        if (signature_encoded.len != signature_bytes) {
-            try testing.expect(named.case.output == .null);
-            continue;
-        }
-        var signature: Signature = undefined;
-        signature.from_bytes(signature_encoded[0..signature_bytes]);
-        try testing.expect(named.case.output == .integer);
-        try testing.expectEqual(named.case.output.integer, signature.leaf_index);
-    }
-    try testing.expectEqual(ethlib_cases.signature_index, count);
-}
-
-test "xmss: ethlib verify" {
-    var cases: yaml.Cases = undefined;
-    try cases.open(testing.allocator, "upstream/lean_xmss/ethlib/verify");
-    defer cases.close();
-    var count: u32 = 0;
-    var accepted: u32 = 0;
-    while (try cases.next()) |named| : (count += 1) {
-        errdefer std.debug.print("case {s}\n", .{named.name});
-        var public_key_buffer: [public_key_bytes + 16]u8 = undefined;
-        var message_buffer: [message_bytes + 16]u8 = undefined;
-        var signature_buffer: [signature_bytes + 16]u8 = undefined;
-        const public_key_encoded = try named.case.bytes("public_key", &public_key_buffer);
-        const message = try named.case.bytes("message", &message_buffer);
-        const signature_encoded = try named.case.bytes("signature", &signature_buffer);
-        if (public_key_encoded.len != public_key_bytes or message.len != message_bytes or
-            signature_encoded.len != signature_bytes)
-        {
-            try testing.expect(named.case.output == .null);
-            continue;
-        }
-        const public_key = PublicKey.from_bytes(public_key_encoded[0..public_key_bytes]);
-        var signature: Signature = undefined;
-        signature.from_bytes(signature_encoded[0..signature_bytes]);
-        const valid = verify(&public_key, message[0..message_bytes], &signature);
-        try testing.expect(named.case.output == .boolean);
-        try testing.expectEqual(named.case.output.boolean, valid);
-        accepted += @intFromBool(valid);
-
-        // Every signature and key encodes back to the bytes it came from.
-        var signature_again: [signature_bytes]u8 = undefined;
-        signature.to_bytes(&signature_again);
-        try testing.expectEqualSlices(u8, signature_encoded, &signature_again);
-        try testing.expectEqualSlices(u8, public_key_encoded, &public_key.to_bytes());
-    }
-    try testing.expectEqual(ethlib_cases.verify, count);
-    // The four cases named `valid`.
-    try testing.expectEqual(4, accepted);
-}
-
-// Upstream: `crates/lean_xmss/tests/lean_xmss/scheme.rs:75`, `known_answer`. It pins a full
-// key's public key and one signature's bytes, so that a change to the seed derivation, the
-// addresses, the hash inputs or the serialization cannot pass unnoticed.
-test "xmss: known answer" {
-    if (!trees_in_tests) return error.SkipZigTest;
-    const gpa = testing.allocator;
-    const secret_key = try gpa.create(ExpandedSecretKey);
-    defer gpa.destroy(secret_key);
-
+fn known_answer_values(gpa: std.mem.Allocator) !struct {
+    seed: SecretKey,
+    message: Message,
+    public_key: PublicKey,
+    signature: Signature,
+} {
+    const raw = try vectors.read(gpa, "upstream/lean_xmss/known_answer.hex");
+    defer gpa.free(raw);
+    var lines = std.mem.tokenizeScalar(u8, std.mem.trimEnd(u8, raw, "\r\n"), '\n');
+    const pk_hex = lines.next().?;
+    const sig_hex = lines.next().?;
+    assert(lines.next() == null);
+    var pk_bytes: [public_key_bytes]u8 = undefined;
+    _ = try vectors.hex_decode(&pk_bytes, pk_hex);
+    var sig_bytes: [signature_bytes]u8 = undefined;
+    _ = try vectors.hex_decode(&sig_bytes, sig_hex);
+    var signature: Signature = undefined;
+    signature.from_bytes(&sig_bytes);
+    try testing.expectEqual(0xA5C3_7E19, signature.leaf_index);
     var seed: SecretKey = undefined;
     for (&seed, 0..) |*byte, i| byte.* = @truncate(i * 37 + 11);
     var message: Message = undefined;
     for (&message, 0..) |*byte, i| byte.* = @truncate(i * 7 + 3);
-    key_gen(&seed, secret_key);
-    var signature: Signature = undefined;
-    sign(secret_key, &message, 0xA5C3_7E19, &signature);
-
-    var expected: [32]u8 = undefined;
-    _ = try vectors.hex_decode(
-        &expected,
-        "4066673001949b6ff8b9299fd4ea17d28787ad501aafe4b64e2488107b5e3ec3",
-    );
-    try testing.expectEqualSlices(u8, &expected, &secret_key.public_key.to_bytes());
-
-    var signature_encoded: [signature_bytes]u8 = undefined;
-    signature.to_bytes(&signature_encoded);
-    _ = try vectors.hex_decode(
-        &expected,
-        "f10d62beec95e64e1477028252c2c8683695eab9d8787ad8fa722f47b5fd5234",
-    );
-    try testing.expectEqualSlices(u8, &expected, &keccak.keccak256(&signature_encoded).bytes);
-    try testing.expect(verify(&secret_key.public_key, &message, &signature));
+    return .{
+        .seed = seed,
+        .message = message,
+        .public_key = PublicKey.from_bytes(&pk_bytes),
+        .signature = signature,
+    };
 }
 
-// Upstream: `crates/lean_xmss/tests/lean_xmss/scheme.rs:14`, `full_key_signs_and_verifies`,
-// which prepares the two bottom trees on two threads. A key here is used by one thread.
-test "xmss: a full key signs and verifies" {
-    if (!trees_in_tests) return error.SkipZigTest;
-    const gpa = testing.allocator;
-    const secret_key = try gpa.create(ExpandedSecretKey);
-    defer gpa.destroy(secret_key);
+fn pruned_init(
+    gpa: std.mem.Allocator,
+    key_seed: *const SecretKey,
+    leaves: LeafRange,
+) !struct { key: *ExpandedSecretKey, storage: []Digest } {
+    assert(leaves.valid());
+    const storage = try gpa.alloc(Digest, tree.storage_nodes(leaves).?);
+    errdefer gpa.free(storage);
+    const key = try gpa.create(ExpandedSecretKey);
+    try key.init_pruned(key_seed, leaves, storage);
+    return .{ .key = key, .storage = storage };
+}
 
-    const seed: SecretKey = @splat(1);
-    key_gen(&seed, secret_key);
-    const public_key = secret_key.public_key;
+fn pruned_deinit(gpa: std.mem.Allocator, key: *ExpandedSecretKey, storage: []Digest) void {
+    assert(storage.len >= tree.storage_nodes(key.leaf_indices()).?);
+    gpa.free(storage);
+    gpa.destroy(key);
+}
+
+fn root_of_any_sum(
+    public_parameter: *const PublicParam,
+    message: *const Message,
+    signature: *const Signature,
+) struct { digits: [chains]u8, root: Digest } {
+    const e = signature.leaf_index;
+    const digest = wots.message_digest(public_parameter, e, signature.randomizer, message);
+    const x = wots.digits(&digest);
+    var ends: [chains]Digest = undefined;
+    for (&ends, &signature.chain_values, x, 0..) |*end, value, digit, i| {
+        const walk: wots.ChainWalk = .{
+            .chain = @intCast(i),
+            .start = digit,
+            .steps = chain_length - 1 - digit,
+        };
+        end.* = wots.chain(public_parameter, e, walk, value);
+    }
+    var current = wots.wots_leaf_hash(public_parameter, e, &ends);
+    for (&signature.path, 0..) |*sibling, level_below| {
+        const right = (e >> @intCast(level_below)) & 1 == 1;
+        const pair: [2]Digest = if (right) .{ sibling.*, current } else .{ current, sibling.* };
+        const level: u32 = @intCast(level_below + 1);
+        const at: tree.NodePosition = .{ .level = level, .index = tree.above(e, level) };
+        current = tree.node(public_parameter, at, &pair);
+    }
+    return .{ .digits = x, .root = current };
+}
+
+fn randomizer_of_sum(
+    public_parameter: *const PublicParam,
+    e: LeafIndex,
+    message: *const Message,
+    target: u32,
+) struct { randomizer: Randomizer, digits: [chains]u8 } {
+    assert(target <= chains * (chain_length - 1));
+    var trial: u128 = 0;
+    while (trial < 1 << 28) : (trial += 1) {
+        var r: Randomizer = undefined;
+        std.mem.writeInt(u128, &r, trial, .little);
+        const d = wots.digits(&wots.message_digest(public_parameter, e, r, message));
+        var sum: u32 = 0;
+        for (d) |digit| sum += digit;
+        if (sum == target) return .{ .randomizer = r, .digits = d };
+    }
+    unreachable;
+}
+
+// Upstream: `crates/lean_xmss/src/scheme.rs:283`, `known_answer_verifies`.
+test "xmss: known answer verifies" {
+    const gpa = testing.allocator;
+    const ka = try known_answer_values(gpa);
+    try testing.expect(verify(&ka.public_key, &ka.message, &ka.signature));
+    const seed = hash.scheme_seed(&ka.seed);
+    try testing.expectEqualSlices(
+        u8,
+        &hash.public_param(&seed, LeafRange.all),
+        &ka.public_key.public_param,
+    );
+    var resigned: Signature = undefined;
+    wots.wots_sign(
+        &ka.public_key.public_param,
+        &seed,
+        ka.signature.leaf_index,
+        &ka.message,
+        &resigned,
+    );
+    try testing.expectEqualSlices(u8, &ka.signature.randomizer, &resigned.randomizer);
+    try testing.expectEqualSlices(
+        u8,
+        std.mem.sliceAsBytes(&ka.signature.chain_values),
+        std.mem.sliceAsBytes(&resigned.chain_values),
+    );
+}
+
+// Upstream: `crates/lean_xmss/src/scheme.rs:322`, `known_answer_rejects`.
+test "xmss: known answer rejects" {
+    const gpa = testing.allocator;
+    const ka = try known_answer_values(gpa);
+    var known: [public_key_bytes + message_bytes + signature_bytes]u8 = undefined;
+    known[0..public_key_bytes].* = ka.public_key.to_bytes();
+    known[public_key_bytes..][0..message_bytes].* = ka.message;
+    ka.signature.to_bytes(known[public_key_bytes + message_bytes ..][0..signature_bytes]);
+
+    const raw = try vectors.read(gpa, "upstream/lean_xmss/known_answer_rejects.hex");
+    defer gpa.free(raw);
+    const hex_buf = try gpa.alloc(u8, 2 * known.len);
+    defer gpa.free(hex_buf);
+    const case_buf = try gpa.alloc(u8, known.len);
+    defer gpa.free(case_buf);
+
+    var lines = std.mem.tokenizeScalar(u8, std.mem.trimEnd(u8, raw, "\r\n"), '\n');
+    var count: u32 = 0;
+    var off_sums: [2]u32 = undefined;
+    var off_count: u32 = 0;
+    while (lines.next()) |line| : (count += 1) {
+        const space = std.mem.indexOfScalar(u8, line, ' ').?;
+        const name = line[0..space];
+        var hex_len: u32 = 0;
+        for (line[space + 1 ..]) |c| {
+            if (c == ' ') continue;
+            hex_buf[hex_len] = c;
+            hex_len += 1;
+        }
+        try testing.expectEqual(2 * known.len, hex_len);
+        _ = try vectors.hex_decode(case_buf, hex_buf[0..hex_len]);
+        const case_pk = PublicKey.from_bytes(case_buf[0..public_key_bytes]);
+        const case_msg = case_buf[public_key_bytes..][0..message_bytes];
+        var case_sig: Signature = undefined;
+        case_sig.from_bytes(case_buf[public_key_bytes + message_bytes ..][0..signature_bytes]);
+        try testing.expect(!verify(&case_pk, case_msg, &case_sig));
+        if (std.mem.startsWith(u8, name, "digit_sum")) {
+            const any = root_of_any_sum(&ka.public_key.public_param, &ka.message, &case_sig);
+            try testing.expect(case_pk.equal(&ka.public_key));
+            try testing.expectEqualSlices(u8, &ka.message, case_msg);
+            try testing.expectEqualSlices(u8, &ka.public_key.merkle_root, &any.root);
+            var sum: u32 = 0;
+            for (any.digits) |d| sum += d;
+            off_sums[off_count] = sum;
+            off_count += 1;
+        } else {
+            var diffs: u32 = 0;
+            for (known, case_buf) |a, b| diffs += @intFromBool(a != b);
+            try testing.expectEqual(1, diffs);
+        }
+    }
+    try testing.expectEqual(11, count);
+    try testing.expectEqual(2, off_count);
+    try testing.expectEqualSlices(u32, &.{ target_sum - 1, target_sum + 1 }, &off_sums);
+}
+
+// Upstream: `crates/lean_xmss/src/scheme.rs:255`, `verify_rejects_a_digit_sum_off_by_one`.
+test "xmss: verify rejects a digit sum off by one" {
+    const gpa = testing.allocator;
+    const key_seed: SecretKey = @splat(3);
+    const message: Message = @splat(9);
+    const e: LeafIndex = 5;
+    const built = try pruned_init(gpa, &key_seed, .{ .first = 5, .last = 6 });
+    defer pruned_deinit(gpa, built.key, built.storage);
+    const pk = built.key.public_key;
+    const seed = hash.scheme_seed(&key_seed);
+    var signed: Signature = undefined;
+    sign(built.key, &message, e, &signed);
+    for ([_]u32{ target_sum - 1, target_sum, target_sum + 1 }) |target| {
+        const picked = randomizer_of_sum(&pk.public_param, e, &message, target);
+        var signature = signed;
+        signature.randomizer = picked.randomizer;
+        wots.wots_open(&pk.public_param, &seed, e, &picked.digits, &signature.chain_values);
+        const any = root_of_any_sum(&pk.public_param, &message, &signature);
+        try testing.expectEqualSlices(u8, &pk.merkle_root, &any.root);
+        try testing.expectEqual(target == target_sum, verify(&pk, &message, &signature));
+    }
+}
+
+// Upstream: `crates/lean_xmss/src/scheme.rs:296`, `full_tree_over_a_made_up_level`.
+test "xmss: full tree over a made-up level" {
+    if (builtin.mode == .debug) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const ka = try known_answer_values(gpa);
+    const pp = &ka.public_key.public_param;
+    const e = ka.signature.leaf_index;
+    const cached_count = tree.cached_nodes(LeafRange.all).?;
+    const level = try gpa.alloc(Digest, cached_count);
+    defer gpa.free(level);
+    for (level, 0..) |*slot, j| std.mem.writeInt(u128, slot, @intCast(j), .little);
+    const leaf = wots.wots_leaf(
+        pp,
+        e,
+        &ka.message,
+        ka.signature.randomizer,
+        &ka.signature.chain_values,
+    ).?;
+    var current = leaf;
+    for (ka.signature.path[0..tree.cached_level], 0..) |*sibling, level_below| {
+        const right = (e >> @intCast(level_below)) & 1 == 1;
+        const pair: [2]Digest = if (right) .{ sibling.*, current } else .{ current, sibling.* };
+        const lvl: u32 = @intCast(level_below + 1);
+        current = tree.node(pp, .{ .level = lvl, .index = tree.above(e, lvl) }, &pair);
+    }
+    level[tree.above(e, tree.cached_level)] = current;
+
+    const storage = try gpa.alloc(Digest, tree.storage_nodes(LeafRange.all).?);
+    defer gpa.free(storage);
+    const key = try gpa.create(ExpandedSecretKey);
+    defer gpa.destroy(key);
+    try key.init_from_cached(
+        &ka.seed,
+        &ka.public_key,
+        LeafRange.all,
+        std.mem.sliceAsBytes(level),
+        storage,
+    );
+    var signed: Signature = undefined;
+    sign(key, &ka.message, e, &signed);
+    try testing.expect(verify(&key.public_key, &ka.message, &signed));
+    var got_bytes: [signature_bytes]u8 = undefined;
+    var ka_bytes: [signature_bytes]u8 = undefined;
+    signed.to_bytes(&got_bytes);
+    ka.signature.to_bytes(&ka_bytes);
+    const below = signature_bytes - (lifetime_log - tree.cached_level) * hash_bytes;
+    try testing.expectEqualSlices(u8, ka_bytes[0..below], got_bytes[0..below]);
+}
+
+// Upstream: `crates/lean_xmss/tests/lean_xmss/scheme.rs:19`.
+test "xmss: pruned key signs and verifies in its range" {
+    const gpa = testing.allocator;
     const message = test_message();
-    const other: LeafIndex = (7 << layer_height) + 3;
-    secret_key.prepare(other);
-    secret_key.prepare(5);
-
-    var first: Signature = undefined;
-    sign(secret_key, &message, 5, &first);
-    try testing.expect(verify(&public_key, &message, &first));
-    var other_tree: Signature = undefined;
-    sign(secret_key, &message, other, &other_tree);
-    try testing.expect(verify(&public_key, &message, &other_tree));
-    try testing.expect(!std.mem.eql(u8, first.top.to_bytes(), other_tree.top.to_bytes()));
-
-    // Signing is deterministic.
-    var again: Signature = undefined;
-    sign(secret_key, &message, 5, &again);
-    try testing.expect(again.equal(&first));
-
-    // The leaf index rides the signature, so the verifier hashes at it: moved to a neighbour, or
-    // the message changed, the signature no longer verifies.
-    var bytes: [signature_bytes]u8 = undefined;
-    first.to_bytes(&bytes);
-    std.mem.writeInt(u32, bytes[0..4], 4, .little);
-    var moved: Signature = undefined;
-    moved.from_bytes(&bytes);
-    try testing.expect(!verify(&public_key, &message, &moved));
-    var other_message = message;
-    other_message[0] ^= 1;
-    try testing.expect(!verify(&public_key, &other_message, &first));
+    const max = std.math.maxInt(LeafIndex);
+    const ranges = [_]LeafRange{
+        .{ .first = 7, .last = 7 },
+        .{ .first = 0, .last = 2 },
+        .{ .first = 1018, .last = 1022 },
+        .{ .first = 0x1_03f0, .last = 0x1_0810 },
+        .{ .first = max - 300, .last = max },
+    };
+    for (ranges, 0..) |leaves, k| {
+        const seed: SecretKey = @splat(@intCast(k));
+        const built = try pruned_init(gpa, &seed, leaves);
+        defer pruned_deinit(gpa, built.key, built.storage);
+        const pk = built.key.public_key;
+        try testing.expectEqual(leaves, built.key.leaf_indices());
+        const mid = leaves.first + (leaves.last - leaves.first) / 2;
+        for ([_]LeafIndex{ leaves.first, mid, leaves.last }) |leaf_index| {
+            var sig: Signature = undefined;
+            sign(built.key, &message, leaf_index, &sig);
+            try testing.expect(verify(&pk, &message, &sig));
+            var again: Signature = undefined;
+            sign(built.key, &message, leaf_index, &again);
+            try testing.expect(again.equal(&sig));
+            try check_tampered_signature(&pk, &message, &sig);
+        }
+    }
+    var empty_storage: [1]Digest = undefined;
+    var empty_key: ExpandedSecretKey = undefined;
+    const empty_range: LeafRange = .{ .first = 5, .last = 4 };
+    try testing.expectError(
+        error.RangeInvalid,
+        empty_key.init_pruned(&@as(SecretKey, @splat(0)), empty_range, &empty_storage),
+    );
 }
 
-// Upstream: `crates/lean_xmss/tests/lean_xmss/scheme.rs:40`, `cache_round_trip`.
-test "xmss: a key loaded from its cache signs as the original" {
-    if (!trees_in_tests) return error.SkipZigTest;
+fn check_tampered_signature(
+    pk: *const PublicKey,
+    message: *const Message,
+    signature: *const Signature,
+) !void {
+    assert(verify(pk, message, signature));
+    var bytes: [signature_bytes]u8 = undefined;
+    signature.to_bytes(&bytes);
+    var decoded: Signature = undefined;
+    decoded.from_bytes(&bytes);
+    try testing.expect(decoded.equal(signature));
+
+    std.mem.writeInt(u32, bytes[0..4], signature.leaf_index ^ 1, .little);
+    decoded.from_bytes(&bytes);
+    try testing.expect(!verify(pk, message, &decoded));
+
+    var other_message = message.*;
+    other_message[0] ^= 1;
+    try testing.expect(!verify(pk, &other_message, signature));
+
+    const flip_offsets = [_]u32{
+        4 + randomizer_bytes,
+        signature_bytes - lifetime_log * hash_bytes,
+        signature_bytes - 1,
+    };
+    for (flip_offsets) |at| {
+        signature.to_bytes(&bytes);
+        bytes[at] ^= 1;
+        decoded.from_bytes(&bytes);
+        try testing.expect(!verify(pk, message, &decoded));
+    }
+    for ([_]u32{ 0, hash_bytes - 1, hash_bytes }) |at| {
+        var pk_bytes = pk.to_bytes();
+        pk_bytes[at] ^= 1;
+        try testing.expect(!verify(&PublicKey.from_bytes(&pk_bytes), message, signature));
+    }
+}
+
+// Upstream: `crates/lean_xmss/tests/lean_xmss/scheme.rs:76`.
+test "xmss: pruned keys of one seed have their own parameters" {
     const gpa = testing.allocator;
-    const secret_key = try gpa.create(ExpandedSecretKey);
-    defer gpa.destroy(secret_key);
+    const seed: SecretKey = @splat(4);
+    const message = test_message();
+    const a = try pruned_init(gpa, &seed, .{ .first = 0, .last = 3 });
+    defer pruned_deinit(gpa, a.key, a.storage);
+    const b = try pruned_init(gpa, &seed, .{ .first = 2, .last = 5 });
+    defer pruned_deinit(gpa, b.key, b.storage);
+    const pk_a = a.key.public_key;
+    const pk_b = b.key.public_key;
+    const pp_full = hash.public_param(&hash.scheme_seed(&seed), LeafRange.all);
+    try testing.expect(!std.mem.eql(u8, &pk_a.public_param, &pk_b.public_param));
+    try testing.expect(!std.mem.eql(u8, &pk_a.public_param, &pp_full));
+    try testing.expect(!std.mem.eql(u8, &pk_b.public_param, &pp_full));
+    try testing.expect(!std.mem.eql(u8, &pk_a.merkle_root, &pk_b.merkle_root));
+    var sig: Signature = undefined;
+    sign(a.key, &message, 3, &sig);
+    try testing.expect(verify(&pk_a, &message, &sig));
+    try testing.expect(!verify(&pk_b, &message, &sig));
+}
+
+// Upstream: `crates/lean_xmss/tests/lean_xmss/scheme.rs:95`.
+test "xmss: pruned public keys match the specification" {
+    const gpa = testing.allocator;
+    const max = std.math.maxInt(LeafIndex);
+    const ranges = [_]LeafRange{
+        .{ .first = 7, .last = 7 },
+        .{ .first = 0, .last = 2 },
+        .{ .first = 1020, .last = 1030 },
+        .{ .first = max - 2, .last = max },
+    };
+    const expected = [_][]const u8{
+        "4865de9aa688a2f952ac8fff529cdea7611acd707e4659b6efcb6cf2e5b694f3",
+        "d062970d620b9d62d06a86fe42d174aab37639e62ea04b395ee50cb715482ffb",
+        "ebe3f836a8e87c41cbd1c12782b1d823cfae1d7d2f4df46e0b953ebce94dc4b3",
+        "326616e24bc683119524197988ecf016132d7fdb15dec7e875d617a5dc0ae018",
+    };
+    for (ranges, expected, 0..) |leaves, want_hex, k| {
+        const seed: SecretKey = @splat(@intCast(k));
+        const built = try pruned_init(gpa, &seed, leaves);
+        defer pruned_deinit(gpa, built.key, built.storage);
+        var want_bytes: [public_key_bytes]u8 = undefined;
+        _ = try vectors.hex_decode(&want_bytes, want_hex);
+        try testing.expectEqualSlices(u8, &want_bytes, &built.key.public_key.to_bytes());
+    }
+}
+
+// Upstream: `crates/lean_xmss/tests/lean_xmss/scheme.rs:112`, `cache_round_trip`.
+test "xmss: cache round trip" {
+    const gpa = testing.allocator;
+    const seed: SecretKey = @splat(2);
+    const leaves: LeafRange = .{ .first = 1000, .last = 3100 };
+    const built = try pruned_init(gpa, &seed, leaves);
+    defer pruned_deinit(gpa, built.key, built.storage);
+    const pk = built.key.public_key;
+
+    const cache_buf = try gpa.alloc(u8, @intCast(built.key.cache_bytes() + hash_bytes));
+    defer gpa.free(cache_buf);
+    const bytes = built.key.cache_to_bytes(cache_buf);
+    try testing.expectEqual(8 + 4 * hash_bytes, bytes.len);
+
+    const load_storage = try gpa.alloc(Digest, tree.cache_storage_nodes(bytes).?);
+    defer gpa.free(load_storage);
     const loaded = try gpa.create(ExpandedSecretKey);
     defer gpa.destroy(loaded);
-
-    const seed: SecretKey = @splat(2);
-    key_gen(&seed, secret_key);
-    const public_key = secret_key.public_key;
-    const first: LeafIndex = (3 << layer_height) + 77;
-    const other: LeafIndex = (9 << layer_height) + 65535;
-    secret_key.prepare(first);
-    secret_key.prepare(other);
-    var cache: [cache_bytes_max]u8 = undefined;
-    const bytes = secret_key.cache_to_bytes(&cache);
-    try testing.expectEqual(tree.cached_tree_bytes + 2 * cached_bottom_bytes, bytes.len);
-
-    try loaded.from_cache_bytes(&seed, &public_key, bytes);
-    try testing.expect(loaded.public_key.equal(&public_key));
-    var cache_loaded: [cache_bytes_max]u8 = undefined;
-    try testing.expectEqualSlices(u8, bytes, loaded.cache_to_bytes(&cache_loaded));
+    try loaded.from_cache_bytes(&seed, &pk, bytes, load_storage);
+    try testing.expect(loaded.public_key.equal(&pk));
+    try testing.expectEqual(leaves, loaded.leaf_indices());
+    var cache_again: [8 + 4 * hash_bytes]u8 = undefined;
+    try testing.expectEqualSlices(u8, bytes, loaded.cache_to_bytes(&cache_again));
     const message = test_message();
-    for ([_]LeafIndex{ first, other }) |leaf_index| {
-        var signature: Signature = undefined;
-        var signature_loaded: Signature = undefined;
-        sign(secret_key, &message, leaf_index, &signature);
-        sign(loaded, &message, leaf_index, &signature_loaded);
-        try testing.expect(signature.equal(&signature_loaded));
-        try testing.expect(verify(&public_key, &message, &signature));
+    for ([_]LeafIndex{ 1000, 2047, 3100 }) |leaf_index| {
+        var sig_loaded: Signature = undefined;
+        var sig_built: Signature = undefined;
+        sign(loaded, &message, leaf_index, &sig_loaded);
+        sign(built.key, &message, leaf_index, &sig_built);
+        try testing.expect(sig_loaded.equal(&sig_built));
     }
-    const invalid = error.CacheInvalid;
-    try testing.expectError(invalid, loaded.from_cache_bytes(&seed, &public_key, bytes[1..]));
-
-    // Tampered bytes are refused: a top node, a bottom tree's index, a bottom node, its signature.
-    const top_bytes = 1 << 12;
-    const bottom_bytes = (bytes.len - top_bytes) / 2;
-    for ([_]u64{ 0, top_bytes, top_bytes + bottom_bytes - 1, top_bytes + 4 }) |at| {
-        var tampered = cache;
-        tampered[@intCast(at)] ^= 1;
-        const result = loaded.from_cache_bytes(&seed, &public_key, tampered[0..bytes.len]);
-        try testing.expectError(invalid, result);
-    }
-
-    // A bottom tree given twice is cached once, as the one used last.
-    var repeated: [tree.cached_tree_bytes + 3 * cached_bottom_bytes]u8 = undefined;
-    @memcpy(repeated[0..bytes.len], bytes);
-    @memcpy(repeated[bytes.len..], bytes[top_bytes..][0..cached_bottom_bytes]);
-    try loaded.from_cache_bytes(&seed, &public_key, &repeated);
-    var indices: [4]u32 = undefined;
-    try testing.expectEqualSlices(u32, &.{ 9, 3 }, test_cached(loaded, &indices));
-
-    // So is another key's cache.
-    const other_seed: SecretKey = @splat(9);
-    key_gen(&other_seed, loaded);
-    const other_public_key = loaded.public_key;
-    try testing.expect(!other_public_key.equal(&public_key));
-    try testing.expectError(invalid, loaded.from_cache_bytes(&seed, &other_public_key, bytes));
+    try check_invalid_caches(gpa, &seed, &pk, bytes);
 }
 
-// The cache's order shows in `cache_to_bytes`, and upstream keeps it in a deque: a tree that is
-// used moves to the back, and a fifth tree drops the front. This checks the same moves on the
-// array, with trees that are only their index.
-test "xmss: the cache keeps the bottom trees used last, least recent first" {
-    const gpa = testing.allocator;
-    const secret_key = try gpa.create(ExpandedSecretKey);
-    defer gpa.destroy(secret_key);
-    @memset(std.mem.asBytes(secret_key), 0);
-    for (&secret_key.bottoms, 10..) |*bottom, index| {
-        bottom.tree.place = .{ .layer = 0, .index = @intCast(index) };
-        bottom.top_signature.randomizer[0] = @intCast(index);
+fn check_invalid_caches(
+    gpa: std.mem.Allocator,
+    seed: *const SecretKey,
+    pk: *const PublicKey,
+    bytes: []const u8,
+) !void {
+    assert(bytes.len == 8 + 4 * hash_bytes);
+    const storage = try gpa.alloc(Digest, tree.cache_storage_nodes(bytes).?);
+    defer gpa.free(storage);
+    const key = try gpa.create(ExpandedSecretKey);
+    defer gpa.destroy(key);
+    const err = error.CacheInvalid;
+    for ([_][]const u8{
+        bytes[1..],
+        bytes[8..],
+        bytes[0 .. bytes.len - 1],
+        bytes[0..7],
+        &.{},
+    }) |cut| {
+        try testing.expectError(err, key.from_cache_bytes(seed, pk, cut, storage));
     }
-    secret_key.bottoms_count = bottom_trees_cached_max;
+    var longer: [8 + 5 * hash_bytes]u8 = @splat(0);
+    @memcpy(longer[0..bytes.len], bytes);
+    try testing.expectError(err, key.from_cache_bytes(seed, pk, &longer, storage));
 
-    var buffer: [4]u32 = undefined;
-    try testing.expectEqualSlices(u32, &.{ 10, 11, 12, 13 }, test_cached(secret_key, &buffer));
-    try testing.expectEqual(11, secret_key.use_cached(11).?.tree.place.index);
-    try testing.expectEqualSlices(u32, &.{ 10, 12, 13, 11 }, test_cached(secret_key, &buffer));
-    try testing.expectEqual(11, secret_key.use_cached(11).?.top_signature.randomizer[0]);
-    try testing.expectEqual(10, secret_key.use_cached(10).?.top_signature.randomizer[0]);
-    try testing.expectEqualSlices(u32, &.{ 12, 13, 11, 10 }, test_cached(secret_key, &buffer));
-    try testing.expect(secret_key.use_cached(14) == null);
-    try testing.expectEqualSlices(u32, &.{ 12, 13, 11, 10 }, test_cached(secret_key, &buffer));
-
-    secret_key.evict();
-    try testing.expectEqualSlices(u32, &.{ 13, 11, 10 }, test_cached(secret_key, &buffer));
-    try testing.expect(secret_key.use_cached(12) == null);
-    try testing.expectEqual(13, secret_key.bottoms[0].top_signature.randomizer[0]);
-}
-
-// The opening is what the aggregation's prover reads off a signature. Its children are checked
-// here from the leaf to the root of a valid vector, which the public key pins.
-test "xmss: a layer's opening is its codeword and the children along its path" {
-    const gpa = testing.allocator;
-    const path = "upstream/lean_xmss/ethlib/verify/verify_valid_known_answer/data.yaml";
-    const text = try vectors.read(gpa, path);
-    defer gpa.free(text);
-    var case: yaml.Case = undefined;
-    try case.parse(text);
-    var public_key_buffer: [public_key_bytes]u8 = undefined;
-    var message_buffer: [message_bytes]u8 = undefined;
-    var signature_buffer: [signature_bytes]u8 = undefined;
-    const public_key_encoded = try case.bytes("public_key", &public_key_buffer);
-    const message = try case.bytes("message", &message_buffer);
-    const signature_encoded = try case.bytes("signature", &signature_buffer);
-    const public_key = PublicKey.from_bytes(public_key_encoded[0..public_key_bytes]);
-    var signature: Signature = undefined;
-    signature.from_bytes(signature_encoded[0..signature_bytes]);
-    try testing.expectEqual(0xA5C3_7E19, signature.leaf_index);
-
-    const public_parameter = &public_key.public_param;
-    const keys = [2]OneTimeKey{
-        OneTimeKey.bottom(signature.leaf_index),
-        OneTimeKey.top(signature.leaf_index),
+    var tampered: [8 + 4 * hash_bytes]u8 = undefined;
+    const flips = [_]u32{
+        0, 1, 4, 5, 8, 8 + hash_bytes, 8 + 2 * hash_bytes, @intCast(bytes.len - 1),
     };
-    const layer_signatures = [2]*const LayerSignature{ &signature.bottom, &signature.top };
-    // Each layer signs what the one below gives: the message, then the bottom tree's root.
-    var signed: []const u8 = message;
-    var roots: [2]Digest = undefined;
-    for (keys, layer_signatures, &roots) |key, layer_signature, *layer_root_reached| {
-        var opening: LayerOpening = undefined;
-        const root = layer_root(public_parameter, key, signed, layer_signature, &opening).?;
-        const plain = layer_root(public_parameter, key, signed, layer_signature, null).?;
-        try testing.expectEqualSlices(u8, &plain, &root);
-
-        var sum: u32 = 0;
-        for (opening.codeword) |digit| sum += digit;
-        try testing.expectEqual(target_sum, sum);
-        for (&opening.children, 0..) |*children, level_below| {
-            const side = (key.index >> @intCast(level_below)) & 1;
-            const sibling = &layer_signature.path[level_below];
-            try testing.expectEqualSlices(u8, sibling, &children[side ^ 1]);
-            const parent = tree.node(public_parameter, .{
-                .layer = key.layer,
-                .level = @intCast(level_below + 1),
-                .index = key.index >> @intCast(level_below + 1),
-            }, children);
-            const above = if (level_below + 1 == layer_height) root else above: {
-                const side_above = (key.index >> @intCast(level_below + 1)) & 1;
-                break :above opening.children[level_below + 1][side_above];
-            };
-            try testing.expectEqualSlices(u8, &above, &parent);
-        }
-        layer_root_reached.* = root;
-        signed = layer_root_reached;
+    for (flips) |at| {
+        @memcpy(&tampered, bytes);
+        tampered[at] ^= 1;
+        try testing.expectError(err, key.from_cache_bytes(seed, pk, &tampered, storage));
     }
-    try testing.expectEqualSlices(u8, &public_key.merkle_root, &roots[1]);
+    @memcpy(&tampered, bytes);
+    std.mem.writeInt(u32, tampered[0..4], 3100, .little);
+    std.mem.writeInt(u32, tampered[4..8], 1000, .little);
+    try testing.expectError(err, key.from_cache_bytes(seed, pk, &tampered, storage));
+
+    std.mem.writeInt(u32, tampered[0..4], 0, .little);
+    std.mem.writeInt(u32, tampered[4..8], std.math.maxInt(u32), .little);
+    try testing.expectError(err, key.from_cache_bytes(seed, pk, &tampered, storage));
+
+    const other_seed: SecretKey = @splat(9);
+    const other = try pruned_init(gpa, &other_seed, .{ .first = 1000, .last = 3100 });
+    defer pruned_deinit(gpa, other.key, other.storage);
+    try testing.expectError(err, key.from_cache_bytes(seed, &other.key.public_key, bytes, storage));
 }

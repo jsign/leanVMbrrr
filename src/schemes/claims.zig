@@ -1,8 +1,4 @@
-//! The claims an aggregate proof attests, and their byte form: shared by the library, which
-//! proves and verifies them, and the sidecar's client, which builds neither.
-//!
-//! The byte form is specified in `bins/leanvm-sidecar/README.md` (Claims), integers little
-//! endian:
+//! The claims an aggregate proof attests, and their byte form, integers little endian:
 //!
 //!     leanXMSS claims      count (u64), then per claim: pubkey (32 bytes), message (32 bytes)
 //!     leanSPHINCS claims   count (u64), then per claim: pubkey (32 bytes), message (32 bytes)
@@ -187,8 +183,8 @@ fn test_fill(target: []u8, salt: u8) void {
     assert(target[0] == @as(u8, @truncate(@as(u32, salt) * 29 + 7)));
 }
 
-// The layout of `bins/leanvm-sidecar/README.md` (Claims), field by field.
-test "claims: the bytes are the sidecar's layout" {
+// The AggregateClaims wire encoding layout, field by field.
+test "claims: the bytes are the claims wire layout" {
     var xmss: [2]LeanXmssClaim = undefined;
     var sphincs: [1]LeanSphincsClaim = undefined;
     test_fill(std.mem.sliceAsBytes(&xmss), 1);

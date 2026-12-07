@@ -1,10 +1,10 @@
-//! One layer's Merkle tree over `2^16` leaves. Nodes are indexed on the layer, as their addresses
-//! are: a bottom tree's leaves by their leaf indices.
+//! One Merkle tree over the `2^32` one-time keys (`cached_level` up in `Tree`, the levels
+//! below hashed again per path). A pruned key has a range of its leaves: node `j` of a level
+//! is real when a leaf of the range is under it, the hash of its two children, and otherwise a
+//! surrogate node, a hash of the seed in place of its subtree.
 //!
-//! A tree stores one level, `cached_level`, and hashes the rest again for each path. Upstream
-//! builds every level of a subtree in vectors. Here a level is hashed in place over the one
-//! below it, in scratch space the caller owns, and a path takes its sibling from each level
-//! before the next one overwrites it.
+//! Nothing here allocates: the caller owns the storage holding `upper`, sized by
+//! `storage_nodes(leaves)`.
 //!
 //! Upstream: `crates/lean_xmss/src/tree.rs`.
 
@@ -17,32 +17,39 @@ const assert = stdx.assert;
 const Digest = hash.Digest;
 const PublicParam = hash.PublicParam;
 const SchemeSeed = hash.SchemeSeed;
+const LeafIndex = xmss.LeafIndex;
+const LeafRange = xmss.LeafRange;
 
-const layer_height = xmss.layer_height;
+pub const tree_height = xmss.lifetime_log;
+/// The lowest level a `Tree` stores, whose nodes each cover up to `2^10` leaves.
+/// Upstream: `CACHED_LEVEL`.
+pub const cached_level: u32 = 10;
+const subtree_leaves: u32 = 1 << cached_level;
+/// Levels `cached_level..=tree_height` stored in `Tree`.
+pub const upper_levels_count: u32 = tree_height - cached_level + 1;
+/// The most nodes at `cached_level`, for the whole tree of `2^32` leaves.
+pub const cached_nodes_max: u32 = 1 << (tree_height - cached_level);
+/// The most nodes across `upper` for any range.
+pub const storage_nodes_max: u32 = (@as(u32, 1) << (tree_height - cached_level + 1)) - 1;
+const cache_header_bytes = 8;
 
-/// The level a `LayerTree` stores. Upstream: `CACHED_LEVEL`.
-pub const cached_level = layer_height - 8;
-/// The nodes of that level. Upstream: `CACHED_NODES`.
-pub const cached_nodes = 1 << (layer_height - cached_level);
-/// The leaves under one node of that level.
-const subtree_leaves = 1 << cached_level;
-/// A tree's nodes, in bytes. Upstream: `CACHED_TREE_SIZE`.
-pub const cached_tree_bytes = cached_nodes * hash.hash_bytes;
-
-/// Where a level is hashed: the leaves under a cached node, or the cached nodes.
-pub const Scratch = [@max(subtree_leaves, cached_nodes)]Digest;
+/// Scratch buffers for hashing one subtree below `cached_level`.
+const Scratch = struct {
+    current: [subtree_leaves]Digest,
+    next: [subtree_leaves / 2]Digest,
+};
 
 comptime {
-    assert(cached_level < layer_height);
-    assert(cached_nodes == 256);
-    assert(subtree_leaves == 256);
-    assert(cached_tree_bytes == 4096);
-    assert(@sizeOf(Scratch) == 4096);
+    assert(tree_height == 32);
+    assert(cached_level < tree_height);
+    assert(subtree_leaves == 1024);
+    assert(upper_levels_count == 23);
+    assert(cached_nodes_max == 4_194_304);
+    assert(storage_nodes_max == 8_388_607);
 }
 
-/// A node of a layer: its level, 0 the leaves, and its index on that level.
+/// A node of the tree: its level, 0 the leaves, and its index on that level.
 pub const NodePosition = struct {
-    layer: u32,
     level: u32,
     index: u32,
 };
@@ -54,202 +61,410 @@ pub fn node(
     children: *const [2]Digest,
 ) Digest {
     assert(position.level >= 1);
-    assert(position.level <= layer_height);
+    assert(position.level <= tree_height);
     const tweak: hash.Tweak = .{
         .type = .node,
-        .layer = position.layer,
-        .field = position.level,
+        .hi = position.level,
         .lo = position.index,
     };
     return hash.th(public_parameter, tweak, std.mem.sliceAsBytes(children));
 }
 
-/// The levels `fold` hashes, and the leaf whose path it keeps.
-const Fold = struct {
-    layer: u32,
-    /// The leaf the lowest level starts at.
-    leaf_first: u32,
-    level_from: u32,
-    level_to: u32,
-    /// The leaf whose siblings go to `path`.
-    leaf: u32,
-};
-
-/// Hashes level `fold.level_from`, whole in `nodes`, up to its one node at level `fold.level_to`,
-/// in place. With a `path`, the sibling of `fold.leaf`'s ancestor at each level hashed goes to
-/// `path[level]`. Upstream: `levels`, and the indexing of `LayerTree::path`.
-fn fold_levels(
-    public_parameter: *const PublicParam,
-    fold: Fold,
-    nodes: []Digest,
-    path: ?*[layer_height]Digest,
-) Digest {
-    assert(fold.level_from < fold.level_to);
-    assert(fold.level_to <= layer_height);
-    assert(nodes.len == @as(u32, 1) << @intCast(fold.level_to - fold.level_from));
-    // A level starts at a multiple of its length.
-    assert((fold.leaf_first >> @intCast(fold.level_from)) % nodes.len == 0);
-
-    var count: u32 = @intCast(nodes.len);
-    for (fold.level_from..fold.level_to) |level_below| {
-        if (path) |siblings| {
-            const position = ((fold.leaf >> @intCast(level_below)) ^ 1) % count;
-            siblings[level_below] = nodes[position];
-        }
-        const level: u32 = @intCast(level_below + 1);
-        const index_first = fold.leaf_first >> @intCast(level);
-        count /= 2;
-        for (0..count) |k| {
-            const position: NodePosition = .{
-                .layer = fold.layer,
-                .level = level,
-                .index = index_first + @as(u32, @intCast(k)),
-            };
-            // The parent overwrites its left child when `k` is zero, so it is whole first.
-            const parent = node(public_parameter, position, nodes[2 * k ..][0..2]);
-            nodes[k] = parent;
-        }
-    }
-    assert(count == 1);
-    return nodes[0];
+/// The index of the node of `level` above `leaf`. Upstream: `above`.
+pub fn above(leaf: LeafIndex, level: u32) u32 {
+    assert(level <= tree_height);
+    // Shift in `u64` because `level` may be `tree_height` (32).
+    const result: u32 = @intCast(@as(u64, leaf) >> @intCast(level));
+    assert(@as(u64, result) < (@as(u64, 1) << @intCast(tree_height - level)));
+    return result;
 }
 
-/// The node at `cached_level` and index `index` of `layer`, from the seed. With a `path`, the
-/// siblings of `leaf` below that level. Upstream: `subtree`.
-fn subtree_root(
+/// How many nodes `leaves` holds at `cached_level`. Null if `leaves` is empty.
+pub fn cached_nodes(leaves: LeafRange) ?u32 {
+    if (!leaves.valid()) return null;
+    const count = above(leaves.last, cached_level) - above(leaves.first, cached_level) + 1;
+    assert(count >= 1);
+    assert(count <= cached_nodes_max);
+    return count;
+}
+
+/// Total nodes across levels `cached_level..=tree_height` needed for `leaves`.
+/// Null if `leaves` is empty.
+pub fn storage_nodes(leaves: LeafRange) ?u32 {
+    if (!leaves.valid()) return null;
+    var total: u32 = 0;
+    for (cached_level..tree_height + 1) |level_index| {
+        const level: u32 = @intCast(level_index);
+        total += above(leaves.last, level) - above(leaves.first, level) + 1;
+    }
+    assert(total >= cached_nodes(leaves).?);
+    assert(total <= storage_nodes_max);
+    return total;
+}
+
+/// Storage nodes needed to load a cache encoding, or null if the encoding is malformed.
+pub fn cache_storage_nodes(bytes: []const u8) ?u32 {
+    if (bytes.len < cache_header_bytes) return null;
+    const leaves: LeafRange = .{
+        .first = std.mem.readInt(u32, bytes[0..4], .little),
+        .last = std.mem.readInt(u32, bytes[4..8], .little),
+    };
+    const count = cached_nodes(leaves) orelse return null;
+    if (bytes.len - cache_header_bytes != @as(u64, count) * hash.hash_bytes) return null;
+    return storage_nodes(leaves);
+}
+
+/// Node `j` of `level`: of `nodes` (starting above `first`), or a surrogate.
+/// Upstream: `node_or_surrogate`.
+fn node_or_surrogate(
     public_parameter: *const PublicParam,
     seed: *const SchemeSeed,
-    position: NodePosition,
-    scratch: *Scratch,
-    path: ?*[layer_height]Digest,
-    leaf: u32,
+    nodes: []const Digest,
+    first: LeafIndex,
+    level: u32,
+    j: u32,
 ) Digest {
-    assert(position.level == cached_level);
-    assert(position.index < 1 << (32 - cached_level));
-    const leaf_first = position.index << cached_level;
-    if (path != null) assert(leaf >> cached_level == position.index);
-
-    const leaves = scratch[0..subtree_leaves];
-    for (leaves, 0..) |*leaf_hash, k| {
-        const key: wots.OneTimeKey = .{
-            .layer = position.layer,
-            .index = leaf_first | @as(u32, @intCast(k)),
-        };
-        leaf_hash.* = wots.wots_public_leaf(public_parameter, seed, key);
+    assert(level <= tree_height);
+    const base = above(first, level);
+    if (j >= base and j - base < nodes.len) {
+        assert(@as(u64, j - base) < nodes.len);
+        return nodes[j - base];
     }
-    return fold_levels(public_parameter, .{
-        .layer = position.layer,
-        .leaf_first = leaf_first,
-        .level_from = 0,
-        .level_to = cached_level,
-        .leaf = leaf,
-    }, leaves, path);
+    const tweak: hash.Tweak = .{ .type = .surrogate, .hi = level, .lo = j };
+    return hash.th(public_parameter, tweak, &seed.bytes);
 }
 
-/// Which tree of which layer.
-pub const Place = struct { layer: u32, index: u32 };
+/// The leaves of `leaves` under the node of `cached_level` above `leaf`.
+/// Upstream: `subtree_leaves`.
+fn subtree_leaves_of(leaves: LeafRange, leaf: LeafIndex) LeafRange {
+    assert(leaves.valid());
+    const mask: u32 = (@as(u32, 1) << cached_level) - 1;
+    const result: LeafRange = .{
+        .first = @max(leaf & ~mask, leaves.first),
+        .last = @min(leaf | mask, leaves.last),
+    };
+    assert(result.valid());
+    return result;
+}
 
-/// Levels `cached_level` to `layer_height` over the stored level `nodes` of the tree at `place`,
-/// and with a `path` the siblings of `leaf` on them. Upstream: `LayerTree::upper`.
-fn upper(
+/// Hashes `under` (within one `cached_level` subtree) up to its root at `cached_level`.
+/// With `path`, fills `path[0..cached_level]` for `leaf`. Upstream: `subtree`.
+fn subtree(
     public_parameter: *const PublicParam,
-    place: Place,
-    nodes: *const [cached_nodes]Digest,
+    seed: *const SchemeSeed,
+    under: LeafRange,
     scratch: *Scratch,
-    path: ?*[layer_height]Digest,
-    leaf: u32,
+    path_out: ?*[tree_height]Digest,
+    leaf: LeafIndex,
 ) Digest {
-    assert(place.layer <= 1);
-    assert(place.index < 1 << layer_height);
-    const level = scratch[0..cached_nodes];
-    level.* = nodes.*;
-    return fold_levels(public_parameter, .{
-        .layer = place.layer,
-        .leaf_first = place.index << layer_height,
-        .level_from = cached_level,
-        .level_to = layer_height,
-        .leaf = leaf,
-    }, level, path);
+    assert(under.valid());
+    assert(above(under.first, cached_level) == above(under.last, cached_level));
+    const leaf_count: u32 = under.last - under.first + 1;
+    assert(leaf_count <= subtree_leaves);
+    for (0..leaf_count) |k| {
+        scratch.current[k] = wots.wots_public_leaf(
+            public_parameter,
+            seed,
+            under.first + @as(u32, @intCast(k)),
+        );
+    }
+    var count = leaf_count;
+    for (0..cached_level) |level_below_index| {
+        const level_below: u32 = @intCast(level_below_index);
+        const level = level_below + 1;
+        const current = scratch.current[0..count];
+        if (path_out) |siblings| {
+            const sib_idx = above(leaf, level_below) ^ 1;
+            siblings[level_below] = node_or_surrogate(
+                public_parameter,
+                seed,
+                current,
+                under.first,
+                level_below,
+                sib_idx,
+            );
+        }
+        const first_j = above(under.first, level);
+        const last_j = above(under.last, level);
+        const next_count = last_j - first_j + 1;
+        assert(next_count <= scratch.next.len);
+        for (0..next_count) |k| {
+            const j = first_j + @as(u32, @intCast(k));
+            const left = node_or_surrogate(
+                public_parameter,
+                seed,
+                current,
+                under.first,
+                level_below,
+                2 * j,
+            );
+            const right = node_or_surrogate(
+                public_parameter,
+                seed,
+                current,
+                under.first,
+                level_below,
+                2 * j + 1,
+            );
+            scratch.next[k] = node(
+                public_parameter,
+                .{ .level = level, .index = j },
+                &.{ left, right },
+            );
+        }
+        @memcpy(scratch.current[0..next_count], scratch.next[0..next_count]);
+        count = next_count;
+    }
+    assert(count == 1);
+    return scratch.current[0];
 }
 
-/// The root of the tree at `place` whose stored level is `nodes`. Upstream: `LayerTree::root`.
-pub fn stored_root(
-    public_parameter: *const PublicParam,
-    place: Place,
-    nodes: *const [cached_nodes]Digest,
-    scratch: *Scratch,
-) Digest {
-    if (place.layer == 1) assert(place.index == 0);
-    return upper(public_parameter, place, nodes, scratch, null, 0);
+fn compute_offsets(leaves: LeafRange, offsets: *[upper_levels_count + 1]u32) u32 {
+    assert(leaves.valid());
+    offsets[0] = 0;
+    for (cached_level..tree_height + 1, 0..) |level_index, slot| {
+        const level: u32 = @intCast(level_index);
+        const count = above(leaves.last, level) - above(leaves.first, level) + 1;
+        offsets[slot + 1] = offsets[slot] + count;
+    }
+    const total = offsets[upper_levels_count];
+    assert(total <= storage_nodes_max);
+    return total;
 }
 
-/// Tree `index` of `layer`: its nodes at `cached_level`. Upstream: `LayerTree`.
-pub const LayerTree = struct {
-    place: Place,
-    nodes: [cached_nodes]Digest,
+/// A key's tree over `leaves`: its real nodes from `cached_level` to `tree_height` in `storage`.
+/// Upstream: `Tree`.
+pub const Tree = struct {
+    leaves: LeafRange,
+    upper: []const Digest,
+    offsets: [upper_levels_count + 1]u32,
 
-    /// Hashes the whole tree from the seed. Upstream: `LayerTree::build`.
+    /// Builds `leaves` into caller-owned `storage` (`storage.len >= storage_nodes(leaves).?`).
+    /// Upstream: `Tree::build`.
     pub fn build(
-        tree: *LayerTree,
+        target: *Tree,
         public_parameter: *const PublicParam,
         seed: *const SchemeSeed,
-        place: Place,
-        scratch: *Scratch,
+        leaves: LeafRange,
+        storage: []Digest,
     ) void {
-        assert(place.layer <= 1);
-        assert(place.index < 1 << layer_height);
-        if (place.layer == 1) assert(place.index == 0);
-        tree.place = place;
-        const index_first = place.index << (layer_height - cached_level);
-        for (&tree.nodes, 0..) |*cached, k| {
-            const position: NodePosition = .{
-                .layer = place.layer,
-                .level = cached_level,
-                .index = index_first + @as(u32, @intCast(k)),
-            };
-            cached.* = subtree_root(public_parameter, seed, position, scratch, null, 0);
+        assert(leaves.valid());
+        target.leaves = leaves;
+        const total = compute_offsets(leaves, &target.offsets);
+        assert(storage.len >= total);
+        const first_j = above(leaves.first, cached_level);
+        const last_j = above(leaves.last, cached_level);
+        const count: u32 = last_j - first_j + 1;
+        assert(count == target.offsets[1]);
+        var scratch: Scratch = undefined;
+        for (0..count) |k| {
+            const j = first_j + @as(u32, @intCast(k));
+            const under = subtree_leaves_of(leaves, j << @intCast(cached_level));
+            storage[k] = subtree(public_parameter, seed, under, &scratch, null, under.first);
+        }
+        build_upper(target, public_parameter, seed, storage[0..total]);
+    }
+
+    /// Loads `cached_bytes` (level `cached_level`) and computes levels above it into `storage`.
+    /// Upstream: `Tree::load`.
+    pub fn load(
+        target: *Tree,
+        public_parameter: *const PublicParam,
+        seed: *const SchemeSeed,
+        leaves: LeafRange,
+        cached_bytes: []const u8,
+        storage: []Digest,
+    ) error{CacheInvalid}!void {
+        if (!leaves.valid()) return error.CacheInvalid;
+        if (cached_bytes.len % hash.hash_bytes != 0) return error.CacheInvalid;
+        target.leaves = leaves;
+        const total = compute_offsets(leaves, &target.offsets);
+        const count = target.offsets[1];
+        if (cached_bytes.len / hash.hash_bytes != count) return error.CacheInvalid;
+        assert(storage.len >= total);
+        @memcpy(std.mem.sliceAsBytes(storage[0..count]), cached_bytes);
+        build_upper(target, public_parameter, seed, storage[0..total]);
+    }
+
+    fn build_upper(
+        tree: *Tree,
+        public_parameter: *const PublicParam,
+        seed: *const SchemeSeed,
+        storage: []Digest,
+    ) void {
+        assert(storage.len == tree.offsets[upper_levels_count]);
+        for (cached_level + 1..tree_height + 1, 1..) |level_index, slot| {
+            const level: u32 = @intCast(level_index);
+            const below = storage[tree.offsets[slot - 1]..tree.offsets[slot]];
+            const out = storage[tree.offsets[slot]..tree.offsets[slot + 1]];
+            const first_j = above(tree.leaves.first, level);
+            assert(out.len == above(tree.leaves.last, level) - first_j + 1);
+            for (out, 0..) |*dst, k| {
+                const j = first_j + @as(u32, @intCast(k));
+                const left = node_or_surrogate(
+                    public_parameter,
+                    seed,
+                    below,
+                    tree.leaves.first,
+                    level - 1,
+                    2 * j,
+                );
+                const right = node_or_surrogate(
+                    public_parameter,
+                    seed,
+                    below,
+                    tree.leaves.first,
+                    level - 1,
+                    2 * j + 1,
+                );
+                dst.* = node(public_parameter, .{ .level = level, .index = j }, &.{ left, right });
+            }
+        }
+        tree.upper = storage;
+    }
+
+    /// The stored nodes at `cached_level`. Upstream: `Tree::cached`.
+    pub fn cached(tree: *const Tree) []const Digest {
+        assert(tree.leaves.valid());
+        assert(tree.offsets[1] > 0);
+        return tree.upper[tree.offsets[0]..tree.offsets[1]];
+    }
+
+    /// The tree's Merkle root. Upstream: `Tree::root`.
+    pub fn root(tree: *const Tree) Digest {
+        const last_slot = upper_levels_count - 1;
+        assert(tree.offsets[last_slot + 1] - tree.offsets[last_slot] == 1);
+        assert(tree.upper.len == tree.offsets[upper_levels_count]);
+        return tree.upper[tree.offsets[last_slot]];
+    }
+
+    /// The path of `leaf`, a leaf in `tree.leaves`. Upstream: `Tree::path`.
+    pub fn path(
+        tree: *const Tree,
+        public_parameter: *const PublicParam,
+        seed: *const SchemeSeed,
+        leaf: LeafIndex,
+        target: *[tree_height]Digest,
+    ) void {
+        assert(tree.leaves.contains(leaf));
+        var scratch: Scratch = undefined;
+        const under = subtree_leaves_of(tree.leaves, leaf);
+        _ = subtree(public_parameter, seed, under, &scratch, target, leaf);
+        for (cached_level..tree_height, 0..) |level_index, slot| {
+            const level: u32 = @intCast(level_index);
+            const level_nodes = tree.upper[tree.offsets[slot]..tree.offsets[slot + 1]];
+            target[level] = node_or_surrogate(
+                public_parameter,
+                seed,
+                level_nodes,
+                tree.leaves.first,
+                level,
+                above(leaf, level) ^ 1,
+            );
         }
     }
-
-    /// Takes the stored level from its bytes, unchecked. Upstream: `LayerTree::from_bytes`.
-    pub fn from_bytes(tree: *LayerTree, place: Place, bytes: *const [cached_tree_bytes]u8) void {
-        assert(place.layer <= 1);
-        assert(place.index < 1 << layer_height);
-        tree.place = place;
-        std.mem.asBytes(&tree.nodes).* = bytes.*;
-    }
-
-    /// Upstream: `LayerTree::root`.
-    pub fn root(
-        tree: *const LayerTree,
-        public_parameter: *const PublicParam,
-        scratch: *Scratch,
-    ) Digest {
-        return stored_root(public_parameter, tree.place, &tree.nodes, scratch);
-    }
-
-    /// The path of `leaf`, a leaf of this tree, and the root it leads to.
-    /// Upstream: `LayerTree::path`.
-    pub fn path(
-        tree: *const LayerTree,
-        public_parameter: *const PublicParam,
-        seed: *const SchemeSeed,
-        leaf: u32,
-        scratch: *Scratch,
-        target: *[layer_height]Digest,
-    ) Digest {
-        // A bottom tree's index is its leaves' high bits, and the top tree's leaves are the
-        // bottom trees.
-        assert(tree.place.layer <= 1);
-        assert(leaf >> layer_height == tree.place.index);
-        const position: NodePosition = .{
-            .layer = tree.place.layer,
-            .level = cached_level,
-            .index = leaf >> cached_level,
-        };
-        // The stored level of a key loaded from a cache is only as good as the public key it was
-        // loaded with, so the node the seed gives here is not compared with the stored one.
-        _ = subtree_root(public_parameter, seed, position, scratch, target, leaf);
-        return upper(public_parameter, tree.place, &tree.nodes, scratch, target, leaf);
-    }
 };
+
+const RulePending = struct { level: u32, j: u32 };
+const RuleDone = struct { level: u32, j: u32, digest: Digest };
+
+fn rule_done_push(
+    public_parameter: *const PublicParam,
+    done: *[tree_height + 1]RuleDone,
+    done_count: u32,
+    entry: RuleDone,
+) u32 {
+    assert(done_count <= done.len);
+    assert(entry.level <= tree_height);
+    var count = done_count;
+    var merged = entry;
+    for (0..tree_height) |_| {
+        if (count == 0 or done[count - 1].level != merged.level) break;
+        count -= 1;
+        assert(done[count].j + 1 == merged.j);
+        assert(done[count].j & 1 == 0);
+        const parent_level = merged.level + 1;
+        const parent_j = merged.j >> 1;
+        merged = .{
+            .level = parent_level,
+            .j = parent_j,
+            .digest = node(
+                public_parameter,
+                .{ .level = parent_level, .index = parent_j },
+                &.{ done[count].digest, merged.digest },
+            ),
+        };
+    }
+    done[count] = merged;
+    return count + 1;
+}
+
+fn by_the_rule(
+    public_parameter: *const PublicParam,
+    seed: *const SchemeSeed,
+    leaves: LeafRange,
+) Digest {
+    assert(leaves.valid());
+    var pending: [tree_height + 1]RulePending = undefined;
+    var pending_count: u32 = 1;
+    var done: [tree_height + 1]RuleDone = undefined;
+    var done_count: u32 = 0;
+    pending[0] = .{ .level = tree_height, .j = 0 };
+
+    for (0..200_000) |_| {
+        if (pending_count == 0) break;
+        pending_count -= 1;
+        const item = pending[pending_count];
+        const first_j = above(leaves.first, item.level);
+        const last_j = above(leaves.last, item.level);
+        if (item.j < first_j or item.j > last_j) {
+            const surr = node_or_surrogate(public_parameter, seed, &.{}, 1, item.level, item.j);
+            done_count = rule_done_push(public_parameter, &done, done_count, .{
+                .level = item.level,
+                .j = item.j,
+                .digest = surr,
+            });
+        } else if (item.level == 0) {
+            const leaf = wots.wots_public_leaf(public_parameter, seed, item.j);
+            done_count = rule_done_push(public_parameter, &done, done_count, .{
+                .level = 0,
+                .j = item.j,
+                .digest = leaf,
+            });
+        } else {
+            assert(pending_count + 2 <= pending.len);
+            pending[pending_count] = .{ .level = item.level - 1, .j = 2 * item.j + 1 };
+            pending[pending_count + 1] = .{ .level = item.level - 1, .j = 2 * item.j };
+            pending_count += 2;
+        }
+    }
+    assert(pending_count == 0);
+    assert(done_count == 1);
+    assert(done[0].level == tree_height);
+    return done[0].digest;
+}
+
+// Upstream: `crates/lean_xmss/src/tree.rs:165`, `root_follows_the_rule`.
+test "xmss: a pruned key's root follows the rule" {
+    const gpa = std.testing.allocator;
+    const key_seed: hash.SecretKey = @splat(5);
+    const seed = hash.scheme_seed(&key_seed);
+    const max = std.math.maxInt(LeafIndex);
+    const ranges = [_]LeafRange{
+        .{ .first = 7, .last = 7 },
+        .{ .first = 0, .last = 2 },
+        .{ .first = 1020, .last = 1030 },
+        .{ .first = 0x1_03f0, .last = 0x1_0810 },
+        .{ .first = max - 300, .last = max },
+    };
+    for (ranges) |leaves| {
+        const pp = hash.public_param(&seed, leaves);
+        const storage = try gpa.alloc(Digest, storage_nodes(leaves).?);
+        defer gpa.free(storage);
+        var built: Tree = undefined;
+        built.build(&pp, &seed, leaves, storage);
+        // Check surrogate directly (no nodes in slice even if first=1? Note base of level 32 is 0;
+        // check surrogate when item.j < first_j or > last_j separately!).
+        try std.testing.expectEqualSlices(u8, &by_the_rule(&pp, &seed, leaves), &built.root());
+    }
+}

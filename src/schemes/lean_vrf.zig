@@ -67,6 +67,8 @@ pub const SlotRange = struct {
     start: u32,
     end: u32,
 
+    pub const all: SlotRange = .{ .start = 0, .end = slots_max };
+
     pub fn contains(slots: SlotRange, slot: u32) bool {
         return slots.start <= slot and slot < slots.end;
     }
@@ -260,9 +262,17 @@ pub const VrfKey = struct {
     cache: []const Digest,
     root: Digest,
 
+    /// The specification's key, over the whole tree (`0..2^31`). `storage` must hold at least
+    /// `cache_nodes(SlotRange.all).?` digests. Upstream: `VrfKey::new`.
+    pub fn init_full(target: *VrfKey, seed: *const Seed, storage: []Digest) void {
+        target.init(seed, SlotRange.all, storage) catch unreachable;
+        assert(target.slots.end == slots_max);
+        assert(target.cache.len == cache_nodes(SlotRange.all).?);
+    }
+
     /// Builds the key, hashing every slot of the range. An error if the range is empty or ends
     /// past `2^31`. `storage` holds the cached layer for as long as the key is used, and must
-    /// have room for `cache_nodes(slots)` nodes. Upstream: `VrfKey::new`.
+    /// have room for `cache_nodes(slots)` nodes. Upstream: `VrfKey::pruned`.
     pub fn init(
         target: *VrfKey,
         seed: *const Seed,
@@ -457,10 +467,14 @@ const test_ranges = [_]struct { slots: SlotRange, root: *const [64]u8 }{
         .slots = .{ .start = test_high, .end = test_high + 2000 },
         .root = "de9cb110436d10e78d34af89ab3e3bec5133e62f9104ab35746ff926d5254be9",
     },
+    .{
+        .slots = .{ .start = (1 << 31) - 5, .end = 1 << 31 },
+        .root = "40b1326b90b44a5d63b0117a81025f1bdcc6cade43ad1af3adba58867b6f2ab7",
+    },
 };
 
 comptime {
-    assert(test_ranges.len == 7);
+    assert(test_ranges.len == 8);
 }
 
 fn test_root(hex: *const [64]u8) !Digest {
@@ -587,7 +601,26 @@ test "vrf: a key rebuilt from its cache is the same key, and a wrong cache is re
     }
 }
 
-// Upstream: `bindings/rust/tests/vrf.rs:25`, `shared_vector`: the root every binding's tests pin.
+// Upstream: `crates/lean_vrf/tests/lean_vrf.rs:41`, `vrf_many_cached_nodes`.
+test "vrf: many cached nodes" {
+    if (@import("builtin").mode == .debug) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const seed = test_seed();
+    const slots: SlotRange = .{ .start = 12_345, .end = 162_345 };
+    const storage = try gpa.alloc(Digest, cache_nodes(slots).?);
+    defer gpa.free(storage);
+    var key: VrfKey = undefined;
+    try key.init(&seed, slots, storage);
+    const expected = "b2a20b8e5d0a0b5ef079f5d0a73e64a46ce8c8970d8de1c06bfcd80dd6e73b55";
+    try testing.expectEqualSlices(u8, &(try test_root(expected)).bytes, &key.root.bytes);
+    var proof: VrfProof = undefined;
+    for ([_]u32{ slots.start, 12_799, 12_800, 51_199, 51_200, slots.end - 1 }) |slot| {
+        try key.proof(slot, &proof);
+        try testing.expect(verify_vrf_proof(&key.root, slot, &proof));
+    }
+}
+
+// Upstream: `bindings/rust/tests/vrf.rs`, `shared_vector`: the root every binding's tests pin.
 test "vrf: the root the bindings pin" {
     const seed: Seed = @splat(9);
     const slots: SlotRange = .{ .start = 100, .end = 200 };
