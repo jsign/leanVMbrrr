@@ -49,24 +49,33 @@ pub const VrfKey = struct {
         boundary.allocator.free(key.storage);
         boundary.destroy_handle(key);
     }
-
-    /// Hands the key out, or destroys it.
-    fn put(key: *VrfKey, out: ?*?*Opaque) error{Failed}!void {
-        assert(key.key.cache.len <= key.storage.len);
-        errdefer key.destroy();
-        try boundary.put_handle(VrfKey, out, key, "VRF key");
-        assert(out.?.* == @as(*Opaque, @ptrCast(key)));
-    }
 };
 
-/// Builds the key, hashing every slot of the range. Upstream: `Key::new`.
-pub fn key_new(
+/// Builds the specification's key over the whole tree (`0..2^31`). Upstream: `Key::new`.
+pub fn key_from_seed(
+    seed_data: ?[*]const u8,
+    seed_length: u64,
+    out: ?*?*VrfKey.Opaque,
+) Error!void {
+    const slot = try boundary.handle_slot(VrfKey, out, "VRF key");
+    const seed = try boundary.bytes32(seed_data, seed_length, "seed");
+    const nodes = lean_vrf.cache_nodes(lean_vrf.SlotRange.all).?;
+    const key = try VrfKey.create(nodes);
+    key.key.init_full(seed, key.storage);
+    assert(key.key.cache.len == nodes);
+    assert(key.key.slots.end == lean_vrf.slots_max);
+    slot.* = @ptrCast(key);
+}
+
+/// Builds a pruned key over `start..end`. Upstream: `Key::pruned`.
+pub fn key_from_seed_pruned(
     seed_data: ?[*]const u8,
     seed_length: u64,
     start: u32,
     end: u32,
     out: ?*?*VrfKey.Opaque,
 ) Error!void {
+    const slot = try boundary.handle_slot(VrfKey, out, "VRF key");
     const seed = try boundary.bytes32(seed_data, seed_length, "seed");
     const slots: lean_vrf.SlotRange = .{ .start = start, .end = end };
     const nodes = lean_vrf.cache_nodes(slots) orelse {
@@ -75,7 +84,7 @@ pub fn key_new(
     const key = try VrfKey.create(nodes);
     key.key.init(seed, slots, key.storage) catch unreachable;
     assert(key.key.cache.len == nodes);
-    try key.put(out);
+    slot.* = @ptrCast(key);
 }
 
 /// Rebuilds a key from its seed, its root and a cache, without hashing the range.
@@ -89,18 +98,19 @@ pub fn key_from_cache_bytes(
     cache_length: u64,
     out: ?*?*VrfKey.Opaque,
 ) Error!void {
+    const slot = try boundary.handle_slot(VrfKey, out, "VRF key");
     const seed = try boundary.bytes32(seed_data, seed_length, "seed");
     const root: Digest = .{ .bytes = (try boundary.bytes32(root_data, root_length, "root")).* };
     const cache = try boundary.bytes(cache_data, cache_length, "cache");
     // Room for the nodes the bytes hold, up to the most a key caches.
     const nodes = @min(lean_vrf.cache_nodes_max, cache.len / @sizeOf(Digest));
     const key = try VrfKey.create(nodes);
+    errdefer key.destroy();
     key.key.from_cache_bytes(seed, &root, cache, key.storage) catch {
-        key.destroy();
         return errors.fail(.invalid_vrf_cache);
     };
     assert(key.key.root.equal(&root));
-    try key.put(out);
+    slot.* = @ptrCast(key);
 }
 
 /// The cache: the range, then the cached layer. Upstream: `Key::cache_to_bytes`.

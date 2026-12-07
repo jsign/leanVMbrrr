@@ -41,6 +41,8 @@ fn random_seed() error{Panicked}![seed_bytes]u8 {
     return seed;
 }
 
+/// A leanXMSS key owns its expanded tree in storage sized from its range. Signing reads the tree
+/// without changing it, so keys serve several threads at once.
 /// Upstream: `XmssSecretKeyHandle`, over `xmss::SecretKey`.
 pub const XmssSecretKey = struct {
     pub const Opaque = opaque {};
@@ -48,50 +50,74 @@ pub const XmssSecretKey = struct {
     pub const handle_kind: boundary.Kind = .xmss_secret_key;
 
     kind: boundary.Kind,
-    /// Held by everything that reads or changes the cached bottom trees.
-    mutex: std.Io.Mutex,
     expanded: lean_xmss.ExpandedSecretKey,
+    storage: []lean_xmss.Digest,
 
-    /// A key derived from its seed: its top tree is built. Upstream: `SecretKey::from_seed`.
-    fn from_seed(seed: *const [seed_bytes]u8) error{Failed}!*XmssSecretKey {
+    fn create(nodes: u32) error{Failed}!*XmssSecretKey {
+        assert(nodes >= 1);
+        assert(nodes <= lean_xmss.tree.storage_nodes_max);
         const key = try boundary.create_handle(XmssSecretKey);
-        key.mutex = .init;
-        lean_xmss.key_gen(seed, &key.expanded);
-        assert(std.mem.eql(u8, &key.expanded.key_seed, seed));
-        assert(key.expanded.bottoms_count == 0);
+        errdefer boundary.destroy_handle(key);
+        key.storage = boundary.allocator.alloc(lean_xmss.Digest, nodes) catch {
+            return boundary.out_of_memory(@as(u64, nodes) * @sizeOf(lean_xmss.Digest));
+        };
+        assert(key.storage.len == nodes);
         return key;
     }
 
     fn destroy(key: *XmssSecretKey) void {
-        assert(key.expanded.bottoms_count <= lean_xmss.bottom_trees_cached_max);
-        assert(key.mutex.tryLock());
-        boundary.destroy_handle(key);
-    }
-
-    /// Hands the key out, or destroys it.
-    fn put(key: *XmssSecretKey, out: ?*?*Opaque) error{Failed}!void {
         assert(key.kind == handle_kind);
-        errdefer key.destroy();
-        try boundary.put_handle(XmssSecretKey, out, key, "secret-key");
-        assert(out.?.* == @as(*Opaque, @ptrCast(key)));
+        assert(key.storage.len <= lean_xmss.tree.storage_nodes_max);
+        boundary.allocator.free(key.storage);
+        boundary.destroy_handle(key);
     }
 };
 
 pub fn xmss_generate(out: ?*?*XmssSecretKey.Opaque) Error!void {
+    const slot = try boundary.handle_slot(XmssSecretKey, out, "secret-key");
     const seed = try random_seed();
-    const key = try XmssSecretKey.from_seed(&seed);
+    const nodes = lean_xmss.tree.storage_nodes(lean_xmss.LeafRange.all).?;
+    const key = try XmssSecretKey.create(nodes);
+    lean_xmss.key_gen(&seed, &key.expanded, key.storage);
     assert(std.mem.eql(u8, &key.expanded.key_seed, &seed));
-    assert(key.expanded.bottoms_count == 0);
-    try key.put(out);
+    assert(key.expanded.leaf_indices().first == 0);
+    slot.* = @ptrCast(key);
 }
 
-pub fn xmss_from_bytes(data: ?[*]const u8, length: u64, out: ?*?*XmssSecretKey.Opaque) Error!void {
+pub fn xmss_from_bytes(
+    data: ?[*]const u8,
+    length: u64,
+    out: ?*?*XmssSecretKey.Opaque,
+) Error!void {
+    const slot = try boundary.handle_slot(XmssSecretKey, out, "secret-key");
     const bytes = try boundary.bytes(data, length, "secret key");
     try errors.check_length(.xmss_secret_key, bytes, seed_bytes);
     assert(bytes.len == seed_bytes);
-    const key = try XmssSecretKey.from_seed(bytes[0..seed_bytes]);
+    const nodes = lean_xmss.tree.storage_nodes(lean_xmss.LeafRange.all).?;
+    const key = try XmssSecretKey.create(nodes);
+    lean_xmss.key_gen(bytes[0..seed_bytes], &key.expanded, key.storage);
     assert(std.mem.eql(u8, &key.expanded.key_seed, bytes));
-    try key.put(out);
+    slot.* = @ptrCast(key);
+}
+
+pub fn xmss_from_seed_pruned(
+    seed_data: ?[*]const u8,
+    seed_length: u64,
+    first: u32,
+    last: u32,
+    out: ?*?*XmssSecretKey.Opaque,
+) Error!void {
+    const slot = try boundary.handle_slot(XmssSecretKey, out, "secret-key");
+    const seed = try boundary.bytes32(seed_data, seed_length, "seed");
+    const leaves: lean_xmss.LeafRange = .{ .first = first, .last = last };
+    const nodes = lean_xmss.tree.storage_nodes(leaves) orelse {
+        return errors.fail(.{ .invalid_xmss_range = .{ .first = first, .last = last } });
+    };
+    const key = try XmssSecretKey.create(nodes);
+    key.expanded.init_pruned(seed, leaves, key.storage) catch unreachable;
+    assert(key.expanded.leaf_indices().first == first);
+    assert(key.expanded.leaf_indices().last == last);
+    slot.* = @ptrCast(key);
 }
 
 pub fn xmss_to_bytes(key_opaque: ?*XmssSecretKey.Opaque, out: ?*Buffer) Error!void {
@@ -101,15 +127,18 @@ pub fn xmss_to_bytes(key_opaque: ?*XmssSecretKey.Opaque, out: ?*Buffer) Error!vo
     assert(out.?.data.?[0] == key.expanded.key_seed[0]);
 }
 
-/// The key's trees, without any secret. Upstream: `cache_to_bytes`.
+/// The key's range and cached tree level, without any secret. Upstream: `cache_to_bytes`.
 pub fn xmss_cache_to_bytes(key_opaque: ?*XmssSecretKey.Opaque, out: ?*Buffer) Error!void {
     const key = try boundary.handle(XmssSecretKey, key_opaque, "secret-key");
-    var cache: [lean_xmss.cache_bytes_max]u8 = undefined;
-    key.mutex.lockUncancelable(boundary.io());
-    const bytes = key.expanded.cache_to_bytes(&cache);
-    key.mutex.unlock(boundary.io());
-    assert(bytes.len >= lean_xmss.tree.cached_tree_bytes);
-    assert(bytes.len <= lean_xmss.cache_bytes_max);
+    const total = key.expanded.cache_bytes();
+    assert(total <= 8 +
+        @as(u64, lean_xmss.tree.cached_nodes_max) * lean_xmss.hash.hash_bytes);
+    const cache = boundary.allocator.alloc(u8, @intCast(total)) catch {
+        return boundary.out_of_memory(total);
+    };
+    defer boundary.allocator.free(cache);
+    const bytes = key.expanded.cache_to_bytes(cache);
+    assert(bytes.len == total);
     try boundary.put_buffer(out, bytes);
 }
 
@@ -124,21 +153,22 @@ pub fn xmss_from_cache_bytes(
     cache_length: u64,
     out: ?*?*XmssSecretKey.Opaque,
 ) Error!void {
+    const slot = try boundary.handle_slot(XmssSecretKey, out, "secret-key");
     const seed = try boundary.bytes32(seed_data, seed_length, "seed");
     const public_key_bytes = try boundary.bytes(public_key_data, public_key_length, "public key");
     try errors.check_length(.xmss_public_key, public_key_bytes, lean_xmss.public_key_bytes);
     const public_key: lean_xmss.PublicKey = .from_bytes(public_key_bytes[0..32]);
     const cache = try boundary.bytes(cache_data, cache_length, "cache");
-    const key = try boundary.create_handle(XmssSecretKey);
-    key.mutex = .init;
-    key.expanded.from_cache_bytes(seed, &public_key, cache) catch {
-        key.expanded.bottoms_count = 0;
-        key.destroy();
+    const nodes = lean_xmss.tree.cache_storage_nodes(cache) orelse {
+        return errors.fail(.invalid_xmss_cache);
+    };
+    const key = try XmssSecretKey.create(nodes);
+    errdefer key.destroy();
+    key.expanded.from_cache_bytes(seed, &public_key, cache, key.storage) catch {
         return errors.fail(.invalid_xmss_cache);
     };
     assert(key.expanded.public_key.equal(&public_key));
-    assert(key.expanded.bottoms_count <= lean_xmss.bottom_trees_cached_max);
-    try key.put(out);
+    slot.* = @ptrCast(key);
 }
 
 pub fn xmss_public_key(key_opaque: ?*XmssSecretKey.Opaque, out: ?*Buffer) Error!void {
@@ -149,16 +179,21 @@ pub fn xmss_public_key(key_opaque: ?*XmssSecretKey.Opaque, out: ?*Buffer) Error!
     assert(out.?.len == lean_xmss.public_key_bytes);
 }
 
-/// Builds the bottom tree holding a leaf index, ahead of signing there. Upstream: `prepare`.
-pub fn xmss_prepare(key_opaque: ?*XmssSecretKey.Opaque, leaf_index: u32) Error!void {
+/// The leaf indices the key signs at, both ends included.
+/// Upstream: `lpq_xmss_secret_key_leaf_indices`.
+pub fn xmss_leaf_indices(
+    key_opaque: ?*XmssSecretKey.Opaque,
+    first_out: ?*u32,
+    last_out: ?*u32,
+) Error!void {
     const key = try boundary.handle(XmssSecretKey, key_opaque, "secret-key");
-    key.mutex.lockUncancelable(boundary.io());
-    defer key.mutex.unlock(boundary.io());
-    key.expanded.prepare(leaf_index);
-    assert(key.expanded.bottoms_count >= 1);
-    // The tree just prepared is the most recently used.
-    const last = &key.expanded.bottoms[key.expanded.bottoms_count - 1];
-    assert(last.tree.place.index == leaf_index >> lean_xmss.layer_height);
+    const msg = "leaf-index output pointers must not be null";
+    const first = first_out orelse return boundary.fail(msg, .{});
+    const last = last_out orelse return boundary.fail(msg, .{});
+    const range = key.expanded.leaf_indices();
+    assert(range.valid());
+    first.* = range.first;
+    last.* = range.last;
 }
 
 pub fn xmss_sign(
@@ -170,10 +205,11 @@ pub fn xmss_sign(
 ) Error!void {
     const key = try boundary.handle(XmssSecretKey, key_opaque, "secret-key");
     const message = try boundary.bytes32(message_data, message_length, "message");
+    if (!key.expanded.leaf_indices().contains(leaf_index)) {
+        return errors.fail(.{ .xmss_leaf_index = leaf_index });
+    }
     var signature: lean_xmss.Signature = undefined;
-    key.mutex.lockUncancelable(boundary.io());
     lean_xmss.sign(&key.expanded, message, leaf_index, &signature);
-    key.mutex.unlock(boundary.io());
     assert(signature.leaf_index == leaf_index);
     var encoded: [lean_xmss.signature_bytes]u8 = undefined;
     signature.to_bytes(&encoded);
@@ -233,22 +269,15 @@ pub const SphincsSecretKey = struct {
         assert(key.kind == handle_kind);
         return key;
     }
-
-    /// Hands the key out, or destroys it.
-    fn put(key: *SphincsSecretKey, out: ?*?*Opaque) error{Failed}!void {
-        assert(key.kind == handle_kind);
-        errdefer boundary.destroy_handle(key);
-        try boundary.put_handle(SphincsSecretKey, out, key, "secret-key");
-        assert(out.?.* == @as(*Opaque, @ptrCast(key)));
-    }
 };
 
 pub fn sphincs_generate(out: ?*?*SphincsSecretKey.Opaque) Error!void {
+    const slot = try boundary.handle_slot(SphincsSecretKey, out, "secret-key");
     const seed = try random_seed();
     const key = try SphincsSecretKey.from_seed(&seed);
     assert(std.mem.eql(u8, &key.seed, &seed));
     assert(key.kind == SphincsSecretKey.handle_kind);
-    try key.put(out);
+    slot.* = @ptrCast(key);
 }
 
 pub fn sphincs_from_seed(
@@ -256,11 +285,12 @@ pub fn sphincs_from_seed(
     seed_length: u64,
     out: ?*?*SphincsSecretKey.Opaque,
 ) Error!void {
+    const slot = try boundary.handle_slot(SphincsSecretKey, out, "secret-key");
     const seed = try boundary.bytes32(seed_data, seed_length, "seed");
     const key = try SphincsSecretKey.from_seed(seed);
     assert(std.mem.eql(u8, &key.seed, seed));
     assert(seed.len == seed_bytes);
-    try key.put(out);
+    slot.* = @ptrCast(key);
 }
 
 pub fn sphincs_from_bytes(
@@ -268,12 +298,13 @@ pub fn sphincs_from_bytes(
     length: u64,
     out: ?*?*SphincsSecretKey.Opaque,
 ) Error!void {
+    const slot = try boundary.handle_slot(SphincsSecretKey, out, "secret-key");
     const bytes = try boundary.bytes(data, length, "secret key");
     try errors.check_length(.sphincs_secret_key, bytes, seed_bytes);
     assert(bytes.len == seed_bytes);
     const key = try SphincsSecretKey.from_seed(bytes[0..seed_bytes]);
     assert(std.mem.eql(u8, &key.seed, bytes));
-    try key.put(out);
+    slot.* = @ptrCast(key);
 }
 
 pub fn sphincs_to_bytes(key_opaque: ?*SphincsSecretKey.Opaque, out: ?*Buffer) Error!void {

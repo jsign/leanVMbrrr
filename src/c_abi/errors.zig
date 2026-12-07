@@ -7,9 +7,7 @@
 const std = @import("std");
 const stdx = @import("../stdx.zig");
 const boundary = @import("boundary.zig");
-const sidecar_module = @import("../sidecar/sidecar.zig");
 const assert = stdx.assert;
-const Failure = sidecar_module.Failure;
 
 /// A fixed-length byte encoding, which names the culprit of a length error.
 /// Upstream: `Encoding`.
@@ -22,12 +20,16 @@ pub const Encoding = enum {
     sphincs_signature,
 };
 
-/// Upstream: `Error`. Its `Sidecar` variant, a reason this library words, is `sidecar` below.
+/// Upstream: `Error`.
 pub const Error = union(enum) {
     /// A byte encoding does not have its fixed length.
     invalid_length: struct { encoding: Encoding, expected: u64, actual: u64 },
+    /// A pruned leanXMSS key was asked for over an empty range of leaf indices.
+    invalid_xmss_range: struct { first: u32, last: u32 },
     /// Bytes that are not this leanXMSS key's tree cache.
     invalid_xmss_cache,
+    /// A leanXMSS signature asked for outside the key's range.
+    xmss_leaf_index: u32,
     /// A leanXMSS signature, at this leaf index, does not verify.
     xmss_verify: u32,
     sphincs_verify,
@@ -38,17 +40,22 @@ pub const Error = union(enum) {
     vrf_slot: u32,
     /// A VRF proof that does not open at this slot.
     vrf_verify: u64,
+    /// The prover already runs with another thread count.
+    setup_threads: struct { running: u64, threads: u64 },
+    /// More threads were asked for than the machine runs in parallel.
+    too_many_threads: struct { threads: u64, max: u64 },
     /// A raw leanXMSS signature handed to aggregation does not verify.
     invalid_xmss_input: struct { index: u64, leaf_index: u32 },
     invalid_sphincs_input: u64,
     too_many_children: struct { count: u64, max: u64 },
-    /// The sidecar refused to aggregate, and says why.
-    aggregation: *const Failure.Refused,
+    /// The prover refused to aggregate, and says why.
+    aggregation: []const u8,
+    /// The bytes do not start with an aggregate proof's deferred claim.
+    malformed_aggregate,
     /// A proof that does not prove the claims it was checked against.
     aggregate_rejected,
-    /// The sidecar cannot be reached, stopped, or is not a compatible leanVM sidecar.
-    sidecar: *const Failure,
-    sidecar_closed,
+    /// The process was forked while or after its parent started the prover or built its guest.
+    forked_after_setup,
 
     /// Upstream: `Display for Error`.
     pub fn write(err: Error, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -59,7 +66,17 @@ pub const Error = union(enum) {
                     encoding_text(length.encoding), length.expected, length.actual,
                 });
             },
+            .invalid_xmss_range => |range| {
+                assert(range.first > range.last);
+                try writer.print("leanXMSS leaf-index range from {d} to {d} is empty", .{
+                    range.first, range.last,
+                });
+            },
             .invalid_xmss_cache => try writer.writeAll("not this leanXMSS key's tree cache"),
+            .xmss_leaf_index => |leaf_index| try writer.print(
+                "leanXMSS leaf index {d} is outside the key's range",
+                .{leaf_index},
+            ),
             .xmss_verify => |leaf_index| try writer.print(
                 "leanXMSS signature at leaf index {d} does not verify",
                 .{leaf_index},
@@ -86,6 +103,21 @@ pub const Error = union(enum) {
 
     fn write_aggregation(err: Error, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (err) {
+            .setup_threads => |threads| {
+                assert(threads.running != threads.threads);
+                try writer.print(
+                    "the prover already started with {d} threads, not {d} " ++
+                        "(0: one per physical core)",
+                    .{ threads.running, threads.threads },
+                );
+            },
+            .too_many_threads => |threads| {
+                assert(threads.threads > threads.max);
+                try writer.print(
+                    "{d} prover threads asked for, but this machine runs at most {d} in parallel",
+                    .{ threads.threads, threads.max },
+                );
+            },
             .invalid_xmss_input => |input| try writer.print(
                 "leanXMSS input {d} (leaf index {d}) does not verify",
                 .{ input.index, input.leaf_index },
@@ -100,18 +132,20 @@ pub const Error = union(enum) {
                     children.max, children.count,
                 });
             },
-            .aggregation => |refused| {
-                try writer.writeAll("aggregation failed: ");
-                try refused.write_message(writer);
+            .aggregation => |reason| {
+                assert(reason.len > 0);
+                try writer.print("aggregation failed: {s}", .{reason});
             },
+            .malformed_aggregate => try writer.writeAll(
+                "malformed aggregate: the bytes are not a leanVM aggregate proof",
+            ),
             .aggregate_rejected => try writer.writeAll(
                 "the aggregate does not prove the given claims",
             ),
-            .sidecar => |failure| {
-                try writer.writeAll("leanVM sidecar: ");
-                try failure.write(writer);
-            },
-            .sidecar_closed => try writer.writeAll("the sidecar is closed"),
+            .forked_after_setup => try writer.writeAll(
+                "this process was forked while or after its parent started the prover or built " ++
+                    "its guest: prove in the parent, or in a process started without forking",
+            ),
             else => unreachable,
         }
     }
@@ -154,13 +188,6 @@ pub fn check_length(encoding: Encoding, bytes: []const u8, expected: u64) error{
     } });
 }
 
-/// The sidecar cannot be reached or started, for a reason this library words. Upstream: the
-/// `Sidecar` variant of `Error`, with the reasons of `bindings/rust/src/aggregate.rs`.
-pub fn sidecar(comptime format: []const u8, arguments: anytype) error{Failed} {
-    comptime assert(format.len > 0);
-    return boundary.fail("leanVM sidecar: " ++ format, arguments);
-}
-
 const testing = std.testing;
 
 fn expect_message(expected: []const u8, err: Error) !void {
@@ -179,16 +206,19 @@ test "c abi: errors say what upstream's say" {
     try expect_message("aggregation takes at most 16 children, got 17", .{
         .too_many_children = .{ .count = 17, .max = 16 },
     });
-    const failure: Failure = .{ .io = .{ .os = 2 } };
+    try expect_message("leanXMSS leaf-index range from 9 to 4 is empty", .{
+        .invalid_xmss_range = .{ .first = 9, .last = 4 },
+    });
+    try expect_message("leanXMSS leaf index 16 is outside the key's range", .{
+        .xmss_leaf_index = 16,
+    });
     try expect_message(
-        "leanVM sidecar: sidecar connection: No such file or directory (os error 2)",
-        .{ .sidecar = &failure },
+        "malformed aggregate: the bytes are not a leanVM aggregate proof",
+        .malformed_aggregate,
     );
-    const refused: Failure.Refused = .{
-        .rejection = .invalid_input,
-        .message = .{ .text = "nothing to publish" },
-    };
-    try expect_message("aggregation failed: nothing to publish", .{ .aggregation = &refused });
+    try expect_message("aggregation failed: nothing to publish", .{
+        .aggregation = "nothing to publish",
+    });
     try expect_message("VRF range 7..7 is empty or ends past 2^31", .{
         .invalid_vrf_range = .{ .start = 7, .end = 7 },
     });

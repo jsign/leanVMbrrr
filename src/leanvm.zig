@@ -21,7 +21,6 @@ pub const schemes = @import("schemes/schemes.zig");
 pub const da = @import("da/da.zig");
 pub const aggregation = @import("aggregation/aggregation.zig");
 pub const zkdsl = @import("zkdsl/zkdsl.zig");
-pub const sidecar = @import("sidecar/sidecar.zig");
 pub const c_abi = @import("c_abi/c_abi.zig");
 
 test {
@@ -44,12 +43,10 @@ test {
     _ = da;
     _ = aggregation;
     _ = zkdsl;
-    _ = sidecar;
     _ = c_abi;
     _ = @import("testing/vectors.zig");
     _ = @import("tidy.zig");
-    // The subsystems' test roots, for the test files only they reference: the workloads, the
-    // sidecar's server and binary.
+    // The subsystems' test roots, for test files only they reference (the workloads).
     _ = @import("core.zig");
     _ = @import("verifier.zig");
     _ = @import("schemes.zig");
@@ -60,6 +57,5 @@ test {
     _ = @import("vm.zig");
     _ = @import("prover.zig");
     _ = @import("aggregation.zig");
-    _ = @import("sidecar.zig");
     _ = @import("zkdsl.zig");
 }

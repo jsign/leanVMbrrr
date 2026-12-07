@@ -27,6 +27,10 @@ pub fn build(b: *std.Build) void {
     // One module for the options: a file belongs to exactly one module.
     const options_module = options.createModule();
     leanvm.addImport("build_options", options_module);
+    // The aggregation C ABI compiles the embedded guest source on demand.
+    leanvm.addAnonymousImport("guest_source", .{
+        .root_source_file = b.path("guests/lean_ethereum.py"),
+    });
 
     const test_filters = b.option(
         []const []const u8,
@@ -66,7 +70,6 @@ pub fn build(b: *std.Build) void {
     build_bench_pcs(b, .{ .options = options_module });
     build_bench_execute(b, .{ .options = options_module });
     build_native(b, .{ .target = target });
-    build_sidecar(b);
 }
 
 /// `bench:kernels` measures the kernels of `src/kernels/` in isolation, and installs the binary
@@ -274,8 +277,6 @@ fn build_vectors(b: *std.Build, context: struct {
 /// `lib:native` builds `liblean_pq_native.a`, the `lpq_*` C ABI of `include/lean_pq_native.h`,
 /// and installs it with the header. It is ReleaseSafe unless `-Dnative-optimize` says otherwise.
 /// `test:binding-zig` and `test:binding-go` run upstream's Zig and Go bindings' tests against it.
-/// Their aggregating tests need a running sidecar, as upstream's do: set `LEANVM_SIDECAR_SOCKET`
-/// to its socket and `LEANVM_SIDECAR_BIN` to a `leanvm-sidecar` executable.
 fn build_native(b: *std.Build, context: struct {
     target: std.Build.ResolvedTarget,
 }) void {
@@ -296,6 +297,9 @@ fn build_native(b: *std.Build, context: struct {
             .optimize = optimize,
             .link_libc = true,
         }),
+    });
+    library.root_module.addAnonymousImport("guest_source", .{
+        .root_source_file = b.path("guests/lean_ethereum.py"),
     });
     // A C program links the archive alone, so it carries the compiler's runtime.
     library.bundle_compiler_rt = true;
@@ -339,7 +343,7 @@ fn build_native(b: *std.Build, context: struct {
         .imports = &.{.{ .name = "lean_pq", .module = lean_pq }},
     }) });
     const zig_tests_run = b.addRunArtifact(zig_tests);
-    // The tests talk to a sidecar, which the build cache does not see: always run them.
+    // Tests read runtime state/system resources outside the build graph: always run them.
     zig_tests_run.has_side_effects = true;
     b.step("test:binding-zig", "Run upstream's Zig binding tests against liblean_pq_native.a")
         .dependOn(&zig_tests_run.step);
@@ -354,30 +358,4 @@ fn build_native(b: *std.Build, context: struct {
     go_tests.has_side_effects = true;
     b.step("test:binding-go", "Run upstream's Go binding tests against liblean_pq_native.a")
         .dependOn(&go_tests.step);
-}
-
-/// `leanvm-sidecar` builds and installs the sidecar binary, which proves and verifies for the
-/// bindings over a Unix socket. It is ReleaseSafe unless `-Dsidecar-optimize` says otherwise,
-/// and always built for this machine's CPU, as upstream's is run where it is built.
-fn build_sidecar(b: *std.Build) void {
-    const optimize = b.option(
-        std.builtin.Optimize,
-        "sidecar-optimize",
-        "Optimize mode of leanvm-sidecar (default: safe)",
-    ) orelse .safe;
-    // `src/leanvm_sidecar.zig` is a thin root over `src/cli/leanvm_sidecar.zig`, which imports
-    // the sidecar and the prover by path.
-    const module = b.createModule(.{
-        .root_source_file = b.path("src/leanvm_sidecar.zig"),
-        .target = b.graph.host,
-        .optimize = optimize,
-    });
-    // The guest's source is compiled at startup, so it is embedded: the binary runs from any
-    // directory, and nothing else is read.
-    module.addAnonymousImport("guest_source", .{
-        .root_source_file = b.path("guests/lean_ethereum.py"),
-    });
-    const sidecar = b.addExecutable(.{ .name = "leanvm-sidecar", .root_module = module });
-    b.step("leanvm-sidecar", "Build and install the leanvm-sidecar binary")
-        .dependOn(&b.addInstallArtifact(sidecar, .{}).step);
 }

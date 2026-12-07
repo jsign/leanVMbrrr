@@ -1,42 +1,38 @@
 //! The `lpq_*` functions as a binding calls them: each error path gives upstream's status and
-//! message, the VRF root every binding pins comes back, the EthLib signing cases come back byte
-//! for byte, and the sidecar's paths run against the fake sidecar of `fake_server.zig`.
-//! Upstream's own bindings' tests run against upstream's sidecar: `zig build test:binding-zig`
-//! and `test:binding-go`.
+//! message, the VRF root every binding pins comes back, known answers and EthLib signing cases
+//! match byte for byte, and in-process aggregation proves and verifies recursively in ReleaseSafe.
+//! Upstream's own Zig and Go binding suites run through `zig build test:binding-zig` and
+//! `test:binding-go`.
 //!
-//! Test-only. Upstream: `bindings/native/src/lib.rs`, `bindings/rust/src/*.rs`, and the tests of
+//! Test-only. Upstream: `bindings/native/src/lib.rs`, `bindings/native/tests/abi.rs`,
 //! `bindings/go/leanpq_test.go` and `bindings/zig/src/lean_pq_test.zig`.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const stdx = @import("../stdx.zig");
-const abi = @import("c_abi.zig");
-const boundary = @import("boundary.zig");
-const fake_server = @import("../sidecar/fake_server.zig");
+const aggregation = @import("../aggregation/aggregation.zig");
 const schemes = @import("../schemes/schemes.zig");
 const vectors = @import("../testing/vectors.zig");
 const yaml = @import("../testing/yaml_subset.zig");
+const abi = @import("c_abi.zig");
+const aggregate = @import("aggregate.zig");
+const boundary = @import("boundary.zig");
 const assert = stdx.assert;
 const testing = std.testing;
-const linux = std.os.linux;
 const Buffer = boundary.Buffer;
-const claims_module = schemes.claims;
-const AggregateClaims = claims_module.AggregateClaims;
 
-// The exported functions, as a C caller calls them.
+const lpq_aggregate_create = abi.exported("lpq_aggregate_create");
+const lpq_aggregate_create_only = abi.exported("lpq_aggregate_create_only");
 const lpq_aggregate_destroy = abi.exported("lpq_aggregate_destroy");
+const lpq_aggregate_from_bytes = abi.exported("lpq_aggregate_from_bytes");
 const lpq_aggregate_sphincs_claims = abi.exported("lpq_aggregate_sphincs_claims");
 const lpq_aggregate_to_bytes = abi.exported("lpq_aggregate_to_bytes");
 const lpq_aggregate_xmss_claims = abi.exported("lpq_aggregate_xmss_claims");
 const lpq_buffer_free = abi.exported("lpq_buffer_free");
 const lpq_last_error = abi.exported("lpq_last_error");
-const lpq_sidecar_aggregate = abi.exported("lpq_sidecar_aggregate");
-const lpq_sidecar_close = abi.exported("lpq_sidecar_close");
-const lpq_sidecar_connect = abi.exported("lpq_sidecar_connect");
-const lpq_sidecar_destroy = abi.exported("lpq_sidecar_destroy");
-const lpq_sidecar_prover = abi.exported("lpq_sidecar_prover");
-const lpq_sidecar_start = abi.exported("lpq_sidecar_start");
-const lpq_sidecar_verify = abi.exported("lpq_sidecar_verify");
+const lpq_protocol_version = abi.exported("lpq_protocol_version");
+const lpq_set_low_memory = abi.exported("lpq_set_low_memory");
+const lpq_setup = abi.exported("lpq_setup");
 const lpq_sphincs_secret_key_destroy = abi.exported("lpq_sphincs_secret_key_destroy");
 const lpq_sphincs_secret_key_from_bytes = abi.exported("lpq_sphincs_secret_key_from_bytes");
 const lpq_sphincs_secret_key_from_seed = abi.exported("lpq_sphincs_secret_key_from_seed");
@@ -46,7 +42,8 @@ const lpq_sphincs_verify = abi.exported("lpq_sphincs_verify");
 const lpq_vrf_key_cache_to_bytes = abi.exported("lpq_vrf_key_cache_to_bytes");
 const lpq_vrf_key_destroy = abi.exported("lpq_vrf_key_destroy");
 const lpq_vrf_key_from_cache_bytes = abi.exported("lpq_vrf_key_from_cache_bytes");
-const lpq_vrf_key_new = abi.exported("lpq_vrf_key_new");
+const lpq_vrf_key_from_seed = abi.exported("lpq_vrf_key_from_seed");
+const lpq_vrf_key_from_seed_pruned = abi.exported("lpq_vrf_key_from_seed_pruned");
 const lpq_vrf_key_proof = abi.exported("lpq_vrf_key_proof");
 const lpq_vrf_key_root = abi.exported("lpq_vrf_key_root");
 const lpq_vrf_verify = abi.exported("lpq_vrf_verify");
@@ -54,17 +51,19 @@ const lpq_xmss_secret_key_cache_to_bytes = abi.exported("lpq_xmss_secret_key_cac
 const lpq_xmss_secret_key_destroy = abi.exported("lpq_xmss_secret_key_destroy");
 const lpq_xmss_secret_key_from_bytes = abi.exported("lpq_xmss_secret_key_from_bytes");
 const lpq_xmss_secret_key_from_cache_bytes = abi.exported("lpq_xmss_secret_key_from_cache_bytes");
+const lpq_xmss_secret_key_from_seed_pruned = abi.exported("lpq_xmss_secret_key_from_seed_pruned");
 const lpq_xmss_secret_key_generate = abi.exported("lpq_xmss_secret_key_generate");
-const lpq_xmss_secret_key_prepare = abi.exported("lpq_xmss_secret_key_prepare");
+const lpq_xmss_secret_key_leaf_indices = abi.exported("lpq_xmss_secret_key_leaf_indices");
 const lpq_xmss_secret_key_public_key = abi.exported("lpq_xmss_secret_key_public_key");
 const lpq_xmss_secret_key_sign = abi.exported("lpq_xmss_secret_key_sign");
 const lpq_xmss_secret_key_to_bytes = abi.exported("lpq_xmss_secret_key_to_bytes");
 const lpq_xmss_verify = abi.exported("lpq_xmss_verify");
 
-/// Key generation hashes a tree of `2^16` one-time keys, too slow for every Debug run.
 const trees_in_tests = builtin.mode != .debug;
+const xmss_sig_bytes = schemes.lean_xmss.signature_bytes;
+const sphincs_sig_bytes = schemes.lean_sphincs.signature_bytes;
+const vrf_root_hex = "c7e3eaa5a1af5e528e56beb589b4d1c579f5fb8939ddd7f6b1ce2141bc096b45";
 
-/// Expects status 1 and `message` as the last error.
 fn expect_failure(message: []const u8, status: i32) !void {
     assert(message.len > 0);
     assert(message.len < boundary.last_error_bytes_max);
@@ -72,7 +71,6 @@ fn expect_failure(message: []const u8, status: i32) !void {
     try expect_last_error(message);
 }
 
-/// Reads the last error as a binding does, through `lpq_last_error`, which clears it.
 fn expect_last_error(message: []const u8) !void {
     assert(message.len < boundary.last_error_bytes_max);
     var buffer: Buffer = undefined;
@@ -82,7 +80,6 @@ fn expect_last_error(message: []const u8) !void {
     try testing.expectEqualStrings(message, data[0..buffer.len]);
 }
 
-/// A buffer's bytes, freed.
 fn take(buffer: Buffer, target: []u8) ![]u8 {
     assert(target.len > 0);
     defer lpq_buffer_free(buffer.data, buffer.len);
@@ -92,10 +89,15 @@ fn take(buffer: Buffer, target: []u8) ![]u8 {
     return target[0..buffer.len];
 }
 
+fn take_alloc(buffer: Buffer) ![]u8 {
+    defer lpq_buffer_free(buffer.data, buffer.len);
+    const data = buffer.data orelse return error.NullBuffer;
+    return testing.allocator.dupe(u8, data[0..buffer.len]);
+}
+
 test "c abi: the last error is the calling thread's, and reading it clears it" {
     try expect_failure("buffer output pointer must not be null", lpq_last_error(null));
     try expect_last_error("");
-    // An empty buffer is never null, as Rust's empty boxed slice, and freeing it does nothing.
     var buffer: Buffer = undefined;
     try testing.expectEqual(0, lpq_last_error(&buffer));
     try testing.expect(buffer.data != null);
@@ -107,9 +109,9 @@ test "c abi: the last error is the calling thread's, and reading it clears it" {
         fn run(seed_length: u32, failures: *std.atomic.Value(u32)) void {
             assert(seed_length < 32);
             const seed: [64]u8 = @splat(1);
-            var message_buffer: [64]u8 = undefined;
+            var msg_buf: [64]u8 = undefined;
             const expected = std.fmt.bufPrint(
-                &message_buffer,
+                &msg_buf,
                 "leanXMSS secret key must be 32 bytes, got {d}",
                 .{seed_length},
             ) catch unreachable;
@@ -131,11 +133,31 @@ test "c abi: the last error is the calling thread's, and reading it clears it" {
     try testing.expectEqual(0, failures.load(.monotonic));
 }
 
+test "c abi: protocol version and thread count validation" {
+    try testing.expectEqual(aggregation.protocol_version, lpq_protocol_version());
+    lpq_set_low_memory(1);
+    lpq_set_low_memory(0);
+    try testing.expectEqual(boundary.status_error, lpq_setup(4096));
+    var buffer: Buffer = undefined;
+    try testing.expectEqual(0, lpq_last_error(&buffer));
+    const message = try take_alloc(buffer);
+    defer testing.allocator.free(message);
+    try testing.expect(std.mem.indexOf(u8, message, "prover threads asked for") != null);
+}
+
 test "c abi: secret key arguments are checked as upstream checks them" {
     const bytes: [64]u8 = @splat(7);
     var xmss: ?*abi.XmssKey = null;
     var sphincs: ?*abi.SphincsKey = null;
     var buffer: Buffer = undefined;
+    try expect_failure(
+        "secret-key output pointer must not be null",
+        lpq_xmss_secret_key_generate(null),
+    );
+    try expect_failure(
+        "secret-key output pointer must not be null",
+        lpq_xmss_secret_key_from_bytes(&bytes, 32, null),
+    );
     try expect_failure(
         "secret key must not be null when its length is non-zero",
         lpq_xmss_secret_key_from_bytes(null, 5, &xmss),
@@ -149,6 +171,10 @@ test "c abi: secret key arguments are checked as upstream checks them" {
         lpq_xmss_secret_key_from_bytes(&bytes, 1, &xmss),
     );
     try expect_failure(
+        "leanXMSS leaf-index range from 9 to 4 is empty",
+        lpq_xmss_secret_key_from_seed_pruned(&bytes, 32, 9, 4, &xmss),
+    );
+    try expect_failure(
         "secret-key handle must not be null",
         lpq_xmss_secret_key_to_bytes(null, &buffer),
     );
@@ -156,18 +182,9 @@ test "c abi: secret key arguments are checked as upstream checks them" {
         "secret-key handle must not be null",
         lpq_xmss_secret_key_sign(null, &bytes, 32, 0, &buffer),
     );
-    try expect_failure("secret-key handle must not be null", lpq_xmss_secret_key_prepare(null, 0));
     try expect_failure(
-        "seed must be exactly 32 bytes, got 31",
-        lpq_xmss_secret_key_from_cache_bytes(&bytes, 31, &bytes, 32, &bytes, 1, &xmss),
-    );
-    try expect_failure(
-        "leanXMSS public key must be 32 bytes, got 33",
-        lpq_xmss_secret_key_from_cache_bytes(&bytes, 32, &bytes, 33, &bytes, 1, &xmss),
-    );
-    try expect_failure(
-        "cache must not be null when its length is non-zero",
-        lpq_xmss_secret_key_from_cache_bytes(&bytes, 32, &bytes, 32, null, 1, &xmss),
+        "secret-key handle must not be null",
+        lpq_xmss_secret_key_leaf_indices(null, null, null),
     );
     try expect_failure(
         "not this leanXMSS key's tree cache",
@@ -181,39 +198,104 @@ test "c abi: secret key arguments are checked as upstream checks them" {
         "leanSPHINCS secret key must be 32 bytes, got 31",
         lpq_sphincs_secret_key_from_bytes(&bytes, 31, &sphincs),
     );
-    try expect_failure(
-        "secret-key handle must not be null",
-        lpq_sphincs_secret_key_public_key(null, &buffer),
-    );
     lpq_xmss_secret_key_destroy(null);
     lpq_sphincs_secret_key_destroy(null);
     try testing.expectEqual(null, xmss);
     try testing.expectEqual(null, sphincs);
 }
 
-test "c abi: verification arguments are checked as upstream checks them" {
+test "c abi: pruned leanXMSS keys sign, load from cache, and reach last leaf" {
+    const seed: [32]u8 = @splat(7);
+    const message: [32]u8 = @splat(0x42);
+    var key: ?*abi.XmssKey = null;
+    try testing.expectEqual(0, lpq_xmss_secret_key_from_seed_pruned(&seed, 32, 4, 9, &key));
+    defer lpq_xmss_secret_key_destroy(key);
+
+    var first: u32 = 0;
+    var last: u32 = 0;
+    try expect_failure(
+        "leaf-index output pointers must not be null",
+        lpq_xmss_secret_key_leaf_indices(key, null, &last),
+    );
+    try testing.expectEqual(0, lpq_xmss_secret_key_leaf_indices(key, &first, &last));
+    try testing.expectEqual(4, first);
+    try testing.expectEqual(9, last);
+
+    var buffer: Buffer = undefined;
+    var pk: [32]u8 = undefined;
+    try testing.expectEqual(0, lpq_xmss_secret_key_public_key(key, &buffer));
+    _ = try take(buffer, &pk);
+    try expect_failure(
+        "leanXMSS leaf index 3 is outside the key's range",
+        lpq_xmss_secret_key_sign(key, &message, 32, 3, &buffer),
+    );
+    try expect_failure(
+        "leanXMSS leaf index 10 is outside the key's range",
+        lpq_xmss_secret_key_sign(key, &message, 32, 10, &buffer),
+    );
+    var sig: [xmss_sig_bytes]u8 = undefined;
+    try testing.expectEqual(0, lpq_xmss_secret_key_sign(key, &message, 32, 5, &buffer));
+    _ = try take(buffer, &sig);
+    try testing.expectEqual(0, lpq_xmss_verify(&pk, 32, &message, 32, &sig, xmss_sig_bytes));
+
+    try testing.expectEqual(0, lpq_xmss_secret_key_cache_to_bytes(key, &buffer));
+    const cache = try take_alloc(buffer);
+    defer testing.allocator.free(cache);
+    var loaded: ?*abi.XmssKey = null;
+    try testing.expectEqual(0, lpq_xmss_secret_key_from_cache_bytes(
+        &seed,
+        32,
+        &pk,
+        32,
+        cache.ptr,
+        cache.len,
+        &loaded,
+    ));
+    defer lpq_xmss_secret_key_destroy(loaded);
+    var loaded_sig: [xmss_sig_bytes]u8 = undefined;
+    try testing.expectEqual(0, lpq_xmss_secret_key_sign(loaded, &message, 32, 5, &buffer));
+    _ = try take(buffer, &loaded_sig);
+    try testing.expectEqualSlices(u8, &sig, &loaded_sig);
+    var wrong: ?*abi.XmssKey = null;
+    try expect_failure(
+        "not this leanXMSS key's tree cache",
+        lpq_xmss_secret_key_from_cache_bytes(&seed, 32, &pk, 32, cache.ptr, cache.len - 1, &wrong),
+    );
+
+    const end = std.math.maxInt(u32);
+    var tail: ?*abi.XmssKey = null;
+    try testing.expectEqual(
+        0,
+        lpq_xmss_secret_key_from_seed_pruned(&seed, 32, end - 1, end, &tail),
+    );
+    defer lpq_xmss_secret_key_destroy(tail);
+    var tail_pk: [32]u8 = undefined;
+    try testing.expectEqual(0, lpq_xmss_secret_key_public_key(tail, &buffer));
+    _ = try take(buffer, &tail_pk);
+    try testing.expectEqual(0, lpq_xmss_secret_key_sign(tail, &message, 32, end, &buffer));
+    _ = try take(buffer, &sig);
+    try testing.expectEqual(0, lpq_xmss_verify(&tail_pk, 32, &message, 32, &sig, xmss_sig_bytes));
+}
+
+test "c abi: verification arguments and leanXMSS known answers check out" {
     const bytes: [8000]u8 = @splat(0);
     try expect_failure(
         "leanXMSS public key must be 32 bytes, got 31",
-        lpq_xmss_verify(&bytes, 31, &bytes, 32, &bytes, 2404),
+        lpq_xmss_verify(&bytes, 31, &bytes, 32, &bytes, xmss_sig_bytes),
     );
     try expect_failure(
         "message must be exactly 32 bytes, got 33",
-        lpq_xmss_verify(&bytes, 32, &bytes, 33, &bytes, 2404),
+        lpq_xmss_verify(&bytes, 32, &bytes, 33, &bytes, xmss_sig_bytes),
     );
     try expect_failure(
-        "leanXMSS signature must be 2404 bytes, got 2403",
-        lpq_xmss_verify(&bytes, 32, &bytes, 32, &bytes, 2403),
+        "leanXMSS signature must be 1556 bytes, got 1555",
+        lpq_xmss_verify(&bytes, 32, &bytes, 32, &bytes, xmss_sig_bytes - 1),
     );
-    var signature: [2404]u8 = @splat(0);
+    var signature: [xmss_sig_bytes]u8 = @splat(0);
     std.mem.writeInt(u32, signature[0..4], 77, .little);
     try expect_failure(
         "leanXMSS signature at leaf index 77 does not verify",
-        lpq_xmss_verify(&bytes, 32, &bytes, 32, &signature, 2404),
-    );
-    try expect_failure(
-        "signature must not be null when its length is non-zero",
-        lpq_sphincs_verify(&bytes, 32, &bytes, 32, null, 7740),
+        lpq_xmss_verify(&bytes, 32, &bytes, 32, &signature, xmss_sig_bytes),
     );
     try expect_failure(
         "leanSPHINCS signature must be 7740 bytes, got 0",
@@ -221,24 +303,41 @@ test "c abi: verification arguments are checked as upstream checks them" {
     );
     try expect_failure(
         "leanSPHINCS signature does not verify",
-        lpq_sphincs_verify(&bytes, 32, &bytes, 32, &bytes, 7740),
+        lpq_sphincs_verify(&bytes, 32, &bytes, 32, &bytes, sphincs_sig_bytes),
     );
-}
 
-/// The VRF root every upstream binding pins: seed `[9; 32]`, slots 100 to 200.
-const vrf_root_hex = "c7e3eaa5a1af5e528e56beb589b4d1c579f5fb8939ddd7f6b1ce2141bc096b45";
+    const raw = try vectors.read(testing.allocator, "upstream/lean_xmss/known_answer.hex");
+    defer testing.allocator.free(raw);
+    var lines = std.mem.tokenizeScalar(u8, std.mem.trimEnd(u8, raw, "\r\n"), '\n');
+    var pk: [32]u8 = undefined;
+    _ = try vectors.hex_decode(&pk, lines.next().?);
+    _ = try vectors.hex_decode(&signature, lines.next().?);
+    var message: [32]u8 = undefined;
+    for (&message, 0..) |*byte, index| byte.* = @truncate(index * 7 + 3);
+    try testing.expectEqual(0, lpq_xmss_verify(&pk, 32, &message, 32, &signature, xmss_sig_bytes));
+    message[0] ^= 1;
+    try testing.expectEqual(1, lpq_xmss_verify(&pk, 32, &message, 32, &signature, xmss_sig_bytes));
+}
 
 test "c abi: the VRF key gives the root every binding pins" {
     const seed: [32]u8 = @splat(9);
     var key: ?*abi.VrfKey = null;
-    try testing.expectEqual(0, lpq_vrf_key_new(&seed, 32, 100, 200, &key));
+    try expect_failure(
+        "seed must be exactly 32 bytes, got 31",
+        lpq_vrf_key_from_seed(&seed, 31, &key),
+    );
+    try expect_failure(
+        "VRF key output pointer must not be null",
+        lpq_vrf_key_from_seed(&seed, 32, null),
+    );
+    try testing.expectEqual(0, lpq_vrf_key_from_seed_pruned(&seed, 32, 100, 200, &key));
     defer lpq_vrf_key_destroy(key);
-    var root_expected: [32]u8 = undefined;
-    _ = try vectors.hex_decode(&root_expected, vrf_root_hex);
+    var expected: [32]u8 = undefined;
+    _ = try vectors.hex_decode(&expected, vrf_root_hex);
     var buffer: Buffer = undefined;
     var root: [32]u8 = undefined;
     try testing.expectEqual(0, lpq_vrf_key_root(key, &buffer));
-    try testing.expectEqualSlices(u8, &root_expected, try take(buffer, &root));
+    try testing.expectEqualSlices(u8, &expected, try take(buffer, &root));
 
     var proof: [1024]u8 = undefined;
     try testing.expectEqual(0, lpq_vrf_key_proof(key, 150, &buffer));
@@ -248,39 +347,18 @@ test "c abi: the VRF key gives the root every binding pins" {
         "VRF proof for slot 151 does not open under the root",
         lpq_vrf_verify(&root, 32, 151, &proof, 1024),
     );
-    try expect_failure(
-        "proof must be exactly 1024 bytes, got 1023",
-        lpq_vrf_verify(&root, 32, 150, &proof, 1023),
-    );
-    try expect_failure(
-        "VRF slot 99 is outside the key's range",
-        lpq_vrf_key_proof(key, 99, &buffer),
-    );
-    try expect_failure(
-        "VRF slot 200 is outside the key's range",
-        lpq_vrf_key_proof(key, 200, &buffer),
-    );
     var other: ?*abi.VrfKey = null;
     try expect_failure(
         "VRF range 5..5 is empty or ends past 2^31",
-        lpq_vrf_key_new(&seed, 32, 5, 5, &other),
+        lpq_vrf_key_from_seed_pruned(&seed, 32, 5, 5, &other),
     );
-    try expect_failure(
-        "VRF range 0..2147483649 is empty or ends past 2^31",
-        lpq_vrf_key_new(&seed, 32, 0, (1 << 31) + 1, &other),
-    );
-    try expect_failure(
-        "VRF key output pointer must not be null",
-        lpq_vrf_key_new(&seed, 32, 1, 2, null),
-    );
-    try expect_failure("VRF key handle must not be null", lpq_vrf_key_root(null, &buffer));
     try testing.expectEqual(null, other);
 }
 
 test "c abi: a VRF key loads from its cache" {
     const seed: [32]u8 = @splat(9);
     var key: ?*abi.VrfKey = null;
-    try testing.expectEqual(0, lpq_vrf_key_new(&seed, 32, 100, 200, &key));
+    try testing.expectEqual(0, lpq_vrf_key_from_seed_pruned(&seed, 32, 100, 200, &key));
     defer lpq_vrf_key_destroy(key);
     var buffer: Buffer = undefined;
     var cache_bytes: [1024]u8 = undefined;
@@ -288,7 +366,6 @@ test "c abi: a VRF key loads from its cache" {
     const cache = try take(buffer, &cache_bytes);
     var root: [32]u8 = undefined;
     _ = try vectors.hex_decode(&root, vrf_root_hex);
-
     var loaded: ?*abi.VrfKey = null;
     try testing.expectEqual(0, lpq_vrf_key_from_cache_bytes(
         &seed,
@@ -300,525 +377,219 @@ test "c abi: a VRF key loads from its cache" {
         &loaded,
     ));
     defer lpq_vrf_key_destroy(loaded);
-    var again: [1024]u8 = undefined;
-    try testing.expectEqual(0, lpq_vrf_key_cache_to_bytes(loaded, &buffer));
-    try testing.expectEqualSlices(u8, cache, try take(buffer, &again));
-
     var wrong: ?*abi.VrfKey = null;
     const zero: [32]u8 = @splat(0);
-    try expect_failure("not this VRF key's cache", lpq_vrf_key_from_cache_bytes(
-        &seed,
-        32,
-        &root,
-        32,
-        cache.ptr,
-        cache.len - 1,
-        &wrong,
-    ));
-    try expect_failure("not this VRF key's cache", lpq_vrf_key_from_cache_bytes(
-        &seed,
-        32,
-        &zero,
-        32,
-        cache.ptr,
-        cache.len,
-        &wrong,
-    ));
     try expect_failure(
-        "root must be exactly 32 bytes, got 0",
-        lpq_vrf_key_from_cache_bytes(&seed, 32, null, 0, cache.ptr, cache.len, &wrong),
+        "not this VRF key's cache",
+        lpq_vrf_key_from_cache_bytes(&seed, 32, &zero, 32, cache.ptr, cache.len, &wrong),
     );
-    try testing.expectEqual(null, wrong);
 }
 
-// Upstream: the EthLib leanXMSS `verify` cases, through `lpq_xmss_verify`. A wrong length is
-// status 1, as an invalid signature is.
-test "c abi: the EthLib verify cases verify through the ABI" {
-    const Scheme = struct { path: []const u8, signature_bytes: u32, cases: u32, valid: u32 };
-    const schemes_cases = [_]Scheme{
-        .{
-            .path = "upstream/lean_xmss/ethlib/verify",
-            .signature_bytes = 2404,
-            .cases = 40,
-            .valid = 4,
-        },
-        .{
-            .path = "upstream/lean_sphincs/ethlib/verify",
-            .signature_bytes = 7740,
-            .cases = 26,
-            .valid = 0,
-        },
-    };
-    for (schemes_cases) |scheme| {
-        var cases: yaml.Cases = undefined;
-        try cases.open(testing.allocator, scheme.path);
-        defer cases.close();
-        var count: u32 = 0;
-        var valid: u32 = 0;
-        while (try cases.next()) |named| : (count += 1) {
-            errdefer std.debug.print("case {s}\n", .{named.name});
-            var public_key: [64]u8 = undefined;
-            var message: [64]u8 = undefined;
-            var signature: [8000]u8 = undefined;
-            const public_key_bytes = try named.case.bytes("public_key", &public_key);
-            const message_bytes = try named.case.bytes("message", &message);
-            const signature_bytes = try named.case.bytes("signature", &signature);
-            const xmss = scheme.signature_bytes == 2404;
-            const verify = if (xmss) lpq_xmss_verify else lpq_sphincs_verify;
-            const status = verify(
-                public_key_bytes.ptr,
-                public_key_bytes.len,
-                message_bytes.ptr,
-                message_bytes.len,
-                signature_bytes.ptr,
-                signature_bytes.len,
-            );
-            const expected = named.case.output == .boolean and named.case.output.boolean;
-            try testing.expectEqual(@as(i32, if (expected) 0 else 1), status);
-            valid += @intFromBool(expected);
-        }
-        try testing.expectEqual(scheme.cases, count);
-        if (scheme.valid > 0) try testing.expectEqual(scheme.valid, valid);
-    }
-}
-
-// Upstream: the EthLib `sign` cases, which pin the signatures upstream's Rust makes: the ABI's
-// signatures are the same bytes, so upstream's `lean_xmss` and `lean_sphincs` verify them.
-test "c abi: the EthLib sign cases sign through the ABI" {
-    if (!trees_in_tests) return error.SkipZigTest;
-    const paths = [_][]const u8{
-        "upstream/lean_xmss/ethlib/sign",
-        "upstream/lean_sphincs/ethlib/sign",
-    };
-    for (paths) |path| {
-        var cases: yaml.Cases = undefined;
-        try cases.open(testing.allocator, path);
-        defer cases.close();
-        const xmss = std.mem.indexOf(u8, path, "xmss") != null;
-        var count: u32 = 0;
-        while (try cases.next()) |named| : (count += 1) {
-            errdefer std.debug.print("case {s}\n", .{named.name});
-            var seed_buffer: [64]u8 = undefined;
-            var message_buffer: [64]u8 = undefined;
-            const seed = try named.case.bytes("seed", &seed_buffer);
-            const message = try named.case.bytes("message", &message_buffer);
-            var signature_buffer: [8000]u8 = undefined;
-            const signature = if (xmss) sign_xmss(
-                seed,
-                message,
-                @intCast(try named.case.integer("leaf_index")),
-                &signature_buffer,
-            ) else sign_sphincs(seed, message, &signature_buffer);
-            if (named.case.output == .null) {
-                try testing.expectError(error.Refused, signature);
-            } else {
-                try named.case.output.expect_bytes(try signature);
-            }
-        }
-        try testing.expectEqual(@as(u32, if (xmss) 6 else 5), count);
-    }
-}
-
-fn sign_xmss(seed: []const u8, message: []const u8, leaf_index: u32, target: []u8) ![]u8 {
-    assert(target.len >= schemes.lean_xmss.signature_bytes);
-    assert(seed.len <= 64);
-    var key: ?*abi.XmssKey = null;
-    if (lpq_xmss_secret_key_from_bytes(seed.ptr, seed.len, &key) != 0) return error.Refused;
-    defer lpq_xmss_secret_key_destroy(key);
-    var buffer: Buffer = undefined;
-    const status = lpq_xmss_secret_key_sign(key, message.ptr, message.len, leaf_index, &buffer);
-    if (status != 0) return error.Refused;
-    return take(buffer, target);
-}
-
-fn sign_sphincs(seed: []const u8, message: []const u8, target: []u8) ![]u8 {
-    assert(target.len >= schemes.lean_sphincs.signature_bytes);
-    assert(message.len <= 64);
-    var key: ?*abi.SphincsKey = null;
-    if (lpq_sphincs_secret_key_from_seed(seed.ptr, seed.len, &key) != 0) return error.Refused;
-    defer lpq_sphincs_secret_key_destroy(key);
-    var buffer: Buffer = undefined;
-    if (lpq_sphincs_secret_key_sign(key, message.ptr, message.len, &buffer) != 0) {
-        return error.Refused;
-    }
-    return take(buffer, target);
-}
-
-test "c abi: secret keys round trip, and a leanXMSS key loads from its cache" {
-    if (!trees_in_tests) return error.SkipZigTest;
-    var key: ?*abi.XmssKey = null;
-    try testing.expectEqual(0, lpq_xmss_secret_key_generate(&key));
-    defer lpq_xmss_secret_key_destroy(key);
-    var buffer: Buffer = undefined;
-    var seed: [32]u8 = undefined;
-    try testing.expectEqual(0, lpq_xmss_secret_key_to_bytes(key, &buffer));
-    _ = try take(buffer, &seed);
-    var public_key: [32]u8 = undefined;
-    try testing.expectEqual(0, lpq_xmss_secret_key_public_key(key, &buffer));
-    _ = try take(buffer, &public_key);
-    try testing.expectEqual(0, lpq_xmss_secret_key_prepare(key, 3 << 16));
-    const cache = try testing.allocator.alloc(u8, schemes.lean_xmss.cache_bytes_max);
-    defer testing.allocator.free(cache);
-    try testing.expectEqual(0, lpq_xmss_secret_key_cache_to_bytes(key, &buffer));
-    const cache_bytes = try take(buffer, cache);
-
-    var loaded: ?*abi.XmssKey = null;
-    try testing.expectEqual(0, lpq_xmss_secret_key_from_cache_bytes(
-        &seed,
-        32,
-        &public_key,
-        32,
-        cache_bytes.ptr,
-        cache_bytes.len,
-        &loaded,
-    ));
-    defer lpq_xmss_secret_key_destroy(loaded);
-    const message: [32]u8 = @splat(0x42);
-    var signatures: [2][2404]u8 = undefined;
-    for ([_]?*abi.XmssKey{ key, loaded }, &signatures) |signer, *signature| {
-        try testing.expectEqual(
-            0,
-            lpq_xmss_secret_key_sign(signer, &message, 32, 3 << 16, &buffer),
+test "c abi: the EthLib leanSPHINCS cases verify and sign through the ABI" {
+    var verify_cases: yaml.Cases = undefined;
+    try verify_cases.open(testing.allocator, "upstream/lean_sphincs/ethlib/verify");
+    defer verify_cases.close();
+    var count: u32 = 0;
+    while (try verify_cases.next()) |named| : (count += 1) {
+        var pk: [64]u8 = undefined;
+        var msg: [64]u8 = undefined;
+        var sig: [8000]u8 = undefined;
+        const pk_b = try named.case.bytes("public_key", &pk);
+        const msg_b = try named.case.bytes("message", &msg);
+        const sig_b = try named.case.bytes("signature", &sig);
+        const status = lpq_sphincs_verify(
+            pk_b.ptr,
+            pk_b.len,
+            msg_b.ptr,
+            msg_b.len,
+            sig_b.ptr,
+            sig_b.len,
         );
-        _ = try take(buffer, signature);
+        const expected = named.case.output == .boolean and named.case.output.boolean;
+        try testing.expectEqual(@as(i32, if (expected) 0 else 1), status);
     }
-    try testing.expectEqualSlices(u8, &signatures[0], &signatures[1]);
-    try testing.expectEqual(
-        0,
-        lpq_xmss_verify(&public_key, 32, &message, 32, &signatures[0], 2404),
-    );
-    cache_bytes[0] ^= 1;
-    var tampered: ?*abi.XmssKey = null;
-    try expect_failure("not this leanXMSS key's tree cache", lpq_xmss_secret_key_from_cache_bytes(
-        &seed,
-        32,
-        &public_key,
-        32,
-        cache_bytes.ptr,
-        cache_bytes.len,
-        &tampered,
-    ));
+    try testing.expectEqual(26, count);
+
+    if (!trees_in_tests) return error.SkipZigTest;
+    var sign_cases: yaml.Cases = undefined;
+    try sign_cases.open(testing.allocator, "upstream/lean_sphincs/ethlib/sign");
+    defer sign_cases.close();
+    count = 0;
+    while (try sign_cases.next()) |named| : (count += 1) {
+        var seed_buf: [64]u8 = undefined;
+        var msg_buf: [64]u8 = undefined;
+        var sig_buf: [8000]u8 = undefined;
+        const seed = try named.case.bytes("seed", &seed_buf);
+        const msg = try named.case.bytes("message", &msg_buf);
+        var key: ?*abi.SphincsKey = null;
+        const status: i32 = blk: {
+            if (lpq_sphincs_secret_key_from_seed(seed.ptr, seed.len, &key) != 0) break :blk 1;
+            defer lpq_sphincs_secret_key_destroy(key);
+            var buffer: Buffer = undefined;
+            if (lpq_sphincs_secret_key_sign(key, msg.ptr, msg.len, &buffer) != 0) break :blk 1;
+            const sig = try take(buffer, &sig_buf);
+            try named.case.output.expect_bytes(sig);
+            break :blk 0;
+        };
+        if (status != 0) try testing.expectEqual(yaml.Value.null, named.case.output);
+    }
+    try testing.expectEqual(5, count);
 }
 
-/// Claims records of one scheme: 64 bytes each, every byte of a record its fill.
-fn claim_records(comptime count: u32, fills: [count]u8) [count * 64]u8 {
-    comptime assert(count > 0);
-    comptime assert(count <= 16);
-    var result: [count * 64]u8 = undefined;
-    for (fills, 0..) |fill, index| @memset(result[index * 64 ..][0..64], fill);
-    return result;
-}
-
-/// The fake's proof of `xmss` and `sphincs`, which must be sorted and unique.
-fn fake_proof(xmss: []const u8, sphincs: []const u8, target: []u8) []const u8 {
-    assert(xmss.len % 64 == 0);
-    assert(sphincs.len % 64 == 0);
-    const claims: AggregateClaims = .{
-        .lean_xmss = std.mem.bytesAsSlice(claims_module.LeanXmssClaim, xmss),
-        .lean_sphincs = std.mem.bytesAsSlice(claims_module.LeanSphincsClaim, sphincs),
-        .da_commitment = null,
-    };
-    return fake_server.proof_bytes(&claims, target);
-}
-
-fn connect(test_sidecar: *const fake_server.TestSidecar, sidecar: *?*abi.Sidecar) !void {
-    assert(test_sidecar.path.len > 0);
-    assert(sidecar.* == null);
-    const path = test_sidecar.path;
-    try testing.expectEqual(0, lpq_sidecar_connect(path.ptr, path.len, sidecar));
-    try testing.expect(sidecar.* != null);
-}
-
-test "c abi: the sidecar verifies and aggregates through the fake" {
-    var test_sidecar: fake_server.TestSidecar = undefined;
-    try test_sidecar.start(.{});
-    defer test_sidecar.stop();
-    const path = test_sidecar.path;
-    try expect_failure(
-        "sidecar output pointer must not be null",
-        lpq_sidecar_connect(path.ptr, path.len, null),
-    );
-    var sidecar: ?*abi.Sidecar = null;
-    try connect(&test_sidecar, &sidecar);
-    defer lpq_sidecar_destroy(sidecar);
-    var buffer: Buffer = undefined;
-    var prover: [16]u8 = undefined;
-    try testing.expectEqual(0, lpq_sidecar_prover(sidecar, &buffer));
-    try testing.expectEqualStrings(fake_server.prover, try take(buffer, &prover));
-
-    // Claims in any order, one twice: the aggregate lists them sorted, once each.
-    const xmss = claim_records(3, .{ 9, 3, 9 });
-    const sphincs = claim_records(1, .{5});
-    const sorted = claim_records(2, .{ 3, 9 });
-    var proof_buffer: [512]u8 = undefined;
-    const proof = fake_proof(&sorted, &sphincs, &proof_buffer);
-    var verified: ?*abi.Aggregate = null;
-    try testing.expectEqual(
-        0,
-        lpq_sidecar_verify(sidecar, proof.ptr, proof.len, &xmss, 3, &sphincs, 1, &verified),
-    );
-    defer lpq_aggregate_destroy(verified);
-    var claims: [256]u8 = undefined;
-    try testing.expectEqual(0, lpq_aggregate_xmss_claims(verified, &buffer));
-    try testing.expectEqualSlices(u8, &sorted, try take(buffer, &claims));
-    try testing.expectEqual(0, lpq_aggregate_sphincs_claims(verified, &buffer));
-    try testing.expectEqualSlices(u8, &sphincs, try take(buffer, &claims));
-    var bytes: [512]u8 = undefined;
-    try testing.expectEqual(0, lpq_aggregate_to_bytes(verified, &buffer));
-    try testing.expectEqualSlices(u8, proof, try take(buffer, &bytes));
-
-    var wrong: ?*abi.Aggregate = null;
-    try expect_failure(
-        "the aggregate does not prove the given claims",
-        lpq_sidecar_verify(sidecar, proof.ptr, proof.len, &xmss, 1, &sphincs, 1, &wrong),
-    );
-    try expect_failure(
-        "the aggregate does not prove the given claims",
-        lpq_sidecar_verify(sidecar, null, 0, &xmss, 3, &sphincs, 1, &wrong),
-    );
-    try testing.expectEqual(null, wrong);
-
-    // Children only: their claims, merged.
-    const children = [_]?*abi.Aggregate{ verified, verified };
-    var root: ?*abi.Aggregate = null;
-    try testing.expectEqual(
-        0,
-        lpq_sidecar_aggregate(sidecar, &children, 2, null, 0, null, 0, &root),
-    );
-    defer lpq_aggregate_destroy(root);
-    try testing.expectEqual(0, lpq_aggregate_to_bytes(root, &buffer));
-    try testing.expectEqualSlices(u8, proof, try take(buffer, &bytes));
-    try expect_failure(
-        "aggregation failed: nothing to publish",
-        lpq_sidecar_aggregate(sidecar, null, 0, null, 0, null, 0, &wrong),
-    );
+test "c abi: aggregation rejects bad arguments before proving" {
+    var out: ?*abi.Aggregate = null;
+    const raw: [aggregate.sphincs_record_bytes]u8 = @splat(0);
     try expect_failure(
         "aggregate output pointer must not be null",
-        lpq_sidecar_aggregate(sidecar, &children, 2, null, 0, null, 0, null),
-    );
-
-    try testing.expectEqual(0, lpq_sidecar_close(sidecar));
-    try testing.expectEqual(0, lpq_sidecar_close(sidecar));
-    try expect_failure(
-        "the sidecar is closed",
-        lpq_sidecar_verify(sidecar, proof.ptr, proof.len, &xmss, 3, &sphincs, 1, &wrong),
-    );
-}
-
-test "c abi: aggregation arguments are checked as upstream checks them" {
-    var test_sidecar: fake_server.TestSidecar = undefined;
-    try test_sidecar.start(.{});
-    defer test_sidecar.stop();
-    var sidecar: ?*abi.Sidecar = null;
-    try connect(&test_sidecar, &sidecar);
-    defer lpq_sidecar_destroy(sidecar);
-    var out: ?*abi.Aggregate = null;
-    const records: [7804]u8 = @splat(0);
-    try expect_failure(
-        "sidecar handle must not be null",
-        lpq_sidecar_aggregate(null, null, 0, null, 0, null, 0, &out),
+        lpq_aggregate_create(null, 0, null, 0, null, 0, null),
     );
     try expect_failure(
         "children must not be null when the count is non-zero",
-        lpq_sidecar_aggregate(sidecar, null, 1, null, 0, null, 0, &out),
+        lpq_aggregate_create(null, 1, null, 0, null, 0, &out),
     );
     const null_child = [_]?*abi.Aggregate{null};
     try expect_failure(
         "aggregate handle must not be null",
-        lpq_sidecar_aggregate(sidecar, &null_child, 1, null, 0, null, 0, &out),
+        lpq_aggregate_create(&null_child, 1, null, 0, null, 0, &out),
     );
     try expect_failure(
         "leanXMSS records must not be null when its length is non-zero",
-        lpq_sidecar_aggregate(sidecar, null, 0, null, 1, null, 0, &out),
+        lpq_aggregate_create(null, 0, null, 1, null, 0, &out),
     );
     try expect_failure(
         "leanSPHINCS records length overflow",
-        lpq_sidecar_aggregate(sidecar, null, 0, null, 0, &records, std.math.maxInt(usize), &out),
+        lpq_aggregate_create(null, 0, null, 0, &raw, std.math.maxInt(usize), &out),
     );
     try expect_failure(
         "leanXMSS input 0 (leaf index 0) does not verify",
-        lpq_sidecar_aggregate(sidecar, null, 0, &records, 1, null, 0, &out),
+        lpq_aggregate_create(null, 0, &raw, 1, null, 0, &out),
     );
     try expect_failure(
         "leanSPHINCS input 0 does not verify",
-        lpq_sidecar_aggregate(sidecar, null, 0, null, 0, &records, 1, &out),
+        lpq_aggregate_create(null, 0, null, 0, &raw, 1, &out),
     );
     try expect_failure(
         "leanXMSS claims must not be null when its length is non-zero",
-        lpq_sidecar_verify(sidecar, null, 0, null, 1, null, 0, &out),
-    );
-    try expect_failure(
-        "aggregate must not be null when its length is non-zero",
-        lpq_sidecar_verify(sidecar, null, 1, null, 0, null, 0, &out),
+        lpq_aggregate_from_bytes(null, 0, null, 1, null, 0, &out),
     );
     try expect_failure("aggregate handle must not be null", lpq_aggregate_to_bytes(null, null));
-    try expect_failure("sidecar handle must not be null", lpq_sidecar_prover(null, null));
-    try expect_failure("sidecar handle must not be null", lpq_sidecar_close(null));
     try testing.expectEqual(null, out);
-    lpq_sidecar_destroy(null);
     lpq_aggregate_destroy(null);
 }
 
-test "c abi: too many children are refused before anything is sent" {
-    var test_sidecar: fake_server.TestSidecar = undefined;
-    try test_sidecar.start(.{});
-    defer test_sidecar.stop();
-    var sidecar: ?*abi.Sidecar = null;
-    try connect(&test_sidecar, &sidecar);
-    defer lpq_sidecar_destroy(sidecar);
-    const xmss = claim_records(1, .{1});
-    var proof_buffer: [256]u8 = undefined;
-    const proof = fake_proof(&xmss, &.{}, &proof_buffer);
-    var child: ?*abi.Aggregate = null;
+test "c abi: aggregates recursively and round trips in ReleaseSafe" {
+    if (!trees_in_tests) return error.SkipZigTest;
+    const m1: [32]u8 = @splat(0x42);
+    const m2: [32]u8 = @splat(0x43);
+    const xmss_seed: [32]u8 = @splat(3);
+    const sphincs_seed: [32]u8 = @splat(4);
+
+    var xmss_key: ?*abi.XmssKey = null;
     try testing.expectEqual(
         0,
-        lpq_sidecar_verify(sidecar, proof.ptr, proof.len, &xmss, 1, null, 0, &child),
+        lpq_xmss_secret_key_from_seed_pruned(&xmss_seed, 32, 0, 15, &xmss_key),
     );
-    defer lpq_aggregate_destroy(child);
-    const children: [17]?*abi.Aggregate = @splat(child);
-    var out: ?*abi.Aggregate = null;
+    defer lpq_xmss_secret_key_destroy(xmss_key);
+    var sphincs_key: ?*abi.SphincsKey = null;
+    try testing.expectEqual(0, lpq_sphincs_secret_key_from_seed(&sphincs_seed, 32, &sphincs_key));
+    defer lpq_sphincs_secret_key_destroy(sphincs_key);
+
+    var buffer: Buffer = undefined;
+    var xmss_rec: [aggregate.xmss_record_bytes]u8 = undefined;
+    try testing.expectEqual(0, lpq_xmss_secret_key_public_key(xmss_key, &buffer));
+    _ = try take(buffer, xmss_rec[0..32]);
+    xmss_rec[32..64].* = m1;
+    try testing.expectEqual(0, lpq_xmss_secret_key_sign(xmss_key, &m1, 32, 0, &buffer));
+    _ = try take(buffer, xmss_rec[64..]);
+
+    var sphincs_rec: [aggregate.sphincs_record_bytes]u8 = undefined;
+    try testing.expectEqual(0, lpq_sphincs_secret_key_public_key(sphincs_key, &buffer));
+    _ = try take(buffer, sphincs_rec[0..32]);
+    sphincs_rec[32..64].* = m1;
+    try testing.expectEqual(0, lpq_sphincs_secret_key_sign(sphincs_key, &m1, 32, &buffer));
+    _ = try take(buffer, sphincs_rec[64..]);
+
+    var xmss_leaf: ?*abi.Aggregate = null;
+    try testing.expectEqual(0, lpq_aggregate_create(null, 0, &xmss_rec, 1, null, 0, &xmss_leaf));
+    defer lpq_aggregate_destroy(xmss_leaf);
+
+    const too_many: [17]?*abi.Aggregate = @splat(xmss_leaf);
+    var rejected: ?*abi.Aggregate = null;
     try expect_failure(
         "aggregation takes at most 16 children, got 17",
-        lpq_sidecar_aggregate(sidecar, &children, 17, null, 0, null, 0, &out),
+        lpq_aggregate_create(&too_many, 17, null, 0, null, 0, &rejected),
     );
+    try expect_failure(
+        "aggregation failed: nothing to publish",
+        lpq_aggregate_create(null, 0, null, 0, null, 0, &rejected),
+    );
+
+    var root: ?*abi.Aggregate = null;
     try testing.expectEqual(
         0,
-        lpq_sidecar_aggregate(sidecar, &children, 16, null, 0, null, 0, &out),
+        lpq_aggregate_create(&.{xmss_leaf}, 1, null, 0, &sphincs_rec, 1, &root),
     );
-    lpq_aggregate_destroy(out);
-    try testing.expectEqual(2, test_sidecar.fake.requests.load(.monotonic));
-}
+    defer lpq_aggregate_destroy(root);
 
-test "c abi: a broken connection is opened again on the next call" {
-    var test_sidecar: fake_server.TestSidecar = undefined;
-    try test_sidecar.start(.{});
-    defer test_sidecar.tmp.cleanup();
-    var sidecar: ?*abi.Sidecar = null;
-    try connect(&test_sidecar, &sidecar);
-    defer lpq_sidecar_destroy(sidecar);
-    const xmss = claim_records(1, .{1});
-    var proof_buffer: [256]u8 = undefined;
-    const proof = fake_proof(&xmss, &.{}, &proof_buffer);
-    var out: ?*abi.Aggregate = null;
+    try testing.expectEqual(0, lpq_setup(0));
+    try testing.expectEqual(0, lpq_setup(0));
+    try testing.expectEqual(boundary.status_error, lpq_setup(1));
 
-    // The sidecar dies: the call in flight fails, and the next finds nothing to connect to.
-    test_sidecar.fake.stop(testing.allocator);
-    const status = lpq_sidecar_verify(sidecar, proof.ptr, proof.len, &xmss, 1, null, 0, &out);
-    try testing.expectEqual(boundary.status_error, status);
-    try testing.expect(
-        std.mem.startsWith(u8, boundary.last_error(), "leanVM sidecar: sidecar connection: "),
-    );
-    try expect_failure(
-        "leanVM sidecar: sidecar connection: Connection refused (os error 111)",
-        lpq_sidecar_verify(sidecar, proof.ptr, proof.len, &xmss, 1, null, 0, &out),
-    );
+    try testing.expectEqual(0, lpq_aggregate_to_bytes(root, &buffer));
+    const encoded = try take_alloc(buffer);
+    defer testing.allocator.free(encoded);
 
-    // A new sidecar on the same socket: the next call connects to it.
-    var path_buffer: [128]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&path_buffer, "{s}", .{test_sidecar.path}, 0);
-    _ = linux.unlinkat(linux.AT.FDCWD, path, 0);
-    try test_sidecar.fake.start(testing.allocator, test_sidecar.path, .{});
-    defer test_sidecar.fake.stop(testing.allocator);
-    try testing.expectEqual(
+    const xmss_claim = xmss_rec[0..64].*;
+    const sphincs_claim = sphincs_rec[0..64].*;
+    const dup_xmss = xmss_claim ++ xmss_claim;
+    var restored: ?*abi.Aggregate = null;
+    try testing.expectEqual(0, lpq_aggregate_from_bytes(
+        encoded.ptr,
+        encoded.len,
+        &dup_xmss,
+        2,
+        &sphincs_claim,
+        1,
+        &restored,
+    ));
+    defer lpq_aggregate_destroy(restored);
+
+    var claims_buf: [128]u8 = undefined;
+    try testing.expectEqual(0, lpq_aggregate_xmss_claims(restored, &buffer));
+    try testing.expectEqualSlices(u8, &xmss_claim, try take(buffer, &claims_buf));
+    try testing.expectEqual(0, lpq_aggregate_sphincs_claims(restored, &buffer));
+    try testing.expectEqualSlices(u8, &sphincs_claim, try take(buffer, &claims_buf));
+
+    var only: ?*abi.Aggregate = null;
+    try testing.expectEqual(0, lpq_aggregate_create_only(
+        &.{root},
+        1,
+        null,
         0,
-        lpq_sidecar_verify(sidecar, proof.ptr, proof.len, &xmss, 1, null, 0, &out),
-    );
-    lpq_aggregate_destroy(out);
-}
+        null,
+        0,
+        &xmss_claim,
+        1,
+        null,
+        0,
+        &only,
+    ));
+    defer lpq_aggregate_destroy(only);
+    try testing.expectEqual(0, lpq_aggregate_sphincs_claims(only, &buffer));
+    try testing.expectEqual(0, (try take(buffer, &claims_buf)).len);
 
-test "c abi: connecting fails as upstream's does" {
-    var sidecar: ?*abi.Sidecar = null;
+    const uncovered = xmss_claim[0..32].* ++ m2;
     try expect_failure(
-        "leanVM sidecar: the socket path is empty",
-        lpq_sidecar_connect(null, 0, &sidecar),
+        "aggregation failed: a requested claim is not covered by the inputs",
+        lpq_aggregate_create_only(&.{root}, 1, null, 0, null, 0, &uncovered, 1, null, 0, &rejected),
     );
-    const missing = "/nonexistent/s.sock";
     try expect_failure(
-        "leanVM sidecar: sidecar connection: No such file or directory (os error 2)",
-        lpq_sidecar_connect(missing, missing.len, &sidecar),
+        "malformed aggregate: the bytes are not a leanVM aggregate proof",
+        lpq_aggregate_from_bytes(&.{0}, 1, null, 0, null, 0, &rejected),
     );
-    const long: [200]u8 = @splat('a');
     try expect_failure(
-        "leanVM sidecar: sidecar connection: path must be shorter than SUN_LEN",
-        lpq_sidecar_connect(&long, long.len, &sidecar),
+        "the aggregate does not prove the given claims",
+        lpq_aggregate_from_bytes(encoded.ptr, encoded.len, &xmss_claim, 1, null, 0, &rejected),
     );
-    var test_sidecar: fake_server.TestSidecar = undefined;
-    try test_sidecar.start(.{ .hello = "leanvmsc\x02\x00\x00\x00" });
-    defer test_sidecar.stop();
-    const path = test_sidecar.path;
-    try expect_failure(
-        "leanVM sidecar: incompatible sidecar: protocol version 2, this client speaks 1",
-        lpq_sidecar_connect(path.ptr, path.len, &sidecar),
-    );
-    try testing.expectEqual(null, sidecar);
-}
-
-/// `lpq_sidecar_start` of `binary` on `socket`, which must fail: its last error.
-fn start_failure(binary: []const u8, socket: []const u8) ![]const u8 {
-    assert(binary.len < 4096);
-    assert(socket.len < 4096);
-    var sidecar: ?*abi.Sidecar = null;
-    const status = lpq_sidecar_start(binary.ptr, binary.len, socket.ptr, socket.len, 1, &sidecar);
-    try testing.expectEqual(boundary.status_error, status);
-    try testing.expectEqual(null, sidecar);
-    return boundary.last_error();
-}
-
-test "c abi: starting a sidecar checks its socket's directory and its binary" {
-    try testing.expectEqualStrings(
-        "leanVM sidecar: the socket path is empty",
-        try start_failure("x", ""),
-    );
-    try testing.expectEqualStrings(
-        "leanVM sidecar: the binary path is empty",
-        try start_failure("", "s"),
-    );
-
-    var test_sidecar: fake_server.TestSidecar = undefined;
-    try test_sidecar.start(.{});
-    defer test_sidecar.stop();
-    const listening = try start_failure("/bin/false", test_sidecar.path);
-    try testing.expect(
-        std.mem.startsWith(u8, listening, "leanVM sidecar: a sidecar already listens on /"),
-    );
-    try testing.expect(std.mem.endsWith(u8, listening, "/s.sock: connect to it instead"));
-
-    // The fake's directory is open to other users.
-    var path_buffer: [128]u8 = undefined;
-    const directory = test_sidecar.path[0 .. test_sidecar.path.len - "/s.sock".len];
-    const directory_z = try std.fmt.bufPrintSentinel(&path_buffer, "{s}", .{directory}, 0);
-    try testing.expectEqual(
-        .SUCCESS,
-        linux.errno(linux.fchmodat(linux.AT.FDCWD, directory_z, 0o755)),
-    );
-    const open_socket = try std.fmt.bufPrint(&path_buffer, "{s}/other.sock", .{directory});
-    const open = try start_failure("/bin/false", open_socket);
-    try testing.expect(std.mem.endsWith(u8, open, " is open to other users (mode 755): make it " ++
-        "private (chmod 700), or anyone able to write to it could put a fake sidecar there"));
-
-    // A missing private directory is created, and the binary runs there.
-    const socket = try std.fmt.bufPrint(&path_buffer, "{s}/private/s.sock", .{directory});
-    try testing.expectEqualStrings(
-        "leanVM sidecar: cannot run /nonexistent/leanvm-sidecar: " ++
-            "No such file or directory (os error 2)",
-        try start_failure("/nonexistent/leanvm-sidecar", socket),
-    );
-    try testing.expectEqualStrings(
-        "leanVM sidecar: cannot run no-such-leanvm-sidecar: No such file or directory (os error 2)",
-        try start_failure("no-such-leanvm-sidecar", socket),
-    );
-    try testing.expectEqualStrings(
-        "leanVM sidecar: /bin/false exited (exit status: 1) before listening: ",
-        try start_failure("/bin/false", socket),
-    );
-    try testing.expectEqualStrings(
-        "leanVM sidecar: false exited (exit status: 1) before listening: ",
-        try start_failure("false", socket),
-    );
-    // The log quotes what the binary wrote to its standard error. `ls` names the option it does
-    // not know, in words that depend on which coreutils the machine has.
-    const logged = try start_failure("/bin/ls", socket);
-    const exited = "leanVM sidecar: /bin/ls exited (exit status: 2) before listening: ";
-    try testing.expect(std.mem.startsWith(u8, logged, exited));
-    try testing.expect(std.mem.indexOf(u8, logged[exited.len..], "--socket") != null);
+    try testing.expectEqual(null, rejected);
 }

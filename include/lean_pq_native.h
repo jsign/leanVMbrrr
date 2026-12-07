@@ -7,7 +7,7 @@
  * Buffers returned through lpq_buffer must be released with lpq_buffer_free exactly once.
  *
  * Public keys and messages are 32 bytes. Secret keys in both schemes are their 32-byte seed.
- * leanXMSS signatures are 2404 bytes and leanSPHINCS signatures are 7740 bytes.
+ * leanXMSS signatures are 1556 bytes and leanSPHINCS signatures are 7740 bytes.
  *
  * A VRF key is a 32-byte seed and slots [start, end), end <= 2^31. VRF roots are 32 bytes and
  * proofs 1024: the slot's secret, then its leaf's 31 siblings.
@@ -23,24 +23,40 @@ typedef struct lpq_xmss_secret_key lpq_xmss_secret_key;
 typedef struct lpq_sphincs_secret_key lpq_sphincs_secret_key;
 typedef struct lpq_aggregate lpq_aggregate;
 typedef struct lpq_vrf_key lpq_vrf_key;
-typedef struct lpq_sidecar lpq_sidecar;
 
 /* Returns 0 on success, 1 for a checked error, and 2 when Rust caught a panic. */
 int32_t lpq_last_error(lpq_buffer *out);
 void lpq_buffer_free(uint8_t *data, size_t len);
 
+/*
+ * Starts the prover with threads threads (0: one per physical core). Fails above the machine's parallelism,
+ * if it runs with another count, or in a process forked after it started.
+ */
+int32_t lpq_setup(size_t threads);
+/* Nonzero on: lower peak memory, slower proving. Off by default. */
+void lpq_set_low_memory(int32_t on);
+/* Proofs and signatures are compatible only between builds with the same protocol version. */
+uint32_t lpq_protocol_version(void);
+
+/* The specification's key, over the whole tree. Slow: it hashes all 2^32 one-time keys, so keep its cache. */
 int32_t lpq_xmss_secret_key_generate(lpq_xmss_secret_key **out);
+/* The specification's key again, from its 32-byte seed. A pruned key is restored with its range, or from its cache. */
 int32_t lpq_xmss_secret_key_from_bytes(const uint8_t *data, size_t len, lpq_xmss_secret_key **out);
+/* A key over the leaf indices [first, last] only, for testnets and custom setups: its public key is not the specification's. Fails if first > last. */
+int32_t lpq_xmss_secret_key_from_seed_pruned(const uint8_t *seed, size_t seed_len, uint32_t first, uint32_t last, lpq_xmss_secret_key **out);
+/* The key's 32-byte seed alone, whatever its range. */
 int32_t lpq_xmss_secret_key_to_bytes(lpq_xmss_secret_key *key, lpq_buffer *out);
 /*
- * The trees a key holds, without any secret, and a key loaded from its seed, its 32-byte public
- * key and those bytes in place of building the trees. Loading checks the cache against the public
- * key, and fails for any bytes that are not this key's cache.
+ * A key's cache, without any secret: its range, then the lowest level of its tree it stores. And a key,
+ * pruned or not, loaded from its seed, its 32-byte public key and those bytes in place of building the tree.
+ * Loading checks the cache against the public key, and fails for any bytes that are not this key's cache.
  */
 int32_t lpq_xmss_secret_key_cache_to_bytes(lpq_xmss_secret_key *key, lpq_buffer *out);
 int32_t lpq_xmss_secret_key_from_cache_bytes(const uint8_t *seed, size_t seed_len, const uint8_t *public_key, size_t public_key_len, const uint8_t *cache, size_t cache_len, lpq_xmss_secret_key **out);
 int32_t lpq_xmss_secret_key_public_key(lpq_xmss_secret_key *key, lpq_buffer *out);
-int32_t lpq_xmss_secret_key_prepare(lpq_xmss_secret_key *key, uint32_t leaf_index);
+/* The leaf indices the key signs at, both ends included: every one unless pruned. */
+int32_t lpq_xmss_secret_key_leaf_indices(lpq_xmss_secret_key *key, uint32_t *first, uint32_t *last);
+/* Fails for a leaf index outside the range. */
 int32_t lpq_xmss_secret_key_sign(lpq_xmss_secret_key *key, const uint8_t *message, size_t message_len, uint32_t leaf_index, lpq_buffer *out);
 void lpq_xmss_secret_key_destroy(lpq_xmss_secret_key *key);
 /* Returns 0 when the signature verifies and 1, with lpq_last_error set, when it does not. */
@@ -57,39 +73,22 @@ void lpq_sphincs_secret_key_destroy(lpq_sphincs_secret_key *key);
 int32_t lpq_sphincs_verify(const uint8_t *public_key, size_t public_key_len, const uint8_t *message, size_t message_len, const uint8_t *signature, size_t signature_len);
 
 /*
- * A connection to the leanVM sidecar listening on the Unix socket at path (len bytes, no NUL). It
- * proves and verifies aggregates; calls on one connection run one at a time, and a broken
- * connection is reopened on the next call. Fails on platforms without Unix sockets.
+ * Raw signatures are concatenated fixed-width records of public key (32) | message (32) |
+ * signature: 1620-byte records for leanXMSS and 7804-byte records for leanSPHINCS. Children are
+ * at most 16 aggregates; the call neither consumes nor retains them.
  */
-int32_t lpq_sidecar_connect(const uint8_t *path, size_t len, lpq_sidecar **out);
+int32_t lpq_aggregate_create(lpq_aggregate *const *children, size_t child_count, const uint8_t *xmss, size_t xmss_count, const uint8_t *sphincs, size_t sphincs_count, lpq_aggregate **out);
 /*
- * Launches the leanvm-sidecar executable at binary on the socket at path with threads threads (0:
- * one per core), waits until it listens, and connects; destroying the handle stops it. Its log
- * goes to the socket path plus ".log".
+ * lpq_aggregate_create, but the result proves exactly these claims, given as lpq_aggregate_from_bytes
+ * takes them; each must be one the inputs cover.
  */
-int32_t lpq_sidecar_start(const uint8_t *binary, size_t binary_len, const uint8_t *path, size_t len, size_t threads, lpq_sidecar **out);
-/* The prover the sidecar runs: "experimental" or "stable" (UTF-8, no NUL). */
-int32_t lpq_sidecar_prover(lpq_sidecar *sidecar, lpq_buffer *out);
+int32_t lpq_aggregate_create_only(lpq_aggregate *const *children, size_t child_count, const uint8_t *xmss, size_t xmss_count, const uint8_t *sphincs, size_t sphincs_count, const uint8_t *xmss_claims, size_t xmss_claim_count, const uint8_t *sphincs_claims, size_t sphincs_claim_count, lpq_aggregate **out);
 /*
- * Stops the sidecar lpq_sidecar_start launched, failing a call in progress, then closes the
- * connection; later calls fail. Safe to call while another thread is in a call, and twice.
+ * Verifies that a proof proves exactly these claims, given as concatenated 64-byte public key (32)
+ * | message (32) records in any order; a repeated claim counts once. A returned handle is always a
+ * verified aggregate.
  */
-int32_t lpq_sidecar_close(lpq_sidecar *sidecar);
-/* Closes, then frees the handle. No call may be in progress. */
-void lpq_sidecar_destroy(lpq_sidecar *sidecar);
-
-/*
- * Proves through the sidecar. Raw signatures are concatenated fixed-width records of public key
- * (32) | message (32) | signature: 2468-byte records for leanXMSS and 7804-byte records for
- * leanSPHINCS. Children are at most 16 aggregates; the call neither consumes nor retains them.
- */
-int32_t lpq_sidecar_aggregate(lpq_sidecar *sidecar, lpq_aggregate *const *children, size_t child_count, const uint8_t *xmss, size_t xmss_count, const uint8_t *sphincs, size_t sphincs_count, lpq_aggregate **out);
-/*
- * Verifies through the sidecar that a proof proves exactly these claims, given as concatenated
- * 64-byte public key (32) | message (32) records in any order; a repeated claim counts once. A
- * returned handle is always a verified aggregate.
- */
-int32_t lpq_sidecar_verify(lpq_sidecar *sidecar, const uint8_t *data, size_t len, const uint8_t *xmss_claims, size_t xmss_count, const uint8_t *sphincs_claims, size_t sphincs_count, lpq_aggregate **out);
+int32_t lpq_aggregate_from_bytes(const uint8_t *data, size_t len, const uint8_t *xmss_claims, size_t xmss_count, const uint8_t *sphincs_claims, size_t sphincs_count, lpq_aggregate **out);
 /* The proof alone, without its claims. */
 int32_t lpq_aggregate_to_bytes(lpq_aggregate *aggregate, lpq_buffer *out);
 /* Claims are concatenated 64-byte public key (32) | message (32) records, strictly sorted. */
@@ -97,8 +96,10 @@ int32_t lpq_aggregate_xmss_claims(lpq_aggregate *aggregate, lpq_buffer *out);
 int32_t lpq_aggregate_sphincs_claims(lpq_aggregate *aggregate, lpq_buffer *out);
 void lpq_aggregate_destroy(lpq_aggregate *aggregate);
 
-/* Hashes every slot of the range. */
-int32_t lpq_vrf_key_new(const uint8_t *seed, size_t seed_len, uint32_t start, uint32_t end, lpq_vrf_key **out);
+/* The specification's key, over the whole tree. Slow: it hashes all 2^31 slots, so keep its cache. */
+int32_t lpq_vrf_key_from_seed(const uint8_t *seed, size_t seed_len, lpq_vrf_key **out);
+/* A key over the slots [start, end) only, for testnets: its root is not the specification's. Hashes every slot of the range. */
+int32_t lpq_vrf_key_from_seed_pruned(const uint8_t *seed, size_t seed_len, uint32_t start, uint32_t end, lpq_vrf_key **out);
 /* Rebuilds a key from its seed and a cache from lpq_vrf_key_cache_to_bytes. Fails if the cache does not lead to root. */
 int32_t lpq_vrf_key_from_cache_bytes(const uint8_t *seed, size_t seed_len, const uint8_t *root, size_t root_len, const uint8_t *cache, size_t cache_len, lpq_vrf_key **out);
 /* Encodes the key's cache: its range and cached layer, no secret. */

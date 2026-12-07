@@ -60,14 +60,15 @@ fn rewrite_c_import(arena: std.mem.Allocator, source: []const u8) ![]const u8 {
     return std.mem.concat(arena, u8, &parts);
 }
 
-/// Every `[_]u8{x} ** n` to `@as([n]u8, @splat(x))`.
+/// Every `[_]Type{expr} ** count` to `@as([count]Type, @splat(expr))`.
 fn rewrite_repetitions(arena: std.mem.Allocator, source: []const u8) ![]const u8 {
     var output: std.Io.Writer.Allocating = .init(arena);
     var rest = source;
     for (0..rewrites_max) |_| {
-        const start = std.mem.indexOf(u8, rest, "[_]u8{") orelse break;
-        const element_start = start + "[_]u8{".len;
-        const element_end = std.mem.indexOfScalarPos(u8, rest, element_start, '}') orelse break;
+        const start = std.mem.indexOf(u8, rest, "[_]") orelse break;
+        const type_start = start + "[_]".len;
+        const brace = std.mem.indexOfScalarPos(u8, rest, type_start, '{') orelse break;
+        const element_end = std.mem.indexOfScalarPos(u8, rest, brace + 1, '}') orelse break;
         const after = rest[element_end + 1 ..];
         if (!std.mem.startsWith(u8, after, " ** ")) {
             try output.writer.writeAll(rest[0 .. element_end + 1]);
@@ -75,17 +76,37 @@ fn rewrite_repetitions(arena: std.mem.Allocator, source: []const u8) ![]const u8
             continue;
         }
         const count_text = after[" ** ".len..];
-        const count_end = std.mem.indexOfNone(u8, count_text, "0123456789") orelse count_text.len;
-        if (count_end == 0) return error.UnexpectedRepetition;
-        try output.writer.print("{s}@as([{s}]u8, @splat({s}))", .{
+        const count_end = try count_slice_end(count_text);
+        try output.writer.print("{s}@as([{s}]{s}, @splat({s}))", .{
             rest[0..start],
             count_text[0..count_end],
-            rest[element_start..element_end],
+            rest[type_start..brace],
+            rest[brace + 1 .. element_end],
         });
         rest = count_text[count_end..];
     } else return error.TooManyRewrites;
     try output.writer.writeAll(rest);
     return output.written();
+}
+
+fn count_slice_end(text: []const u8) !usize {
+    assert(text.len > 0);
+    if (text[0] == '(') {
+        var depth: u32 = 0;
+        for (text, 0..) |byte, index| {
+            if (byte == '(') depth += 1;
+            if (byte == ')') depth -= 1;
+            if (depth == 0) {
+                assert(index > 0);
+                return index + 1;
+            }
+        }
+        return error.UnexpectedRepetition;
+    }
+    const digits = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_.";
+    const end = std.mem.indexOfNone(u8, text, digits) orelse text.len;
+    if (end == 0) return error.UnexpectedRepetition;
+    return end;
 }
 
 const testing = std.testing;
@@ -99,9 +120,11 @@ test "c abi: the binding shim rewrites what Zig 0.17 removed" {
         "const c = @import(\"lean_pq_native_h\");\nx",
         try rewrite_c_import(arena, library),
     );
-    const tests = "f([_]u8{0x42} ** 32, [_]u8{1, 2}, [_]u8{9} ** 4);";
+    const tests =
+        "f([_]u8{0x42} ** 32, [_]u8{1, 2}, [_]*const lpq.Aggregate{&x} ** (n + 1));";
     try testing.expectEqualStrings(
-        "f(@as([32]u8, @splat(0x42)), [_]u8{1, 2}, @as([4]u8, @splat(9)));",
+        "f(@as([32]u8, @splat(0x42)), [_]u8{1, 2}, " ++
+            "@as([(n + 1)]*const lpq.Aggregate, @splat(&x)));",
         try rewrite_repetitions(arena, tests),
     );
     try testing.expectError(error.UnexpectedCImport, rewrite_c_import(arena, "@cImport({})"));

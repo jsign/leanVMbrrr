@@ -22,11 +22,17 @@ pub const status_error: i32 = 1; // Upstream: LPQ_ERROR.
 /// returns it, where upstream panics.
 pub const status_panic: i32 = 2; // Upstream: LPQ_PANIC.
 
-/// The one allocator of the C ABI. Tests take the testing allocator, so a handle or a buffer a
-/// test does not free fails it.
+/// The one allocator of the C ABI for caller-owned handles and buffers. Tests take the testing
+/// allocator, so a handle or a buffer a test does not free fails it.
 pub const allocator: std.mem.Allocator = if (builtin.is_test)
     std.testing.allocator
 else if (builtin.link_libc)
+    std.heap.c_allocator
+else
+    std.heap.smp_allocator;
+
+/// The allocator for process-lifetime singletons, kept outside test leak tracking.
+pub const process_allocator: std.mem.Allocator = if (builtin.link_libc)
     std.heap.c_allocator
 else
     std.heap.smp_allocator;
@@ -45,8 +51,8 @@ pub const Error = error{
     Panicked,
 };
 
-/// The longest message the last error holds. Ours are shorter: the longest quotes a path and the
-/// end of the sidecar's log. A message the sidecar sends is cut here, at a character boundary.
+/// The longest message the last error holds. A message too long for it is cut at a character
+/// boundary.
 pub const last_error_bytes_max = 16 << 10;
 
 threadlocal var last_error_buffer: [last_error_bytes_max]u8 = undefined;
@@ -233,10 +239,21 @@ pub const Kind = enum(u64) {
     sphincs_secret_key = 0x6c70_715f_7370_6878,
     vrf_key = 0x6c70_715f_7672_666b,
     aggregate = 0x6c70_715f_6167_6772,
-    sidecar = 0x6c70_715f_7369_6465,
     /// Written over a handle as it is freed.
     freed = 0xfeee_feee_feee_feee,
 };
+
+/// Checks `out` before a constructor builds a slow handle, such as a whole-tree key or an
+/// aggregate. Upstream: `handle_slot`.
+pub fn handle_slot(
+    comptime Handle: type,
+    out: ?*?*Handle.Opaque,
+    comptime name: []const u8,
+) error{Failed}!*?*Handle.Opaque {
+    comptime assert(name.len > 0);
+    comptime assert(Handle.handle_kind != .freed);
+    return out orelse fail("{s} output pointer must not be null", .{name});
+}
 
 /// The handle behind an opaque pointer. Every handle type `Handle` declares its opaque C type as
 /// `Handle.Opaque`, and its kind as `Handle.handle_kind`. Upstream: `handle`.
