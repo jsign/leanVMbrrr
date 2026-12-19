@@ -184,12 +184,15 @@ pub fn put_last_error(out: ?*Buffer) error{Failed}!void {
     try put_buffer(out, last_error());
 }
 
-/// Frees a buffer `put_buffer` handed out. Upstream: `lpq_buffer_free`.
+/// Frees a buffer `put_buffer` handed out, zeroing it first (best effort, as it can hold a
+/// secret key's seed). Upstream: `lpq_buffer_free`.
 pub fn free_buffer(data: ?[*]u8, length: u64) void {
     const pointer = data orelse return;
     if (length == 0) return;
     assert(pointer != empty_data);
-    allocator.free(pointer[0..@intCast(length)]);
+    const slice = pointer[0..@intCast(length)];
+    std.crypto.secureZero(u8, slice);
+    allocator.free(slice);
 }
 
 /// Upstream: `bytes`.
@@ -198,22 +201,28 @@ pub fn bytes(data: ?[*]const u8, length: u64, comptime name: []const u8) error{F
     const pointer = data orelse {
         return fail("{s} must not be null when its length is non-zero", .{name});
     };
+    if (length > std.math.maxInt(isize)) {
+        return fail("{s} length overflow", .{name});
+    }
     comptime assert(name.len > 0);
     assert(length > 0);
     return pointer[0..@intCast(length)];
 }
 
-/// Upstream: `bytes32`.
-pub fn bytes32(
+/// Upstream: `array`.
+pub fn array(
+    comptime n: u32,
     data: ?[*]const u8,
     length: u64,
     comptime name: []const u8,
-) error{Failed}!*const [32]u8 {
+) error{Failed}!*const [n]u8 {
+    comptime assert(n > 0);
+    if (length != n) {
+        return fail("{s} must be exactly {d} bytes, got {d}", .{ name, n, length });
+    }
     const slice = try bytes(data, length, name);
-    if (slice.len != 32) return fail("{s} must be exactly 32 bytes, got {d}", .{ name, length });
-    assert(length == 32);
-    assert(slice.len == 32);
-    return slice[0..32];
+    assert(slice.len == n);
+    return slice[0..n];
 }
 
 /// `count` records of `record_bytes` each. Upstream: `records`.

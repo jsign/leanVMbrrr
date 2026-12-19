@@ -12,15 +12,18 @@ const errors = @import("errors.zig");
 const assert = stdx.assert;
 const lean_vrf = schemes.lean_vrf;
 const Buffer = boundary.Buffer;
-const Digest = lean_vrf.Digest;
+const VrfValue = lean_vrf.VrfValue;
 const Error = boundary.Error;
 
+/// Upstream: `VALUE_LEN`.
+pub const value_bytes = lean_vrf.vrf_value_bytes;
 /// Upstream: `PROOF_LEN`.
 pub const proof_bytes = lean_vrf.proof_bytes;
 
 comptime {
-    assert(proof_bytes == 32 * (lean_vrf.vrf_tree_depth + 1));
-    assert(@sizeOf(Digest) == 32);
+    assert(value_bytes == 40);
+    assert(proof_bytes == value_bytes * (lean_vrf.vrf_tree_depth + 1));
+    assert(@sizeOf(VrfValue) == value_bytes);
 }
 
 /// Upstream: `VrfKeyHandle`, over `vrf::Key`.
@@ -31,14 +34,14 @@ pub const VrfKey = struct {
     kind: boundary.Kind,
     key: lean_vrf.VrfKey,
     /// The cached layer the key points into.
-    storage: []Digest,
+    storage: []VrfValue,
 
     fn create(storage_nodes: u64) error{Failed}!*VrfKey {
         assert(storage_nodes <= lean_vrf.cache_nodes_max);
         const key = try boundary.create_handle(VrfKey);
         errdefer boundary.destroy_handle(key);
-        key.storage = boundary.allocator.alloc(Digest, @intCast(storage_nodes)) catch {
-            return boundary.out_of_memory(storage_nodes * @sizeOf(Digest));
+        key.storage = boundary.allocator.alloc(VrfValue, @intCast(storage_nodes)) catch {
+            return boundary.out_of_memory(storage_nodes * @sizeOf(VrfValue));
         };
         assert(key.storage.len == storage_nodes);
         return key;
@@ -51,35 +54,35 @@ pub const VrfKey = struct {
     }
 };
 
-/// Builds the specification's key over the whole tree (`0..2^31`). Upstream: `Key::new`.
+/// Builds the specification's key over the whole tree (`0..=2^32 - 1`). Upstream: `Key::new`.
 pub fn key_from_seed(
     seed_data: ?[*]const u8,
     seed_length: u64,
     out: ?*?*VrfKey.Opaque,
 ) Error!void {
     const slot = try boundary.handle_slot(VrfKey, out, "VRF key");
-    const seed = try boundary.bytes32(seed_data, seed_length, "seed");
+    const seed = try boundary.array(lean_vrf.seed_bytes, seed_data, seed_length, "seed");
     const nodes = lean_vrf.cache_nodes(lean_vrf.SlotRange.all).?;
     const key = try VrfKey.create(nodes);
     key.key.init_full(seed, key.storage);
     assert(key.key.cache.len == nodes);
-    assert(key.key.slots.end == lean_vrf.slots_max);
+    assert(key.key.slots.last == std.math.maxInt(u32));
     slot.* = @ptrCast(key);
 }
 
-/// Builds a pruned key over `start..end`. Upstream: `Key::pruned`.
+/// Builds a pruned key over `first..=last`. Upstream: `Key::pruned`.
 pub fn key_from_seed_pruned(
     seed_data: ?[*]const u8,
     seed_length: u64,
-    start: u32,
-    end: u32,
+    first: u32,
+    last: u32,
     out: ?*?*VrfKey.Opaque,
 ) Error!void {
     const slot = try boundary.handle_slot(VrfKey, out, "VRF key");
-    const seed = try boundary.bytes32(seed_data, seed_length, "seed");
-    const slots: lean_vrf.SlotRange = .{ .start = start, .end = end };
+    const seed = try boundary.array(lean_vrf.seed_bytes, seed_data, seed_length, "seed");
+    const slots: lean_vrf.SlotRange = .{ .first = first, .last = last };
     const nodes = lean_vrf.cache_nodes(slots) orelse {
-        return errors.fail(.{ .invalid_vrf_range = .{ .start = start, .end = end } });
+        return errors.fail(.{ .invalid_vrf_range = .{ .first = first, .last = last } });
     };
     const key = try VrfKey.create(nodes);
     key.key.init(seed, slots, key.storage) catch unreachable;
@@ -99,17 +102,16 @@ pub fn key_from_cache_bytes(
     out: ?*?*VrfKey.Opaque,
 ) Error!void {
     const slot = try boundary.handle_slot(VrfKey, out, "VRF key");
-    const seed = try boundary.bytes32(seed_data, seed_length, "seed");
-    const root: Digest = .{ .bytes = (try boundary.bytes32(root_data, root_length, "root")).* };
+    const seed = try boundary.array(lean_vrf.seed_bytes, seed_data, seed_length, "seed");
+    const root = try boundary.array(value_bytes, root_data, root_length, "root");
     const cache = try boundary.bytes(cache_data, cache_length, "cache");
-    // Room for the nodes the bytes hold, up to the most a key caches.
-    const nodes = @min(lean_vrf.cache_nodes_max, cache.len / @sizeOf(Digest));
+    const nodes = @min(lean_vrf.cache_nodes_max, cache.len / @sizeOf(VrfValue));
     const key = try VrfKey.create(nodes);
     errdefer key.destroy();
-    key.key.from_cache_bytes(seed, &root, cache, key.storage) catch {
+    key.key.from_cache_bytes(seed, root, cache, key.storage) catch {
         return errors.fail(.invalid_vrf_cache);
     };
-    assert(key.key.root.equal(&root));
+    assert(std.mem.eql(u8, &key.key.root, root));
     slot.* = @ptrCast(key);
 }
 
@@ -128,8 +130,8 @@ pub fn key_cache_to_bytes(key_opaque: ?*VrfKey.Opaque, out: ?*Buffer) Error!void
 
 pub fn key_root(key_opaque: ?*VrfKey.Opaque, out: ?*Buffer) Error!void {
     const key = try boundary.handle(VrfKey, key_opaque, "VRF key");
-    try boundary.put_buffer(out, &key.key.root.bytes);
-    assert(out.?.len == 32);
+    try boundary.put_buffer(out, &key.key.root);
+    assert(out.?.len == value_bytes);
 }
 
 /// Upstream: `Key::proof`.
@@ -156,7 +158,7 @@ pub fn verify(
     proof_data: ?[*]const u8,
     proof_length: u64,
 ) Error!void {
-    const root: Digest = .{ .bytes = (try boundary.bytes32(root_data, root_length, "root")).* };
+    const root = try boundary.array(value_bytes, root_data, root_length, "root");
     const proof = try boundary.bytes(proof_data, proof_length, "proof");
     if (proof.len != proof_bytes) {
         return boundary.fail("proof must be exactly {d} bytes, got {d}", .{
@@ -165,5 +167,5 @@ pub fn verify(
     }
     assert(proof.len == proof_bytes);
     const nodes = lean_vrf.proof_from_bytes(proof[0..proof_bytes]);
-    if (!lean_vrf.verify_vrf_proof(&root, slot, nodes)) return errors.fail(.{ .vrf_verify = slot });
+    if (!lean_vrf.verify_vrf_proof(root, slot, nodes)) return errors.fail(.{ .vrf_verify = slot });
 }

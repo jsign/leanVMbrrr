@@ -1,8 +1,7 @@
 //! The `lpq_*` functions as a binding calls them: each error path gives upstream's status and
-//! message, the VRF root every binding pins comes back, known answers and EthLib signing cases
-//! match byte for byte, and in-process aggregation proves and verifies recursively in ReleaseSafe.
-//! Upstream's own Zig and Go binding suites run through `zig build test:binding-zig` and
-//! `test:binding-go`.
+//! message, the VRF root every binding pins comes back, known answers match byte for byte, and
+//! in-process aggregation proves and verifies recursively in ReleaseSafe. Upstream's own Zig and
+//! Go binding suites run through `zig build test:binding-zig` and `test:binding-go`.
 //!
 //! Test-only. Upstream: `bindings/native/src/lib.rs`, `bindings/native/tests/abi.rs`,
 //! `bindings/go/leanpq_test.go` and `bindings/zig/src/lean_pq_test.zig`.
@@ -13,7 +12,6 @@ const stdx = @import("../stdx.zig");
 const aggregation = @import("../aggregation/aggregation.zig");
 const schemes = @import("../schemes/schemes.zig");
 const vectors = @import("../testing/vectors.zig");
-const yaml = @import("../testing/yaml_subset.zig");
 const abi = @import("c_abi.zig");
 const aggregate = @import("aggregate.zig");
 const boundary = @import("boundary.zig");
@@ -21,6 +19,7 @@ const assert = stdx.assert;
 const testing = std.testing;
 const Buffer = boundary.Buffer;
 
+const lpq_abi_4 = abi.exported("lpq_abi_4");
 const lpq_aggregate_create = abi.exported("lpq_aggregate_create");
 const lpq_aggregate_create_only = abi.exported("lpq_aggregate_create_only");
 const lpq_aggregate_destroy = abi.exported("lpq_aggregate_destroy");
@@ -47,6 +46,7 @@ const lpq_vrf_key_from_seed_pruned = abi.exported("lpq_vrf_key_from_seed_pruned"
 const lpq_vrf_key_proof = abi.exported("lpq_vrf_key_proof");
 const lpq_vrf_key_root = abi.exported("lpq_vrf_key_root");
 const lpq_vrf_verify = abi.exported("lpq_vrf_verify");
+const lpq_warm_memory = abi.exported("lpq_warm_memory");
 const lpq_xmss_secret_key_cache_to_bytes = abi.exported("lpq_xmss_secret_key_cache_to_bytes");
 const lpq_xmss_secret_key_destroy = abi.exported("lpq_xmss_secret_key_destroy");
 const lpq_xmss_secret_key_from_bytes = abi.exported("lpq_xmss_secret_key_from_bytes");
@@ -62,7 +62,9 @@ const lpq_xmss_verify = abi.exported("lpq_xmss_verify");
 const trees_in_tests = builtin.mode != .debug;
 const xmss_sig_bytes = schemes.lean_xmss.signature_bytes;
 const sphincs_sig_bytes = schemes.lean_sphincs.signature_bytes;
-const vrf_root_hex = "c7e3eaa5a1af5e528e56beb589b4d1c579f5fb8939ddd7f6b1ce2141bc096b45";
+const vrf_proof_bytes = schemes.lean_vrf.proof_bytes;
+const vrf_root_hex =
+    "7ceb04e3aeec914e9a1b97242e35cd77040a0585a85e44e87aaf217fe81494d340caab218024afca";
 
 fn expect_failure(message: []const u8, status: i32) !void {
     assert(message.len > 0);
@@ -96,6 +98,7 @@ fn take_alloc(buffer: Buffer) ![]u8 {
 }
 
 test "c abi: the last error is the calling thread's, and reading it clears it" {
+    lpq_abi_4();
     try expect_failure("buffer output pointer must not be null", lpq_last_error(null));
     try expect_last_error("");
     var buffer: Buffer = undefined;
@@ -133,10 +136,11 @@ test "c abi: the last error is the calling thread's, and reading it clears it" {
     try testing.expectEqual(0, failures.load(.monotonic));
 }
 
-test "c abi: protocol version and thread count validation" {
+test "c abi: protocol version, warm_memory and thread count validation" {
     try testing.expectEqual(aggregation.protocol_version, lpq_protocol_version());
     lpq_set_low_memory(1);
     lpq_set_low_memory(0);
+    try testing.expectEqual(boundary.status_error, lpq_warm_memory(std.math.maxInt(u64)));
     try testing.expectEqual(boundary.status_error, lpq_setup(4096));
     var buffer: Buffer = undefined;
     try testing.expectEqual(0, lpq_last_error(&buffer));
@@ -180,7 +184,7 @@ test "c abi: secret key arguments are checked as upstream checks them" {
     );
     try expect_failure(
         "secret-key handle must not be null",
-        lpq_xmss_secret_key_sign(null, &bytes, 32, 0, &buffer),
+        lpq_xmss_secret_key_sign(null, &bytes, 40, 0, &buffer),
     );
     try expect_failure(
         "secret-key handle must not be null",
@@ -188,7 +192,7 @@ test "c abi: secret key arguments are checked as upstream checks them" {
     );
     try expect_failure(
         "not this leanXMSS key's tree cache",
-        lpq_xmss_secret_key_from_cache_bytes(&bytes, 32, &bytes, 32, &bytes, 1, &xmss),
+        lpq_xmss_secret_key_from_cache_bytes(&bytes, 32, &bytes, 40, &bytes, 1, &xmss),
     );
     try expect_failure(
         "seed must not be null when its length is non-zero",
@@ -206,7 +210,7 @@ test "c abi: secret key arguments are checked as upstream checks them" {
 
 test "c abi: pruned leanXMSS keys sign, load from cache, and reach last leaf" {
     const seed: [32]u8 = @splat(7);
-    const message: [32]u8 = @splat(0x42);
+    const message: [40]u8 = @splat(0x42);
     var key: ?*abi.XmssKey = null;
     try testing.expectEqual(0, lpq_xmss_secret_key_from_seed_pruned(&seed, 32, 4, 9, &key));
     defer lpq_xmss_secret_key_destroy(key);
@@ -222,21 +226,21 @@ test "c abi: pruned leanXMSS keys sign, load from cache, and reach last leaf" {
     try testing.expectEqual(9, last);
 
     var buffer: Buffer = undefined;
-    var pk: [32]u8 = undefined;
+    var pk: [40]u8 = undefined;
     try testing.expectEqual(0, lpq_xmss_secret_key_public_key(key, &buffer));
     _ = try take(buffer, &pk);
     try expect_failure(
         "leanXMSS leaf index 3 is outside the key's range",
-        lpq_xmss_secret_key_sign(key, &message, 32, 3, &buffer),
+        lpq_xmss_secret_key_sign(key, &message, 40, 3, &buffer),
     );
     try expect_failure(
         "leanXMSS leaf index 10 is outside the key's range",
-        lpq_xmss_secret_key_sign(key, &message, 32, 10, &buffer),
+        lpq_xmss_secret_key_sign(key, &message, 40, 10, &buffer),
     );
     var sig: [xmss_sig_bytes]u8 = undefined;
-    try testing.expectEqual(0, lpq_xmss_secret_key_sign(key, &message, 32, 5, &buffer));
+    try testing.expectEqual(0, lpq_xmss_secret_key_sign(key, &message, 40, 5, &buffer));
     _ = try take(buffer, &sig);
-    try testing.expectEqual(0, lpq_xmss_verify(&pk, 32, &message, 32, &sig, xmss_sig_bytes));
+    try testing.expectEqual(0, lpq_xmss_verify(&pk, 40, &message, 40, &sig, xmss_sig_bytes));
 
     try testing.expectEqual(0, lpq_xmss_secret_key_cache_to_bytes(key, &buffer));
     const cache = try take_alloc(buffer);
@@ -246,20 +250,20 @@ test "c abi: pruned leanXMSS keys sign, load from cache, and reach last leaf" {
         &seed,
         32,
         &pk,
-        32,
+        40,
         cache.ptr,
         cache.len,
         &loaded,
     ));
     defer lpq_xmss_secret_key_destroy(loaded);
     var loaded_sig: [xmss_sig_bytes]u8 = undefined;
-    try testing.expectEqual(0, lpq_xmss_secret_key_sign(loaded, &message, 32, 5, &buffer));
+    try testing.expectEqual(0, lpq_xmss_secret_key_sign(loaded, &message, 40, 5, &buffer));
     _ = try take(buffer, &loaded_sig);
     try testing.expectEqualSlices(u8, &sig, &loaded_sig);
     var wrong: ?*abi.XmssKey = null;
     try expect_failure(
         "not this leanXMSS key's tree cache",
-        lpq_xmss_secret_key_from_cache_bytes(&seed, 32, &pk, 32, cache.ptr, cache.len - 1, &wrong),
+        lpq_xmss_secret_key_from_cache_bytes(&seed, 32, &pk, 40, cache.ptr, cache.len - 1, &wrong),
     );
 
     const end = std.math.maxInt(u32);
@@ -269,54 +273,67 @@ test "c abi: pruned leanXMSS keys sign, load from cache, and reach last leaf" {
         lpq_xmss_secret_key_from_seed_pruned(&seed, 32, end - 1, end, &tail),
     );
     defer lpq_xmss_secret_key_destroy(tail);
-    var tail_pk: [32]u8 = undefined;
+    var tail_pk: [40]u8 = undefined;
     try testing.expectEqual(0, lpq_xmss_secret_key_public_key(tail, &buffer));
     _ = try take(buffer, &tail_pk);
-    try testing.expectEqual(0, lpq_xmss_secret_key_sign(tail, &message, 32, end, &buffer));
+    try testing.expectEqual(0, lpq_xmss_secret_key_sign(tail, &message, 40, end, &buffer));
     _ = try take(buffer, &sig);
-    try testing.expectEqual(0, lpq_xmss_verify(&tail_pk, 32, &message, 32, &sig, xmss_sig_bytes));
+    try testing.expectEqual(0, lpq_xmss_verify(&tail_pk, 40, &message, 40, &sig, xmss_sig_bytes));
 }
 
-test "c abi: verification arguments and leanXMSS known answers check out" {
+test "c abi: verification arguments and known answers check out" {
     const bytes: [8000]u8 = @splat(0);
     try expect_failure(
-        "leanXMSS public key must be 32 bytes, got 31",
-        lpq_xmss_verify(&bytes, 31, &bytes, 32, &bytes, xmss_sig_bytes),
+        "leanXMSS public key must be 40 bytes, got 39",
+        lpq_xmss_verify(&bytes, 39, &bytes, 40, &bytes, xmss_sig_bytes),
     );
     try expect_failure(
-        "message must be exactly 32 bytes, got 33",
-        lpq_xmss_verify(&bytes, 32, &bytes, 33, &bytes, xmss_sig_bytes),
+        "message must be exactly 40 bytes, got 41",
+        lpq_xmss_verify(&bytes, 40, &bytes, 41, &bytes, xmss_sig_bytes),
     );
     try expect_failure(
-        "leanXMSS signature must be 1556 bytes, got 1555",
-        lpq_xmss_verify(&bytes, 32, &bytes, 32, &bytes, xmss_sig_bytes - 1),
+        "leanXMSS signature must be 2264 bytes, got 2263",
+        lpq_xmss_verify(&bytes, 40, &bytes, 40, &bytes, xmss_sig_bytes - 1),
     );
     var signature: [xmss_sig_bytes]u8 = @splat(0);
-    std.mem.writeInt(u32, signature[0..4], 77, .little);
+    std.mem.writeInt(u32, signature[0..4], 77, .big);
     try expect_failure(
         "leanXMSS signature at leaf index 77 does not verify",
-        lpq_xmss_verify(&bytes, 32, &bytes, 32, &signature, xmss_sig_bytes),
+        lpq_xmss_verify(&bytes, 40, &bytes, 40, &signature, xmss_sig_bytes),
     );
     try expect_failure(
-        "leanSPHINCS signature must be 7740 bytes, got 0",
-        lpq_sphincs_verify(&bytes, 32, &bytes, 32, null, 0),
+        "leanSPHINCS signature must be 6772 bytes, got 0",
+        lpq_sphincs_verify(&bytes, 40, &bytes, 40, null, 0),
     );
     try expect_failure(
         "leanSPHINCS signature does not verify",
-        lpq_sphincs_verify(&bytes, 32, &bytes, 32, &bytes, sphincs_sig_bytes),
+        lpq_sphincs_verify(&bytes, 40, &bytes, 40, &bytes, sphincs_sig_bytes),
     );
 
-    const raw = try vectors.read(testing.allocator, "upstream/lean_xmss/known_answer.hex");
-    defer testing.allocator.free(raw);
-    var lines = std.mem.tokenizeScalar(u8, std.mem.trimEnd(u8, raw, "\r\n"), '\n');
-    var pk: [32]u8 = undefined;
-    _ = try vectors.hex_decode(&pk, lines.next().?);
-    _ = try vectors.hex_decode(&signature, lines.next().?);
-    var message: [32]u8 = undefined;
+    const xmss_raw = try vectors.read(testing.allocator, "upstream/lean_xmss/known_answer.hex");
+    defer testing.allocator.free(xmss_raw);
+    var xmss_lines = std.mem.tokenizeScalar(u8, std.mem.trimEnd(u8, xmss_raw, "\r\n"), '\n');
+    var pk: [40]u8 = undefined;
+    _ = try vectors.hex_decode(&pk, xmss_lines.next().?);
+    _ = try vectors.hex_decode(&signature, xmss_lines.next().?);
+    var message: [40]u8 = undefined;
     for (&message, 0..) |*byte, index| byte.* = @truncate(index * 7 + 3);
-    try testing.expectEqual(0, lpq_xmss_verify(&pk, 32, &message, 32, &signature, xmss_sig_bytes));
+    try testing.expectEqual(0, lpq_xmss_verify(&pk, 40, &message, 40, &signature, xmss_sig_bytes));
     message[0] ^= 1;
-    try testing.expectEqual(1, lpq_xmss_verify(&pk, 32, &message, 32, &signature, xmss_sig_bytes));
+    try testing.expectEqual(1, lpq_xmss_verify(&pk, 40, &message, 40, &signature, xmss_sig_bytes));
+    message[0] ^= 1;
+
+    const sp_raw = try vectors.read(testing.allocator, "upstream/lean_sphincs/known_answer.hex");
+    defer testing.allocator.free(sp_raw);
+    var sp_lines = std.mem.tokenizeScalar(u8, std.mem.trimEnd(u8, sp_raw, "\r\n"), '\n');
+    var sp_sig: [sphincs_sig_bytes]u8 = undefined;
+    _ = try vectors.hex_decode(&pk, sp_lines.next().?);
+    _ = try vectors.hex_decode(&sp_sig, sp_lines.next().?);
+    const ok = lpq_sphincs_verify(&pk, 40, &message, 40, &sp_sig, sphincs_sig_bytes);
+    try testing.expectEqual(0, ok);
+    sp_sig[0] ^= 1;
+    const bad = lpq_sphincs_verify(&pk, 40, &message, 40, &sp_sig, sphincs_sig_bytes);
+    try testing.expectEqual(1, bad);
 }
 
 test "c abi: the VRF key gives the root every binding pins" {
@@ -330,27 +347,27 @@ test "c abi: the VRF key gives the root every binding pins" {
         "VRF key output pointer must not be null",
         lpq_vrf_key_from_seed(&seed, 32, null),
     );
-    try testing.expectEqual(0, lpq_vrf_key_from_seed_pruned(&seed, 32, 100, 200, &key));
+    try testing.expectEqual(0, lpq_vrf_key_from_seed_pruned(&seed, 32, 100, 199, &key));
     defer lpq_vrf_key_destroy(key);
-    var expected: [32]u8 = undefined;
+    var expected: [40]u8 = undefined;
     _ = try vectors.hex_decode(&expected, vrf_root_hex);
     var buffer: Buffer = undefined;
-    var root: [32]u8 = undefined;
+    var root: [40]u8 = undefined;
     try testing.expectEqual(0, lpq_vrf_key_root(key, &buffer));
     try testing.expectEqualSlices(u8, &expected, try take(buffer, &root));
 
-    var proof: [1024]u8 = undefined;
+    var proof: [vrf_proof_bytes]u8 = undefined;
     try testing.expectEqual(0, lpq_vrf_key_proof(key, 150, &buffer));
     _ = try take(buffer, &proof);
-    try testing.expectEqual(0, lpq_vrf_verify(&root, 32, 150, &proof, 1024));
+    try testing.expectEqual(0, lpq_vrf_verify(&root, 40, 150, &proof, vrf_proof_bytes));
     try expect_failure(
         "VRF proof for slot 151 does not open under the root",
-        lpq_vrf_verify(&root, 32, 151, &proof, 1024),
+        lpq_vrf_verify(&root, 40, 151, &proof, vrf_proof_bytes),
     );
     var other: ?*abi.VrfKey = null;
     try expect_failure(
-        "VRF range 5..5 is empty or ends past 2^31",
-        lpq_vrf_key_from_seed_pruned(&seed, 32, 5, 5, &other),
+        "VRF slot range from 5 to 4 is empty",
+        lpq_vrf_key_from_seed_pruned(&seed, 32, 5, 4, &other),
     );
     try testing.expectEqual(null, other);
 }
@@ -358,82 +375,31 @@ test "c abi: the VRF key gives the root every binding pins" {
 test "c abi: a VRF key loads from its cache" {
     const seed: [32]u8 = @splat(9);
     var key: ?*abi.VrfKey = null;
-    try testing.expectEqual(0, lpq_vrf_key_from_seed_pruned(&seed, 32, 100, 200, &key));
+    try testing.expectEqual(0, lpq_vrf_key_from_seed_pruned(&seed, 32, 100, 199, &key));
     defer lpq_vrf_key_destroy(key);
     var buffer: Buffer = undefined;
     var cache_bytes: [1024]u8 = undefined;
     try testing.expectEqual(0, lpq_vrf_key_cache_to_bytes(key, &buffer));
     const cache = try take(buffer, &cache_bytes);
-    var root: [32]u8 = undefined;
+    var root: [40]u8 = undefined;
     _ = try vectors.hex_decode(&root, vrf_root_hex);
     var loaded: ?*abi.VrfKey = null;
     try testing.expectEqual(0, lpq_vrf_key_from_cache_bytes(
         &seed,
         32,
         &root,
-        32,
+        40,
         cache.ptr,
         cache.len,
         &loaded,
     ));
     defer lpq_vrf_key_destroy(loaded);
     var wrong: ?*abi.VrfKey = null;
-    const zero: [32]u8 = @splat(0);
+    const zero: [40]u8 = @splat(0);
     try expect_failure(
         "not this VRF key's cache",
-        lpq_vrf_key_from_cache_bytes(&seed, 32, &zero, 32, cache.ptr, cache.len, &wrong),
+        lpq_vrf_key_from_cache_bytes(&seed, 32, &zero, 40, cache.ptr, cache.len, &wrong),
     );
-}
-
-test "c abi: the EthLib leanSPHINCS cases verify and sign through the ABI" {
-    var verify_cases: yaml.Cases = undefined;
-    try verify_cases.open(testing.allocator, "upstream/lean_sphincs/ethlib/verify");
-    defer verify_cases.close();
-    var count: u32 = 0;
-    while (try verify_cases.next()) |named| : (count += 1) {
-        var pk: [64]u8 = undefined;
-        var msg: [64]u8 = undefined;
-        var sig: [8000]u8 = undefined;
-        const pk_b = try named.case.bytes("public_key", &pk);
-        const msg_b = try named.case.bytes("message", &msg);
-        const sig_b = try named.case.bytes("signature", &sig);
-        const status = lpq_sphincs_verify(
-            pk_b.ptr,
-            pk_b.len,
-            msg_b.ptr,
-            msg_b.len,
-            sig_b.ptr,
-            sig_b.len,
-        );
-        const expected = named.case.output == .boolean and named.case.output.boolean;
-        try testing.expectEqual(@as(i32, if (expected) 0 else 1), status);
-    }
-    try testing.expectEqual(26, count);
-
-    if (!trees_in_tests) return error.SkipZigTest;
-    var sign_cases: yaml.Cases = undefined;
-    try sign_cases.open(testing.allocator, "upstream/lean_sphincs/ethlib/sign");
-    defer sign_cases.close();
-    count = 0;
-    while (try sign_cases.next()) |named| : (count += 1) {
-        var seed_buf: [64]u8 = undefined;
-        var msg_buf: [64]u8 = undefined;
-        var sig_buf: [8000]u8 = undefined;
-        const seed = try named.case.bytes("seed", &seed_buf);
-        const msg = try named.case.bytes("message", &msg_buf);
-        var key: ?*abi.SphincsKey = null;
-        const status: i32 = blk: {
-            if (lpq_sphincs_secret_key_from_seed(seed.ptr, seed.len, &key) != 0) break :blk 1;
-            defer lpq_sphincs_secret_key_destroy(key);
-            var buffer: Buffer = undefined;
-            if (lpq_sphincs_secret_key_sign(key, msg.ptr, msg.len, &buffer) != 0) break :blk 1;
-            const sig = try take(buffer, &sig_buf);
-            try named.case.output.expect_bytes(sig);
-            break :blk 0;
-        };
-        if (status != 0) try testing.expectEqual(yaml.Value.null, named.case.output);
-    }
-    try testing.expectEqual(5, count);
 }
 
 test "c abi: aggregation rejects bad arguments before proving" {
@@ -479,8 +445,8 @@ test "c abi: aggregation rejects bad arguments before proving" {
 
 test "c abi: aggregates recursively and round trips in ReleaseSafe" {
     if (!trees_in_tests) return error.SkipZigTest;
-    const m1: [32]u8 = @splat(0x42);
-    const m2: [32]u8 = @splat(0x43);
+    const m1: [40]u8 = @splat(0x42);
+    const m2: [40]u8 = @splat(0x43);
     const xmss_seed: [32]u8 = @splat(3);
     const sphincs_seed: [32]u8 = @splat(4);
 
@@ -497,17 +463,17 @@ test "c abi: aggregates recursively and round trips in ReleaseSafe" {
     var buffer: Buffer = undefined;
     var xmss_rec: [aggregate.xmss_record_bytes]u8 = undefined;
     try testing.expectEqual(0, lpq_xmss_secret_key_public_key(xmss_key, &buffer));
-    _ = try take(buffer, xmss_rec[0..32]);
-    xmss_rec[32..64].* = m1;
-    try testing.expectEqual(0, lpq_xmss_secret_key_sign(xmss_key, &m1, 32, 0, &buffer));
-    _ = try take(buffer, xmss_rec[64..]);
+    _ = try take(buffer, xmss_rec[0..40]);
+    xmss_rec[40..80].* = m1;
+    try testing.expectEqual(0, lpq_xmss_secret_key_sign(xmss_key, &m1, 40, 0, &buffer));
+    _ = try take(buffer, xmss_rec[80..]);
 
     var sphincs_rec: [aggregate.sphincs_record_bytes]u8 = undefined;
     try testing.expectEqual(0, lpq_sphincs_secret_key_public_key(sphincs_key, &buffer));
-    _ = try take(buffer, sphincs_rec[0..32]);
-    sphincs_rec[32..64].* = m1;
-    try testing.expectEqual(0, lpq_sphincs_secret_key_sign(sphincs_key, &m1, 32, &buffer));
-    _ = try take(buffer, sphincs_rec[64..]);
+    _ = try take(buffer, sphincs_rec[0..40]);
+    sphincs_rec[40..80].* = m1;
+    try testing.expectEqual(0, lpq_sphincs_secret_key_sign(sphincs_key, &m1, 40, &buffer));
+    _ = try take(buffer, sphincs_rec[80..]);
 
     var xmss_leaf: ?*abi.Aggregate = null;
     try testing.expectEqual(0, lpq_aggregate_create(null, 0, &xmss_rec, 1, null, 0, &xmss_leaf));
@@ -531,6 +497,7 @@ test "c abi: aggregates recursively and round trips in ReleaseSafe" {
     );
     defer lpq_aggregate_destroy(root);
 
+    try testing.expectEqual(0, lpq_warm_memory(1 << 20));
     try testing.expectEqual(0, lpq_setup(0));
     try testing.expectEqual(0, lpq_setup(0));
     try testing.expectEqual(boundary.status_error, lpq_setup(1));
@@ -539,8 +506,8 @@ test "c abi: aggregates recursively and round trips in ReleaseSafe" {
     const encoded = try take_alloc(buffer);
     defer testing.allocator.free(encoded);
 
-    const xmss_claim = xmss_rec[0..64].*;
-    const sphincs_claim = sphincs_rec[0..64].*;
+    const xmss_claim = xmss_rec[0..80].*;
+    const sphincs_claim = sphincs_rec[0..80].*;
     const dup_xmss = xmss_claim ++ xmss_claim;
     var restored: ?*abi.Aggregate = null;
     try testing.expectEqual(0, lpq_aggregate_from_bytes(
@@ -554,7 +521,7 @@ test "c abi: aggregates recursively and round trips in ReleaseSafe" {
     ));
     defer lpq_aggregate_destroy(restored);
 
-    var claims_buf: [128]u8 = undefined;
+    var claims_buf: [160]u8 = undefined;
     try testing.expectEqual(0, lpq_aggregate_xmss_claims(restored, &buffer));
     try testing.expectEqualSlices(u8, &xmss_claim, try take(buffer, &claims_buf));
     try testing.expectEqual(0, lpq_aggregate_sphincs_claims(restored, &buffer));
@@ -578,7 +545,7 @@ test "c abi: aggregates recursively and round trips in ReleaseSafe" {
     try testing.expectEqual(0, lpq_aggregate_sphincs_claims(only, &buffer));
     try testing.expectEqual(0, (try take(buffer, &claims_buf)).len);
 
-    const uncovered = xmss_claim[0..32].* ++ m2;
+    const uncovered = xmss_claim[0..40].* ++ m2;
     try expect_failure(
         "aggregation failed: a requested claim is not covered by the inputs",
         lpq_aggregate_create_only(&.{root}, 1, null, 0, null, 0, &uncovered, 1, null, 0, &rejected),

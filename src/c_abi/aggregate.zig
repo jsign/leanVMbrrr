@@ -28,15 +28,15 @@ pub const max_children = aggregation.max_recursions;
 
 /// A raw leanXMSS signature record as passed across the C ABI.
 pub const RawXmssRecord = extern struct {
-    public_key: [32]u8,
-    message: [32]u8,
+    public_key: [lean_xmss.public_key_bytes]u8,
+    message: [lean_xmss.message_bytes]u8,
     signature: [lean_xmss.signature_bytes]u8,
 };
 
 /// A raw leanSPHINCS signature record as passed across the C ABI.
 pub const RawSphincsRecord = extern struct {
-    public_key: [32]u8,
-    message: [32]u8,
+    public_key: [lean_sphincs.public_key_bytes]u8,
+    message: [lean_sphincs.message_bytes]u8,
     signature: [lean_sphincs.signature_bytes]u8,
 };
 
@@ -49,11 +49,11 @@ pub const claim_record_bytes = claims_module.claim_bytes;
 
 comptime {
     assert(max_children == 16);
-    assert(claim_record_bytes == 64);
+    assert(claim_record_bytes == 80);
     assert(@alignOf(RawXmssRecord) == 1);
     assert(@alignOf(RawSphincsRecord) == 1);
-    assert(xmss_record_bytes == 1620);
-    assert(sphincs_record_bytes == 7804);
+    assert(xmss_record_bytes == 2344);
+    assert(sphincs_record_bytes == 6852);
 }
 
 /// A verified recursive proof that each listed public key signed its message.
@@ -112,7 +112,7 @@ pub const Aggregate = struct {
 };
 
 const ParsedInputs = struct {
-    children: []const ?*Aggregate.Opaque,
+    children: []align(1) const ?*Aggregate.Opaque,
     xmss: []const RawXmssRecord,
     sphincs: []const RawSphincsRecord,
 };
@@ -128,18 +128,24 @@ const SortedClaims = struct {
 };
 
 fn parse_inputs(
-    children_data: ?[*]const ?*Aggregate.Opaque,
+    children_data: ?[*]align(1) const ?*Aggregate.Opaque,
     children_count: u64,
     xmss_data: ?[*]const u8,
     xmss_count: u64,
     sphincs_data: ?[*]const u8,
     sphincs_count: u64,
 ) error{Failed}!ParsedInputs {
-    var children: []const ?*Aggregate.Opaque = &.{};
+    var children: []align(1) const ?*Aggregate.Opaque = &.{};
     if (children_count != 0) {
         const pointer = children_data orelse {
             return boundary.fail("children must not be null when the count is non-zero", .{});
         };
+        if (children_count > max_children) {
+            return errors.fail(.{ .too_many_children = .{
+                .count = children_count,
+                .max = max_children,
+            } });
+        }
         children = pointer[0..@intCast(children_count)];
         for (children) |child| _ = try boundary.handle(Aggregate, child, "aggregate");
     }
@@ -204,7 +210,7 @@ fn sort_claim_lists(xmss_bytes: []const u8, sphincs_bytes: []const u8) error{Fai
 /// Proves raw signatures and child aggregates together as one aggregate.
 /// Upstream: `lpq_aggregate_create`.
 pub fn aggregate_create(
-    children_data: ?[*]const ?*Aggregate.Opaque,
+    children_data: ?[*]align(1) const ?*Aggregate.Opaque,
     children_count: u64,
     xmss_data: ?[*]const u8,
     xmss_count: u64,
@@ -229,7 +235,7 @@ pub fn aggregate_create(
 /// `aggregate_create`, but the result proves exactly `xmss_claims` and `sphincs_claims`.
 /// Upstream: `lpq_aggregate_create_only`.
 pub fn aggregate_create_only(
-    children_data: ?[*]const ?*Aggregate.Opaque,
+    children_data: ?[*]align(1) const ?*Aggregate.Opaque,
     children_count: u64,
     xmss_data: ?[*]const u8,
     xmss_count: u64,
@@ -405,7 +411,7 @@ pub fn aggregate_to_bytes(aggregate_opaque: ?*Aggregate.Opaque, out: ?*Buffer) E
     assert(out.?.len == held.proof_bytes().len);
 }
 
-/// The leanXMSS claims, strictly sorted, as 64-byte records. Upstream: `Aggregate::xmss_claims`.
+/// The leanXMSS claims, strictly sorted, as 80-byte records. Upstream: `Aggregate::xmss_claims`.
 pub fn aggregate_xmss_claims(aggregate_opaque: ?*Aggregate.Opaque, out: ?*Buffer) Error!void {
     const held = try boundary.handle(Aggregate, aggregate_opaque, "aggregate");
     try boundary.put_buffer(out, std.mem.sliceAsBytes(held.claims_view().lean_xmss));

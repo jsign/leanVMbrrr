@@ -1,4 +1,4 @@
-//! The `lpq_*` C ABI: the 39 functions of `include/lean_pq_native.h`, through which upstream's Go,
+//! The `lpq_*` C ABI: the 41 functions of `include/lean_pq_native.h`, through which upstream's Go,
 //! Java, Nim, .NET and Zig bindings reach leanXMSS, leanSPHINCS, the VRF tree and in-process
 //! aggregation. Each fallible function returns 0 on success, or 1 with a message in the calling
 //! thread's last error, as upstream's do. `zig build lib:native` builds them into
@@ -28,18 +28,21 @@ pub const SphincsKey = keys.SphincsSecretKey.Opaque;
 pub const VrfKey = vrf.VrfKey.Opaque;
 pub const Aggregate = aggregate.Aggregate.Opaque;
 
-/// The byte length of a message, the 256-bit digest both schemes sign. Upstream: `MESSAGE_LEN`.
-pub const message_bytes = 32;
+/// The byte length of a message, the 40-byte message both schemes sign. Upstream: `MESSAGE_LEN`.
+pub const message_bytes = 40;
 /// The byte length of a public key in both schemes. Upstream: `PUBLIC_KEY_LEN`.
-pub const public_key_bytes = 32;
+pub const public_key_bytes = 40;
 
 /// Every function of the header, in its order, and what implements it.
 const implementations = struct {
+    pub const lpq_abi_4 = runtime.abi_4;
+
     pub const lpq_last_error = boundary.put_last_error;
     pub const lpq_buffer_free = boundary.free_buffer;
 
     pub const lpq_setup = runtime.setup;
     pub const lpq_set_low_memory = runtime.set_low_memory;
+    pub const lpq_warm_memory = runtime.warm_memory;
     pub const lpq_protocol_version = runtime.protocol_version;
 
     pub const lpq_xmss_secret_key_generate = keys.xmss_generate;
@@ -84,9 +87,9 @@ const implementations = struct {
 const names = @typeInfo(implementations).@"struct".decl_names;
 
 comptime {
-    assert(names.len == 39);
-    assert(aggregate.xmss_record_bytes == 1620);
-    assert(aggregate.sphincs_record_bytes == 7804);
+    assert(names.len == 41);
+    assert(aggregate.xmss_record_bytes == 2344);
+    assert(aggregate.sphincs_record_bytes == 6852);
     assert(aggregate.claim_record_bytes == public_key_bytes + message_bytes);
     for (names) |name| @export(&Entry(@field(implementations, name)).call, .{ .name = name });
 }

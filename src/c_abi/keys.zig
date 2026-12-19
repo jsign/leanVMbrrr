@@ -1,12 +1,11 @@
 //! The secret keys of leanXMSS and leanSPHINCS behind the C ABI, and verification.
 //!
-//! A leanXMSS handle owns its expanded key: the seed, the public key, the top tree and the bottom
-//! trees it used last, and the scratch space their paths are hashed in. Signing and preparing
-//! change the cached trees, so they hold the handle's mutex, as upstream's key holds its own:
-//! a key may sign from several threads.
+//! A leanXMSS handle owns its expanded tree in storage sized from its range. Signing reads the
+//! tree without changing it, so keys serve several threads at once.
 //!
-//! A leanSPHINCS handle owns its seed and its public key. Key generation and signing build trees
-//! in scratch space taken for the call, so a key signs from several threads at once.
+//! A leanSPHINCS handle owns its `ExpandedSecretKey` (seed, derived keys, and the kept part of
+//! the top tree). Signing allocates its per-call `SignScratch`, so a key signs from several
+//! threads at once.
 //!
 //! Upstream: `bindings/rust/src/xmss.rs`, `bindings/rust/src/sphincs.rs`, and their functions in
 //! `bindings/native/src/lib.rs`.
@@ -24,12 +23,18 @@ const Error = boundary.Error;
 
 /// Upstream: `SEED_LEN` and `SECRET_KEY_LEN`, which are the same in both schemes.
 pub const seed_bytes = 32;
+/// Upstream: `MESSAGE_LEN`.
+pub const message_bytes = 40;
+/// Upstream: `PUBLIC_KEY_LEN`.
+pub const public_key_bytes = 40;
 
 comptime {
     assert(lean_xmss.secret_key_bytes == seed_bytes);
     assert(lean_sphincs.secret_key_bytes == seed_bytes);
-    assert(lean_xmss.public_key_bytes == 32);
-    assert(lean_sphincs.public_key_bytes == 32);
+    assert(lean_xmss.public_key_bytes == public_key_bytes);
+    assert(lean_sphincs.public_key_bytes == public_key_bytes);
+    assert(lean_xmss.message_bytes == message_bytes);
+    assert(lean_sphincs.message_bytes == message_bytes);
 }
 
 /// A fresh seed from the operating system's randomness. Upstream panics when there is none,
@@ -46,7 +51,6 @@ fn random_seed() error{Panicked}![seed_bytes]u8 {
 /// Upstream: `XmssSecretKeyHandle`, over `xmss::SecretKey`.
 pub const XmssSecretKey = struct {
     pub const Opaque = opaque {};
-
     pub const handle_kind: boundary.Kind = .xmss_secret_key;
 
     kind: boundary.Kind,
@@ -68,6 +72,7 @@ pub const XmssSecretKey = struct {
     fn destroy(key: *XmssSecretKey) void {
         assert(key.kind == handle_kind);
         assert(key.storage.len <= lean_xmss.tree.storage_nodes_max);
+        key.expanded.wipe();
         boundary.allocator.free(key.storage);
         boundary.destroy_handle(key);
     }
@@ -108,7 +113,7 @@ pub fn xmss_from_seed_pruned(
     out: ?*?*XmssSecretKey.Opaque,
 ) Error!void {
     const slot = try boundary.handle_slot(XmssSecretKey, out, "secret-key");
-    const seed = try boundary.bytes32(seed_data, seed_length, "seed");
+    const seed = try boundary.array(seed_bytes, seed_data, seed_length, "seed");
     const leaves: lean_xmss.LeafRange = .{ .first = first, .last = last };
     const nodes = lean_xmss.tree.storage_nodes(leaves) orelse {
         return errors.fail(.{ .invalid_xmss_range = .{ .first = first, .last = last } });
@@ -154,10 +159,10 @@ pub fn xmss_from_cache_bytes(
     out: ?*?*XmssSecretKey.Opaque,
 ) Error!void {
     const slot = try boundary.handle_slot(XmssSecretKey, out, "secret-key");
-    const seed = try boundary.bytes32(seed_data, seed_length, "seed");
-    const public_key_bytes = try boundary.bytes(public_key_data, public_key_length, "public key");
-    try errors.check_length(.xmss_public_key, public_key_bytes, lean_xmss.public_key_bytes);
-    const public_key: lean_xmss.PublicKey = .from_bytes(public_key_bytes[0..32]);
+    const seed = try boundary.array(seed_bytes, seed_data, seed_length, "seed");
+    const pk_bytes = try boundary.bytes(public_key_data, public_key_length, "public key");
+    try errors.check_length(.xmss_public_key, pk_bytes, public_key_bytes);
+    const public_key: lean_xmss.PublicKey = .from_bytes(pk_bytes[0..public_key_bytes]);
     const cache = try boundary.bytes(cache_data, cache_length, "cache");
     const nodes = lean_xmss.tree.cache_storage_nodes(cache) orelse {
         return errors.fail(.invalid_xmss_cache);
@@ -174,9 +179,9 @@ pub fn xmss_from_cache_bytes(
 pub fn xmss_public_key(key_opaque: ?*XmssSecretKey.Opaque, out: ?*Buffer) Error!void {
     const key = try boundary.handle(XmssSecretKey, key_opaque, "secret-key");
     const public_key = key.expanded.public_key.to_bytes();
-    assert(std.mem.eql(u8, public_key[0..16], &key.expanded.public_key.merkle_root));
+    assert(std.mem.eql(u8, public_key[0..20], &key.expanded.public_key.public_param));
     try boundary.put_buffer(out, &public_key);
-    assert(out.?.len == lean_xmss.public_key_bytes);
+    assert(out.?.len == public_key_bytes);
 }
 
 /// The leaf indices the key signs at, both ends included.
@@ -204,7 +209,7 @@ pub fn xmss_sign(
     out: ?*Buffer,
 ) Error!void {
     const key = try boundary.handle(XmssSecretKey, key_opaque, "secret-key");
-    const message = try boundary.bytes32(message_data, message_length, "message");
+    const message = try boundary.array(message_bytes, message_data, message_length, "message");
     if (!key.expanded.leaf_indices().contains(leaf_index)) {
         return errors.fail(.{ .xmss_leaf_index = leaf_index });
     }
@@ -213,7 +218,7 @@ pub fn xmss_sign(
     assert(signature.leaf_index == leaf_index);
     var encoded: [lean_xmss.signature_bytes]u8 = undefined;
     signature.to_bytes(&encoded);
-    assert(std.mem.readInt(u32, encoded[0..4], .little) == leaf_index);
+    assert(std.mem.readInt(u32, encoded[0..4], .big) == leaf_index);
     try boundary.put_buffer(out, &encoded);
 }
 
@@ -223,7 +228,7 @@ pub fn xmss_destroy(key_opaque: ?*XmssSecretKey.Opaque) void {
     key.destroy();
 }
 
-/// Upstream: `PublicKey::verify` behind `lpq_xmss_verify`.
+/// Upstream: `lpq_xmss_verify`.
 pub fn xmss_verify(
     public_key_data: ?[*]const u8,
     public_key_length: u64,
@@ -232,16 +237,16 @@ pub fn xmss_verify(
     signature_data: ?[*]const u8,
     signature_length: u64,
 ) Error!void {
-    const public_key_bytes = try boundary.bytes(public_key_data, public_key_length, "public key");
-    try errors.check_length(.xmss_public_key, public_key_bytes, lean_xmss.public_key_bytes);
-    const public_key: lean_xmss.PublicKey = .from_bytes(public_key_bytes[0..32]);
-    const message = try boundary.bytes32(message_data, message_length, "message");
-    const signature_bytes = try boundary.bytes(signature_data, signature_length, "signature");
-    try errors.check_length(.xmss_signature, signature_bytes, lean_xmss.signature_bytes);
-    assert(signature_bytes.len == lean_xmss.signature_bytes);
+    const pk_bytes = try boundary.bytes(public_key_data, public_key_length, "public key");
+    try errors.check_length(.xmss_public_key, pk_bytes, public_key_bytes);
+    const public_key: lean_xmss.PublicKey = .from_bytes(pk_bytes[0..public_key_bytes]);
+    const message = try boundary.array(message_bytes, message_data, message_length, "message");
+    const sig_bytes = try boundary.bytes(signature_data, signature_length, "signature");
+    try errors.check_length(.xmss_signature, sig_bytes, lean_xmss.signature_bytes);
+    assert(sig_bytes.len == lean_xmss.signature_bytes);
     var signature: lean_xmss.Signature = undefined;
-    signature.from_bytes(signature_bytes[0..lean_xmss.signature_bytes]);
-    assert(signature.leaf_index == std.mem.readInt(u32, signature_bytes[0..4], .little));
+    signature.from_bytes(sig_bytes[0..lean_xmss.signature_bytes]);
+    assert(signature.leaf_index == std.mem.readInt(u32, sig_bytes[0..4], .big));
     if (!lean_xmss.verify(&public_key, message, &signature)) {
         return errors.fail(.{ .xmss_verify = signature.leaf_index });
     }
@@ -250,22 +255,16 @@ pub fn xmss_verify(
 /// Upstream: `SphincsSecretKeyHandle`, over `sphincs::SecretKey`.
 pub const SphincsSecretKey = struct {
     pub const Opaque = opaque {};
-
     pub const handle_kind: boundary.Kind = .sphincs_secret_key;
 
     kind: boundary.Kind,
-    seed: lean_sphincs.SecretKey,
-    /// Kept, because building it again builds the whole top tree.
-    public_key: lean_sphincs.PublicKey,
+    expanded: lean_sphincs.ExpandedSecretKey,
 
     /// Upstream: `SecretKey::from_seed`.
     fn from_seed(seed: *const [seed_bytes]u8) error{Failed}!*SphincsSecretKey {
-        const scratch = try boundary.create(lean_sphincs.Scratch);
-        defer boundary.allocator.destroy(scratch);
         const key = try boundary.create_handle(SphincsSecretKey);
-        key.seed = seed.*;
-        key.public_key = lean_sphincs.key_gen(seed, scratch);
-        assert(std.mem.eql(u8, &key.seed, seed));
+        key.expanded.init(seed);
+        assert(std.mem.eql(u8, &key.expanded.key.sk_seed, seed));
         assert(key.kind == handle_kind);
         return key;
     }
@@ -275,7 +274,7 @@ pub fn sphincs_generate(out: ?*?*SphincsSecretKey.Opaque) Error!void {
     const slot = try boundary.handle_slot(SphincsSecretKey, out, "secret-key");
     const seed = try random_seed();
     const key = try SphincsSecretKey.from_seed(&seed);
-    assert(std.mem.eql(u8, &key.seed, &seed));
+    assert(std.mem.eql(u8, &key.expanded.key.sk_seed, &seed));
     assert(key.kind == SphincsSecretKey.handle_kind);
     slot.* = @ptrCast(key);
 }
@@ -286,9 +285,9 @@ pub fn sphincs_from_seed(
     out: ?*?*SphincsSecretKey.Opaque,
 ) Error!void {
     const slot = try boundary.handle_slot(SphincsSecretKey, out, "secret-key");
-    const seed = try boundary.bytes32(seed_data, seed_length, "seed");
+    const seed = try boundary.array(seed_bytes, seed_data, seed_length, "seed");
     const key = try SphincsSecretKey.from_seed(seed);
-    assert(std.mem.eql(u8, &key.seed, seed));
+    assert(std.mem.eql(u8, &key.expanded.key.sk_seed, seed));
     assert(seed.len == seed_bytes);
     slot.* = @ptrCast(key);
 }
@@ -303,23 +302,23 @@ pub fn sphincs_from_bytes(
     try errors.check_length(.sphincs_secret_key, bytes, seed_bytes);
     assert(bytes.len == seed_bytes);
     const key = try SphincsSecretKey.from_seed(bytes[0..seed_bytes]);
-    assert(std.mem.eql(u8, &key.seed, bytes));
+    assert(std.mem.eql(u8, &key.expanded.key.sk_seed, bytes));
     slot.* = @ptrCast(key);
 }
 
 pub fn sphincs_to_bytes(key_opaque: ?*SphincsSecretKey.Opaque, out: ?*Buffer) Error!void {
     const key = try boundary.handle(SphincsSecretKey, key_opaque, "secret-key");
-    try boundary.put_buffer(out, &key.seed);
+    try boundary.put_buffer(out, &key.expanded.key.sk_seed);
     assert(out.?.len == seed_bytes);
-    assert(out.?.data.?[0] == key.seed[0]);
+    assert(out.?.data.?[0] == key.expanded.key.sk_seed[0]);
 }
 
 pub fn sphincs_public_key(key_opaque: ?*SphincsSecretKey.Opaque, out: ?*Buffer) Error!void {
     const key = try boundary.handle(SphincsSecretKey, key_opaque, "secret-key");
-    const public_key = key.public_key.to_bytes();
-    assert(std.mem.eql(u8, public_key[0..16], &key.public_key.pk_seed));
+    const public_key = key.expanded.public_key().to_bytes();
+    assert(std.mem.eql(u8, public_key[0..20], &key.expanded.key.pk_seed));
     try boundary.put_buffer(out, &public_key);
-    assert(out.?.len == lean_sphincs.public_key_bytes);
+    assert(out.?.len == public_key_bytes);
 }
 
 pub fn sphincs_sign(
@@ -329,27 +328,26 @@ pub fn sphincs_sign(
     out: ?*Buffer,
 ) Error!void {
     const key = try boundary.handle(SphincsSecretKey, key_opaque, "secret-key");
-    const message = try boundary.bytes32(message_data, message_length, "message");
-    const scratch = try boundary.create(lean_sphincs.Scratch);
+    const message = try boundary.array(message_bytes, message_data, message_length, "message");
+    const scratch = try boundary.create(lean_sphincs.SignScratch);
     defer boundary.allocator.destroy(scratch);
     var signature: lean_sphincs.Signature = undefined;
-    // Signing checks its own signature against the public key it builds.
-    lean_sphincs.sign(.{ .secret_key = &key.seed, .message = message }, scratch, &signature);
+    key.expanded.sign(message, scratch, &signature);
     var encoded: [lean_sphincs.signature_bytes]u8 = undefined;
     signature.to_bytes(&encoded);
-    assert(std.mem.eql(u8, encoded[0..16], &signature.randomizer));
+    assert(std.mem.eql(u8, encoded[0..20], &signature.randomizer));
     try boundary.put_buffer(out, &encoded);
     assert(out.?.len == lean_sphincs.signature_bytes);
 }
 
 pub fn sphincs_destroy(key_opaque: ?*SphincsSecretKey.Opaque) void {
     const key = boundary.handle(SphincsSecretKey, key_opaque, "secret-key") catch return;
-    assert(key.seed.len == seed_bytes);
     assert(key.kind == SphincsSecretKey.handle_kind);
+    key.expanded.wipe();
     boundary.destroy_handle(key);
 }
 
-/// Upstream: `PublicKey::verify` behind `lpq_sphincs_verify`.
+/// Upstream: `lpq_sphincs_verify`.
 pub fn sphincs_verify(
     public_key_data: ?[*]const u8,
     public_key_length: u64,
@@ -358,15 +356,15 @@ pub fn sphincs_verify(
     signature_data: ?[*]const u8,
     signature_length: u64,
 ) Error!void {
-    const public_key_bytes = try boundary.bytes(public_key_data, public_key_length, "public key");
-    try errors.check_length(.sphincs_public_key, public_key_bytes, lean_sphincs.public_key_bytes);
-    assert(public_key_bytes.len == lean_sphincs.public_key_bytes);
-    const public_key: lean_sphincs.PublicKey = .from_bytes(public_key_bytes[0..32]);
-    const message = try boundary.bytes32(message_data, message_length, "message");
-    const signature_bytes = try boundary.bytes(signature_data, signature_length, "signature");
-    try errors.check_length(.sphincs_signature, signature_bytes, lean_sphincs.signature_bytes);
+    const pk_bytes = try boundary.bytes(public_key_data, public_key_length, "public key");
+    try errors.check_length(.sphincs_public_key, pk_bytes, public_key_bytes);
+    assert(pk_bytes.len == public_key_bytes);
+    const public_key: lean_sphincs.PublicKey = .from_bytes(pk_bytes[0..public_key_bytes]);
+    const message = try boundary.array(message_bytes, message_data, message_length, "message");
+    const sig_bytes = try boundary.bytes(signature_data, signature_length, "signature");
+    try errors.check_length(.sphincs_signature, sig_bytes, lean_sphincs.signature_bytes);
     var signature: lean_sphincs.Signature = undefined;
-    assert(signature_bytes.len == lean_sphincs.signature_bytes);
-    signature.from_bytes(signature_bytes[0..lean_sphincs.signature_bytes]);
+    assert(sig_bytes.len == lean_sphincs.signature_bytes);
+    signature.from_bytes(sig_bytes[0..lean_sphincs.signature_bytes]);
     if (!lean_sphincs.verify(&public_key, message, &signature)) return errors.fail(.sphincs_verify);
 }

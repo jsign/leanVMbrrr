@@ -33,8 +33,8 @@ pub const Error = union(enum) {
     /// A leanXMSS signature, at this leaf index, does not verify.
     xmss_verify: u32,
     sphincs_verify,
-    /// A VRF range that is empty or ends past `2^31`.
-    invalid_vrf_range: struct { start: u32, end: u32 },
+    /// A pruned VRF key was asked for over an empty range of slots.
+    invalid_vrf_range: struct { first: u32, last: u32 },
     invalid_vrf_cache,
     /// A VRF proof asked for outside the key's range.
     vrf_slot: u32,
@@ -50,6 +50,8 @@ pub const Error = union(enum) {
     too_many_children: struct { count: u64, max: u64 },
     /// The prover refused to aggregate, and says why.
     aggregation: []const u8,
+    /// `warm_memory` could not reserve the memory.
+    warm_memory: u64,
     /// The bytes do not start with an aggregate proof's deferred claim.
     malformed_aggregate,
     /// A proof that does not prove the claims it was checked against.
@@ -83,9 +85,9 @@ pub const Error = union(enum) {
             ),
             .sphincs_verify => try writer.writeAll("leanSPHINCS signature does not verify"),
             .invalid_vrf_range => |range| {
-                assert(range.start >= range.end or range.end > 1 << 31);
-                try writer.print("VRF range {d}..{d} is empty or ends past 2^31", .{
-                    range.start, range.end,
+                assert(range.first > range.last);
+                try writer.print("VRF slot range from {d} to {d} is empty", .{
+                    range.first, range.last,
                 });
             },
             .invalid_vrf_cache => try writer.writeAll("not this VRF key's cache"),
@@ -136,6 +138,10 @@ pub const Error = union(enum) {
                 assert(reason.len > 0);
                 try writer.print("aggregation failed: {s}", .{reason});
             },
+            .warm_memory => |bytes| try writer.print(
+                "cannot allocate {d} bytes to warm memory",
+                .{bytes},
+            ),
             .malformed_aggregate => try writer.writeAll(
                 "malformed aggregate: the bytes are not a leanVM aggregate proof",
             ),
@@ -219,7 +225,10 @@ test "c abi: errors say what upstream's say" {
     try expect_message("aggregation failed: nothing to publish", .{
         .aggregation = "nothing to publish",
     });
-    try expect_message("VRF range 7..7 is empty or ends past 2^31", .{
-        .invalid_vrf_range = .{ .start = 7, .end = 7 },
+    try expect_message("VRF slot range from 7 to 6 is empty", .{
+        .invalid_vrf_range = .{ .first = 7, .last = 6 },
+    });
+    try expect_message("cannot allocate 4096 bytes to warm memory", .{
+        .warm_memory = 4096,
     });
 }

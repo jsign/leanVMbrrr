@@ -28,8 +28,6 @@ const boundary = @import("boundary.zig");
 const errors = @import("errors.zig");
 const assert = stdx.assert;
 const linux = std.os.linux;
-const field = @import("../field.zig");
-const E = field.E;
 const Guest = guest_file.Guest;
 const AggregateClaims = aggregation.AggregateClaims;
 const AggregateProof = aggregation.AggregateProof;
@@ -48,7 +46,7 @@ const built: u32 = std.math.maxInt(u32);
 comptime {
     assert(log_inv_rate >= verifier.constants.log_inv_rate_min);
     assert(log_inv_rate <= verifier.constants.log_inv_rate_max);
-    assert(vm_proof_bytes_max >= @as(u64, verifier.stream_scalars_max) * @sizeOf(E));
+    assert(vm_proof_bytes_max >= verifier.stream_bytes_max);
 }
 
 const Prover = struct {
@@ -58,7 +56,7 @@ const Prover = struct {
     verifier_memory: *verifier.Memory,
     storage: vm.Storage,
     gpow: vm.GPow,
-    stream: []E,
+    stream: []u8,
     openings: *pcs.Openings,
     node: *aggregation.Aggregate,
     children: [max_recursions]aggregation.Child,
@@ -132,9 +130,45 @@ pub fn setup(threads: u64) Error!void {
     }
 }
 
+/// The ABI revision marker: a no-op whose symbol name carries the revision.
+/// Upstream: `lpq_abi_4`.
+pub fn abi_4() void {}
+
 /// Upstream: `lpq_set_low_memory`.
 pub fn set_low_memory(on: i32) void {
     low_memory_flag.store(on != 0, .release);
+}
+
+/// Prepares `bytes` of memory so that the next aggregation runs faster. Fails when `bytes` is
+/// too large to reserve or in a process forked after the prover started.
+/// Upstream: `lpq_warm_memory`, over `warm_memory`.
+pub fn warm_memory(bytes: u64) Error!void {
+    if (bytes > std.math.maxInt(isize)) {
+        return errors.fail(.{ .warm_memory = bytes });
+    }
+    try check_not_forked();
+    if (bytes > 0) {
+        const scratch = boundary.process_allocator.alloc(u8, @intCast(bytes)) catch {
+            return errors.fail(.{ .warm_memory = bytes });
+        };
+        defer boundary.process_allocator.free(scratch);
+        touch_pages(scratch);
+    }
+    _ = try start(0);
+    prover_mutex.lockUncancelable(boundary.io());
+    defer prover_mutex.unlock(boundary.io());
+    const limit = @min(bytes, prover_ptr.arena.memory.len);
+    assert(prover_ptr.arena.used == 0);
+    touch_pages(prover_ptr.arena.memory[0..@intCast(limit)]);
+}
+
+fn touch_pages(buffer: []u8) void {
+    const page: u64 = 4096;
+    var offset: u64 = 0;
+    while (offset < buffer.len) : (offset += page) {
+        @as(*volatile u8, &buffer[@intCast(offset)]).* = 0;
+    }
+    if (buffer.len > 0) assert(offset >= buffer.len);
 }
 
 /// Upstream: `lpq_protocol_version`.
@@ -221,7 +255,7 @@ fn guest_install(target: *Guest, allocator: std.mem.Allocator, bytes: []const u8
             .hints = try allocator.alloc(isa.RHint, hints_count),
             .hint_starts = try allocator.alloc(u32, @as(u64, instructions) + 1),
             .names = try allocator.alloc([]const u8, names_count),
-            .name_bytes = try allocator.alloc(u8, names_count * isa.dump.name_bytes_max),
+            .name_bytes = try allocator.alloc(u8, @as(u64, names_count) * isa.dump.name_bytes_max),
             .arm_sizes = try allocator.alloc(u32, isa.dump.arm_sizes_max),
         },
         .tables = tables,
@@ -293,7 +327,7 @@ fn init_prover_buffers(target: *Prover, allocator: std.mem.Allocator) !void {
         .pow = try allocator.alloc(u64, counts.pow),
         .slots = try allocator.alloc(u32, counts.slots),
     });
-    target.stream = try allocator.alloc(E, verifier.stream_scalars_max);
+    target.stream = try allocator.alloc(u8, verifier.stream_bytes_max);
     target.openings = try allocator.create(pcs.Openings);
     target.node = try allocator.create(aggregation.Aggregate);
     target.vm_proof = try allocator.alloc(u8, vm_proof_bytes_max);
@@ -363,7 +397,8 @@ pub fn prove_aggregate(
             .proof = &prover.child_proofs[index],
         };
     }
-    var options = node_options(prover, children.claims.len, raw_xmss, raw_sphincs, output);
+    const count: u32 = @intCast(children.claims.len);
+    var options = node_options(prover, count, raw_xmss, raw_sphincs, output);
     aggregation.aggregate(prover.node, &options) catch |err| {
         return errors.fail(.{ .aggregation = reason_of(err, prover.node.reason) });
     };
@@ -375,7 +410,7 @@ pub fn prove_aggregate(
 
 fn node_options(
     prover: *Prover,
-    child_count: usize,
+    child_count: u32,
     raw_xmss: []const aggregation.RawLeanXmss,
     raw_sphincs: []const aggregation.RawLeanSphincs,
     output: aggregation.OutputClaims,
