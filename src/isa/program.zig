@@ -18,13 +18,14 @@ const Bytecode = verifier_bytecode.Bytecode;
 const bus_bits = constants.bus_bits;
 
 /// Operand slots of a bytecode tuple, after the opcode. Upstream: `BYTECODE_OPERANDS`.
-pub const bytecode_operands = 12;
+pub const bytecode_operands = 11;
 /// The bus tuple coordinate of the opcode: a bytecode tuple leads with its tag, pc and read
 /// count. Upstream: `OPCODE_SLOT`.
 pub const opcode_slot = 3;
 
 comptime {
     assert(opcode_slot + 1 + bytecode_operands <= 1 << bus_bits);
+    assert(opcode_slot + bytecode_operands == verifier_bytecode.keccak_bytecode_flag_slot);
 }
 
 /// Why a compiled program has no stacked bytecode. Upstream panics.
@@ -73,14 +74,15 @@ pub fn g_pow(tables: *const GPowTables, e: u32) u64 {
 }
 
 /// An instruction's bytecode tuple after its pc: the opcode `g^op`, then the operand slots,
-/// offsets as g-powers, a `SET` immediate as its two limbs and the flags as 0 or 1. Unused slots
-/// are zero. Upstream: `encode`.
-pub fn encode(tables: *const GPowTables, op: *const Op) [1 + bytecode_operands]u64 {
+/// offsets as g-powers, a `SET` immediate as its three limbs, a `DEREF`'s flags as 0 or 1, and a
+/// `KECCAK`'s flags as one word. Unused slots are zero. Returns `null` for invalid `KECCAK` flags.
+/// Upstream: `encode`.
+pub fn encode(tables: *const GPowTables, op: *const Op) ?[1 + bytecode_operands]u64 {
     var tuple: [1 + bytecode_operands]u64 = @splat(0);
     const opcode: u32 = @backingInt(std.meta.activeTag(op.*));
-    var offsets: [8]u32 = undefined;
+    var offsets: [10]u32 = undefined;
     var offsets_count: u32 = 0;
-    var words: [4]u64 = undefined;
+    var words: [3]u64 = undefined;
     var words_count: u32 = 0;
     switch (op.*) {
         .xor, .mul => |ternary| {
@@ -90,8 +92,8 @@ pub fn encode(tables: *const GPowTables, op: *const Op) [1 + bytecode_operands]u
         .set => |set| {
             offsets[0] = set.o;
             offsets_count = 1;
-            words[0..2].* = .{ set.k.c0, set.k.c1 };
-            words_count = 2;
+            words[0..3].* = .{ set.k.c0, set.k.c1, set.k.c2 };
+            words_count = 3;
         },
         .deref => |deref| {
             offsets[0..3].* = .{ deref.o1, deref.o2, deref.o3 };
@@ -104,17 +106,11 @@ pub fn encode(tables: *const GPowTables, op: *const Op) [1 + bytecode_operands]u
             offsets_count = 3;
         },
         .keccak => |keccak| {
-            offsets = .{
-                keccak.m[0], keccak.m[1], keccak.m[2], keccak.m[3],
-                keccak.tail, keccak.b8,   keccak.cap,  keccak.out,
-            };
-            offsets_count = 8;
-            const flags = keccak.out_cells.flags();
-            words = .{
-                @intFromBool(keccak.in_odd), @intFromBool(keccak.out_odd),
-                @intFromBool(flags.two),     @intFromBool(flags.all),
-            };
-            words_count = 4;
+            const flag_word = keccak.flags.word() orelse return null;
+            offsets = isa.KeccakOp.from_op(op).offsets;
+            offsets_count = 10;
+            words[0] = flag_word;
+            words_count = 1;
         },
     }
     assert(1 + offsets_count + words_count <= tuple.len);
@@ -158,7 +154,7 @@ pub const Program = struct {
         const stacked = options.stacked_bytecode[0..@intCast(words_count)];
         @memset(stacked, 0);
         for (prog, 0..) |*op, pc| {
-            const tuple = encode(options.tables, op);
+            const tuple = encode(options.tables, op) orelse return error.BytecodeShape;
             for (tuple, 0..) |word, i| stacked[(opcode_slot + i) * prog.len + pc] = word;
         }
         target.compiled = options.compiled;

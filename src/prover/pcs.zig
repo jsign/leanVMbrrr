@@ -92,11 +92,15 @@ pub fn open_arena_bytes(shape: OpenShape, worker_count: u32) u64 {
         .lanes_count = shape.lanes_count,
         .terms_count = basis_shape.terms_count(),
     });
-    const rounds = pcs.whir_lanes.rounds_transient_bytes(&basis_shape, worker_count);
-    // Level 0's last lane and lifted weight, the lift, and its lanes on the top stack until then;
-    // then the deeper oracles' slots on the top stack, and the levels.
+    const rounds = pcs.basis.project_bytes(
+        &basis_shape,
+        .{ .lanes = shape.lanes_count, .slots = 1 },
+        worker_count,
+    );
+    // Level 0's folded lane and lifted weight, the lift, and its lanes on the top stack until
+    // then; then the deeper oracles' slots on the top stack, and the levels.
     const lane_block = @as(u64, 1) << @intCast(lane_vars);
-    const level0 = bytes_of(E, lane_block) + bytes_of(E, lane_block + config.folds[0]);
+    const level0 = 2 * bytes_of(E, lane_block);
     const lift = pcs.basis.lift_bytes(lane_vars, shape.rings_count);
     var shapes: [constants.whir_levels_max]pcs.oracle.ExtShape = undefined;
     pcs.whir.ext_shapes(&config, lane_vars, shapes[0 .. config.levels - 1]);
@@ -145,7 +149,7 @@ fn levels_bytes(
     for (0..config.levels - 1) |level| {
         const fold = config.folds[level + 1];
         assert(message_vars >= fold);
-        // `next_level`: the next level's commitment to the low part, two words a coefficient.
+        // `next_level`: the next level's commitment to the folded lane, three words a coefficient.
         const ext: pcs.oracle.ExtShape = .{
             .log_message_columns = message_vars - fold,
             .log_lanes = fold,
@@ -168,14 +172,13 @@ fn levels_bytes(
             .kind = .before_deep,
             .cut = pcs.merkle.CutTree.cut_of(ext.log_domain()),
         }, config.queries[level + 1], worker_count);
-        // `Dense.push_buffers` of the level after: one column more than its lanes, halved.
-        const stride = @as(u64, 1) << @intCast(fold);
-        const coefficients = (@as(u64, 1) << @intCast(message_vars)) + 2 * log_batch;
-        live += 2 * bytes_of(E, (coefficients / stride + 1) * stride / 2);
+        // `fold_rounds_dense` of the level after: two ping-pong buffers each for `p` and `w`.
+        const half = @as(u64, 1) << @intCast(message_vars - 1);
+        live += 2 * (bytes_of(E, half) + bytes_of(E, half / 2));
         message_vars -= fold;
     }
-    // The final level opens its oracle, then its sumcheck copies its low part.
-    transient = @max(transient, opened, bytes_of(E, @as(u64, 1) << @intCast(message_vars)));
+    // The final level opens its oracle, then its tail sumcheck runs on stack buffers.
+    transient = @max(transient, opened);
     return .{ .live = live, .transient = transient };
 }
 

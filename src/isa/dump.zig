@@ -52,10 +52,10 @@ const Reader = struct {
     }
 
     fn element(reader: *Reader) Error!E {
-        const bytes = try reader.take(16);
-        assert(bytes.len == 16);
-        assert(reader.at >= 16);
-        return E.from_bytes(bytes[0..16]);
+        const bytes = try reader.take(24);
+        assert(bytes.len == 24);
+        assert(reader.at >= 24);
+        return E.from_bytes(bytes[0..24]);
     }
 
     fn done(reader: *const Reader) bool {
@@ -192,7 +192,8 @@ fn op_decode(fields: [record_words]u32) Error!Op {
         2 => .{ .{ .set = .{ .o = f[0], .k = .{
             .c0 = @as(u64, f[2]) << 32 | f[1],
             .c1 = @as(u64, f[4]) << 32 | f[3],
-        } } }, 5 },
+            .c2 = @as(u64, f[6]) << 32 | f[5],
+        } } }, 7 },
         3 => .{ .{ .deref = .{ .o1 = f[0], .o2 = f[1], .o3 = f[2], .mode = switch (f[3]) {
             0 => .cell,
             1 => .pc,
@@ -206,14 +207,8 @@ fn op_decode(fields: [record_words]u32) Error!Op {
             .b8 = f[5],
             .cap = f[6],
             .out = f[7],
-            .in_odd = try flag(f[8]),
-            .out_odd = try flag(f[9]),
-            .out_cells = switch (f[10]) {
-                0 => .one,
-                1 => .two,
-                2 => .all,
-                else => return error.ProgramDump,
-            },
+            .x = .{ f[8], f[9] },
+            .flags = isa.KeccakFlags.from_word(f[10]) orelse return error.ProgramDump,
         } }, 11 },
         else => return error.ProgramDump,
     };
@@ -346,13 +341,13 @@ fn hint_check(hint: *const RHint, name_count: u32) Error!void {
         .witness_heap => |h| h.name < name_count,
         .print => |h| h.label < name_count,
         .log2_ceil => |h| h.nbits <= 128,
-        .bit_decompose => |h| h.nbits <= 128,
+        .bit_decompose => |h| h.nbits <= 192,
         .bit_decompose_exp => |h| h.nbits <= exponent_bits_max,
         .digit_decompose_exp => |h| h.nbits <= exponent_bits_max and
             h.digit_bits >= 1 and h.digit_bits <= 16,
         .windows_exp => |h| h.width >= 1 and h.width <= 16 and
-            @as(u64, h.start) + @as(u64, h.width) * h.count <= 128,
-        .field_limbs => |h| h.len >= 1 and h.len <= 2,
+            @as(u64, h.start) + @as(u64, h.width) * h.count <= 192,
+        .field_limbs => |h| h.len >= 1 and h.len <= 3,
         else => true,
     };
     if (!ok) return error.ProgramDump;
@@ -453,7 +448,7 @@ test "isa: a dump loads, and a malformed one is refused" {
     try load_program(&compiled, &storage, loaded);
     try std.testing.expectEqual(2, compiled.prog.len);
     try std.testing.expectEqual(8, compiled.main_frame);
-    try std.testing.expect(compiled.prog[0].set.k.equal(.{ .c0 = 7, .c1 = 0 }));
+    try std.testing.expect(compiled.prog[0].set.k.equal(.{ .c0 = 7, .c1 = 0, .c2 = 0 }));
     try std.testing.expectEqual(2, compiled.hints_at(0).len);
     try std.testing.expectEqualSlices(u32, &.{ 9, 6 }, compiled.hints_at(0)[1].alloc_arm.sizes);
     const popped = compiled.hints_at(1)[0].witness_stack;
@@ -461,7 +456,7 @@ test "isa: a dump loads, and a malformed one is refused" {
 
     const refused = [_][]const [record_words]u32{
         &.{ pop, inverse },
-        &.{.{ 0, 13, 2, 3, 3, 0, 0, 0, 0, 0, 0, 0 }},
+        &.{.{ 0, 13, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0 }},
         &.{.{ 0, 6, 1, 4, 2, 0, 0, 0, 0, 0, 0, 0 }},
         &.{.{ 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }},
         &.{.{ 0, 10, 2, 0, 0, exponent_bits_max + 1, 0, 0, 0, 0, 0, 0 }},

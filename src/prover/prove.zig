@@ -22,8 +22,9 @@ const stdx = @import("../stdx.zig");
 const constants = @import("../constants.zig");
 const field = @import("../field.zig");
 const keccak = @import("../keccak.zig");
-const sponge = @import("../sponge.zig");
+const multilinear = @import("../primitives/multilinear.zig");
 const verifier = @import("../verifier/verifier.zig");
+const verifier_keccak = @import("../verifier/keccak_gkr.zig");
 const verifier_layout = @import("../verifier/layout.zig");
 const isa = @import("../isa/isa.zig");
 const vm = @import("../vm/vm.zig");
@@ -48,8 +49,8 @@ const linux = std.os.linux;
 const tables_count = verifier_layout.tables_count;
 const columns_count = verifier_layout.columns_count;
 const op_keccak = verifier_layout.op_keccak;
-const state_lanes = keccak.state_lanes;
 const qkeccak = verifier_layout.qkeccak;
+const qkeccak_slots_total = verifier_layout.qkeccak_slots + verifier_layout.qkeccak_spare;
 
 /// The stages, named after upstream's `stage!` spans, in their order.
 pub const Stage = enum {
@@ -126,13 +127,13 @@ pub const Proved = struct {
     pub fn proof_len(proved: *const Proved) u64 {
         const length = proved.state.proof_len();
         assert(length > 0);
-        assert(proved.state.stream_count > 0);
+        assert(proved.state.stream_len > 0);
         return length;
     }
 
     /// Encodes the proof into the front of `target` and returns the written slice.
     pub fn write_proof(proved: *const Proved, target: []u8) []u8 {
-        assert(proved.state.stream_count > 0);
+        assert(proved.state.stream_len > 0);
         assert(target.len >= proved.state.proof_len());
         return proved.state.write_proof(target);
     }
@@ -163,8 +164,8 @@ pub const Options = struct {
     /// The interpreter's memory, rows and hints' state, and its g-powers.
     storage: *vm.Storage,
     gpow: *vm.GPow,
-    /// Where the proof's scalars go: `verifier.stream_scalars_max` always suffices.
-    stream: []E,
+    /// Where the proof's front stream goes: `verifier.stream_bytes_max` always suffices.
+    stream: []u8,
     /// Where the proof's Merkle paths go. It must outlive the proof.
     openings: *pcs.Openings,
     /// When given, what the stages hand on that the proof's stream does not show, for a test.
@@ -181,25 +182,50 @@ pub const Inspection = struct {
     tables: constraints.TableClaims,
     keccak_instance: [constants.table_log_max]E,
     keccak_instance_count: u32,
-    keccak_lanes: [state_lanes]E,
+    keccak_value: E,
     stack_claims: [stack_claims_max]Claim,
     stack_claims_count: u32,
-    ring: Claim,
+    ring: RingClaim,
 
     pub const Claim = struct {
         offset: u64,
         point: [verifier.keccak_gkr.opening_point_max]E,
         point_count: u32,
+        value: E,
 
-        fn init(target: *Claim, offset: u64, point: []const E) void {
+        fn init(target: *Claim, offset: u64, point: []const E, value: E) void {
             assert(point.len <= target.point.len);
             assert(offset % (@as(u64, 1) << @intCast(point.len)) == 0);
             target.offset = offset;
             target.point_count = @intCast(point.len);
             @memcpy(target.point[0..point.len], point);
+            target.value = value;
         }
 
         pub fn point_slice(claim: *const Claim) []const E {
+            assert(claim.point_count <= claim.point.len);
+            assert(claim.point_count > 0);
+            return claim.point[0..claim.point_count];
+        }
+    };
+
+    pub const RingClaim = struct {
+        offset: u64,
+        point: [verifier.keccak_gkr.opening_point_max]E,
+        point_count: u32,
+        slices: [constants.k_bits]E,
+
+        fn init(target: *RingClaim, offset: u64, opening: *const keccak_gkr.Opening) void {
+            const point = opening.point_slice();
+            assert(point.len <= target.point.len);
+            assert(offset % (@as(u64, 1) << @intCast(point.len)) == 0);
+            target.offset = offset;
+            target.point_count = @intCast(point.len);
+            @memcpy(target.point[0..point.len], point);
+            target.slices = opening.slices;
+        }
+
+        pub fn point_slice(claim: *const RingClaim) []const E {
             assert(claim.point_count <= claim.point.len);
             assert(claim.point_count > 0);
             return claim.point[0..claim.point_count];
@@ -213,16 +239,17 @@ pub const Inspection = struct {
         for (target.bus.claims[0..target.bus.claims_count]) |*claim| {
             claim.point = target.bus.point[0..claim.point.len];
         }
-        const output = keccak_output_claim(&outputs.tables);
-        target.keccak_instance_count = @intCast(output.instance.len);
-        @memcpy(target.keccak_instance[0..output.instance.len], output.instance);
-        target.keccak_lanes = output.lanes;
+        const instance = outputs.tables.point(op_keccak);
+        target.keccak_instance_count = @intCast(instance.len);
+        @memcpy(target.keccak_instance[0..instance.len], instance);
+        target.keccak_value = outputs.keccak_value;
         target.stack_claims_count = outputs.stack_claims_count;
         const claims = outputs.stack_claims[0..outputs.stack_claims_count];
-        for (target.stack_claims[0..claims.len], claims) |*claim, source| {
-            claim.init(source.offset, source.low_point);
+        const values = outputs.stack_claim_values[0..outputs.stack_claims_count];
+        for (target.stack_claims[0..claims.len], claims, values) |*claim, source, value| {
+            claim.init(source.offset, source.low_point, value);
         }
-        target.ring.init(outputs.ring_offset, outputs.ring_points[0]);
+        target.ring.init(outputs.ring_offset, &outputs.keccak_opening);
         assert(target.stack_claims_count <= stack_claims_max);
         assert(target.bus.point_count > 0);
     }
@@ -266,17 +293,17 @@ pub fn prove(target: *Proved, options: *const Options) Error!void {
         } };
         return error.ArenaTooSmall;
     }
-    const scalars = stream_scalars(layout);
-    if (options.stream.len < scalars) {
+    const bytes_needed = stream_bytes(layout);
+    if (options.stream.len < bytes_needed) {
         target.failure = .{ .stream_too_small = .{
-            .needed = scalars,
+            .needed = bytes_needed,
             .available = options.stream.len,
         } };
         return error.StreamTooSmall;
     }
     prove_witness(target, options, &execution, layout);
     assert(target.arena_peak_bytes <= target.arena_bound_bytes);
-    assert(target.state.stream_slice().len == scalars);
+    assert(target.state.stream_bytes().len == bytes_needed);
 }
 
 /// "Execute program", then the layout, which follows from the run's sizes alone, so that a run
@@ -334,18 +361,21 @@ const Outputs = struct {
     tables: constraints.TableClaims,
     summands: [tables_count]Form,
     stack_claims: [stack_claims_max]pcs.StackClaim,
+    stack_claim_values: [stack_claims_max]E,
     stack_claims_count: u32,
     pi_point: [constants.memory_log_max]E,
-    keccak_openings: keccak_gkr.Openings,
+    keccak_value: E,
+    keccak_opening: keccak_gkr.Opening,
     ring_points: [1][]const E,
-    /// `q_keccak`'s offset, where the ring claim and the reduction's output claim sit.
+    /// `q_keccak`'s offset, where the ring claim sits.
     ring_offset: u64,
     committed: pcs.Committed,
 };
 
 /// The claims the opening discharges, the OOD sample's aside: the bus's, every table column's
-/// but the KECCAK output lanes', the public input's two, and the Keccak reduction's output claim.
-const stack_claims_max = leaf.claims_max + verifier_layout.table_columns_count + 2 + 1;
+/// but the virtual KECCAK word columns', and the public input's three.
+const stack_claims_max = leaf.claims_max +
+    (verifier_layout.table_columns_count - vm.layout.virtual_columns) + 3;
 
 /// Everything after the layout: the witness, the commitment, and the proof of it.
 fn prove_witness(
@@ -367,7 +397,7 @@ fn prove_witness(
     assert(commit_memory.codeword.len <= @as(u64, 1) << @intCast(shape.log_n + shape.log_inv_rate));
     const virt_mark = arena.mark();
     const steps = @as(u64, 1) << @intCast(layout.taus[op_keccak]);
-    const virt = arena.push(K, state_lanes * steps);
+    const virt = arena.push(K, vm.layout.virtual_columns * steps);
     assert(layout.rows[op_keccak] <= steps);
     var witness: vm.Witness = undefined;
     const build_start = stage_start(arena);
@@ -406,9 +436,14 @@ fn prove_witness(
         .columns = &columns,
         .stacked_bytecode = options.program.stacked_bytecode,
     }, outputs);
-    // The output lanes' last readers were the bus and the table sumcheck.
+    // The virtual columns' last readers were the bus and the table sumcheck.
     arena.release(virt_mark);
-    prove_rest(target, &context, .{ .layout = layout, .q = q, .witness = &witness }, outputs);
+    prove_rest(target, &context, .{
+        .layout = layout,
+        .q = q,
+        .witness = &witness,
+        .public_input = options.public_input,
+    }, outputs);
     if (options.inspection) |inspection| inspection.copy(outputs);
     pcs_open(target, &context, .{ .q = q, .openings = options.openings }, outputs);
 }
@@ -421,12 +456,11 @@ fn prove_tables(
     outputs: *Outputs,
 ) void {
     const state = context.state;
-    assert(state.stream_count > 0);
+    assert(state.stream_len > 0);
     const bus_start = stage_start(context.arena);
     leaf.prove_balance(context, &input, &outputs.bus);
     stage_stop(target, .prove_bus, .{ .start = bus_start, .arena = context.arena });
     const constraints_start = stage_start(context.arena);
-    state.grind(sponge.grinding_bits(n_xi_powers - 1));
     const xi = state.sample();
     var airs: [tables_count]constraints.Air = undefined;
     airs_of(&airs, .{
@@ -445,37 +479,46 @@ fn prove_tables(
 fn prove_rest(
     target: *Proved,
     context: *const pcs.Context,
-    input: struct { layout: *const Layout, q: []const K, witness: *const vm.Witness },
+    input: struct {
+        layout: *const Layout,
+        q: []const K,
+        witness: *const vm.Witness,
+        public_input: [2]E,
+    },
     outputs: *Outputs,
 ) void {
     assert(input.q.len == input.layout.shape.committed_len());
     const layout = input.layout;
+    const arena = context.arena;
+    const mark = arena.mark();
+    defer arena.release(mark);
     // The public input's binding sends nothing: its claims are lines in `r_pi` the verifier
-    // evaluates itself, numerator one, so no grind.
+    // evaluates itself.
     const r_pi = context.state.sample();
+    const weights = &arena.push([verifier_keccak.bits]E, 1)[0];
+    const block_weights = &arena.push([64 * qkeccak_slots_total]E, 1)[0];
+    const output = keccak_output_claim(context.state, &outputs.tables, weights, block_weights);
+    outputs.keccak_value = output.value;
     const pi = pi_point(r_pi, layout, &outputs.pi_point);
-    finish_claims(layout, .{ .bus = &outputs.bus, .tables = &outputs.tables, .pi = pi }, outputs);
-    // The Keccak reduction ends on two claims on `q_keccak`, which join the one opening: one
-    // ring-switched, one a point claim.
+    finish_claims(layout, .{
+        .bus = &outputs.bus,
+        .tables = &outputs.tables,
+        .pi = pi,
+        .public_input = input.public_input,
+    }, outputs);
     const placement = layout.placements[qkeccak];
     const q_keccak_words = @as(u64, 1) << @intCast(placement.n_vars);
     const q_keccak = input.q[@intCast(placement.offset)..][0..@intCast(q_keccak_words)];
-    const output = keccak_output_claim(&outputs.tables);
-    const keccak_start = stage_start(context.arena);
+    const keccak_start = stage_start(arena);
     const reduction = input.witness.keccak_reduction;
-    prover_keccak.prove(context, reduction, q_keccak, &output, &outputs.keccak_openings);
-    stage_stop(target, .keccak_reduction, .{ .start = keccak_start, .arena = context.arena });
-    const claims = prover_keccak.into_pcs_claims(
-        &outputs.keccak_openings,
+    prover_keccak.prove(context, reduction, q_keccak, &output, &outputs.keccak_opening);
+    stage_stop(target, .keccak_reduction, .{ .start = keccak_start, .arena = arena });
+    const ring = prover_keccak.into_pcs_claims(
+        &outputs.keccak_opening,
         placement.offset,
         &outputs.ring_points,
     );
-    if (claims.outputs) |claim| {
-        assert(outputs.stack_claims_count < stack_claims_max);
-        outputs.stack_claims[outputs.stack_claims_count] = claim;
-        outputs.stack_claims_count += 1;
-    }
-    assert(claims.ring.points.ptr == &outputs.ring_points);
+    assert(ring.points.ptr == &outputs.ring_points);
 }
 
 /// "PCS open": every claim in one stacked WHIR opening.
@@ -486,7 +529,7 @@ fn pcs_open(
     outputs: *const Outputs,
 ) void {
     assert(input.q.len > 0);
-    assert(outputs.keccak_openings.inputs_count > 0);
+    assert(outputs.keccak_opening.point_count > 0);
     const ring: pcs.RingSwitchOpen = .{
         .offset = ring_offset(outputs),
         .points = &outputs.ring_points,
@@ -500,8 +543,7 @@ fn pcs_open(
     stage_stop(target, .pcs_open, .{ .start = open_start, .arena = context.arena });
 }
 
-/// `q_keccak`'s offset: the Keccak reduction's output claim, when there is one, sits there, and
-/// so does the ring claim. `finish_claims` keeps it beside the claims.
+/// `q_keccak`'s offset, where the ring claim sits. `finish_claims` keeps it beside the claims.
 fn ring_offset(outputs: *const Outputs) u64 {
     assert(outputs.ring_points[0].len > 0);
     const offset = outputs.ring_offset;
@@ -519,9 +561,9 @@ fn announce_public(state: *ProverState, sizes: struct {
 }) void {
     assert(sizes.log_mem <= constants.memory_log_max);
     assert(sizes.log_inv_rate <= constants.log_inv_rate_max);
-    state.add_scalar(.{ .c0 = sizes.log_mem, .c1 = 0 });
-    for (sizes.rows) |rows| state.add_scalar(.{ .c0 = rows, .c1 = 0 });
-    state.add_scalar(.{ .c0 = sizes.log_inv_rate, .c1 = 0 });
+    state.add_scalar(.{ .c0 = sizes.log_mem, .c1 = 0, .c2 = 0 });
+    for (sizes.rows) |rows| state.add_scalar(.{ .c0 = rows, .c1 = 0, .c2 = 0 });
+    state.add_scalar(.{ .c0 = sizes.log_inv_rate, .c1 = 0, .c2 = 0 });
 }
 
 /// Where the bus forms' `xi` powers start: after every table's identities, one power per tree,
@@ -570,19 +612,36 @@ fn airs_of(target: *[tables_count]constraints.Air, input: struct {
     assert(offsets[tables_count - 1] + identities_counts[tables_count - 1] == xi_form_base);
 }
 
-/// The KECCAK table's claims on its output lanes, which are the Keccak reduction's claim on the
-/// permutation's output: the table sumcheck claims every column of the table at one point.
-/// Upstream: `keccak_output_claim`.
-fn keccak_output_claim(tables: *const constraints.TableClaims) keccak_gkr.OutputClaim {
-    const values = tables.values(op_keccak);
-    var result: keccak_gkr.OutputClaim = .{
-        .instance = tables.point(op_keccak),
-        .lanes = undefined,
+/// The KECCAK table's claims on its output and input words at its point, as the Keccak
+/// reduction's claims on the permutation's output and on the committed block: an `eq` table over
+/// `keccak_word_bits` challenges weighs the words. Upstream: `keccak_output_claim`.
+fn keccak_output_claim(
+    state: *ProverState,
+    tables: *const constraints.TableClaims,
+    weights: *[verifier_keccak.bits]E,
+    block_weights: *[64 * qkeccak_slots_total]E,
+) keccak_gkr.OutputClaim {
+    var word_challenges: [constants.keccak_word_bits]E = undefined;
+    state.samples(&word_challenges);
+    var word_weights: [1 << constants.keccak_word_bits]E = undefined;
+    multilinear.eq_table_serial(&word_challenges, &word_weights);
+    const w_out = word_weights[0..verifier_keccak.output_words];
+    const w_in = word_weights[constants.keccak_input_base..][0..verifier_keccak.input_words];
+    verifier_keccak.output_weights(w_out, weights);
+    verifier_keccak.input_weights(w_in, block_weights);
+    const evals = tables.values(op_keccak);
+    const out_evals = evals[verifier_layout.keccak_out..][0..verifier_keccak.output_words];
+    var value = E.zero;
+    for (w_out, out_evals) |weight, eval| value = value.add(weight.multiply(eval));
+    const instance = tables.point(op_keccak);
+    assert(instance.len == tables.taus[op_keccak]);
+    assert(block_weights.len == 64 * qkeccak_slots_total);
+    return .{
+        .instance = instance,
+        .weights = weights,
+        .value = value,
+        .block_weights = block_weights,
     };
-    @memcpy(&result.lanes, values[verifier_layout.keccak_out..][0..state_lanes]);
-    assert(result.instance.len == tables.taus[op_keccak]);
-    assert(result.lanes.len == state_lanes);
-    return result;
 }
 
 /// The point of the public-input binding: each committed `MEM` limb at `(r, 0, ..., 0)` must
@@ -598,44 +657,60 @@ fn pi_point(r: E, layout: *const Layout, buffer: *[constants.memory_log_max]E) [
     return point;
 }
 
-/// Everything the PCS has to open but the Keccak reduction's claims, in the order that feeds the
-/// batch's weights: the bus's framework claims, then the table sumcheck's per-table column claims
-/// (less the KECCAK output lanes', which go to the reduction), then the two public-input limb
-/// claims, each located in its committed slot. The opening needs only each claim's column and
-/// point: the values were sent with the claims, or are the verifier's own. Upstream:
-/// `finish_claims`.
+/// Everything the PCS has to open but the Keccak reduction's ring claim, in the order that feeds
+/// the batch's weights: the bus's framework claims, then the table sumcheck's per-table column
+/// claims (less the virtual KECCAK columns', which go to the reduction), then the three
+/// public-input limb claims, each located in its committed slot. Upstream: `finish_claims`.
 fn finish_claims(layout: *const Layout, claims: struct {
     bus: *const leaf.BusProof,
     tables: *const constraints.TableClaims,
     pi: []const E,
+    public_input: [2]E,
 }, outputs: *Outputs) void {
     outputs.stack_claims_count = 0;
     for (claims.bus.claims_slice()) |claim| {
-        stack_claim_push(outputs, slot_claim(layout, claim.column, claim.point));
+        stack_claim_push(outputs, slot_claim(layout, claim.column, claim.point), claim.value);
     }
     const bases = verifier_layout.global_column_bases;
     for (bases, verifier_layout.table_widths, 0..) |base, width, table| {
         const point = claims.tables.point(@intCast(table));
-        for (base..base + width) |column| {
-            const lane = vm.layout.keccak_value(@intCast(column));
-            if (lane != null and lane.? == .output) continue;
-            stack_claim_push(outputs, slot_claim(layout, @intCast(column), point));
+        const values = claims.tables.values(@intCast(table));
+        for (0..width) |local| {
+            const column = base + @as(u32, @intCast(local));
+            if (vm.layout.keccak_column(column)) |kind| {
+                if (kind.is_virtual()) continue;
+            }
+            stack_claim_push(outputs, slot_claim(layout, column, point), values[local]);
         }
     }
-    for ([2]u32{ verifier_layout.memory_0, verifier_layout.memory_1 }) |column| {
-        stack_claim_push(outputs, slot_claim(layout, column, claims.pi));
+    const a = claims.public_input[0];
+    const b = claims.public_input[1];
+    const pairs = [3][2]K{
+        .{ .{ .word = a.c0 }, .{ .word = b.c0 } },
+        .{ .{ .word = a.c1 }, .{ .word = b.c1 } },
+        .{ .{ .word = a.c2 }, .{ .word = b.c2 } },
+    };
+    const r = claims.pi[0];
+    const pi_cols = [3]u32{
+        verifier_layout.memory_0,
+        verifier_layout.memory_1,
+        verifier_layout.memory_2,
+    };
+    for (pi_cols, pairs) |column, pair| {
+        const value = E.from_k(pair[0]).add(r.multiply_k(pair[0].add(pair[1])));
+        stack_claim_push(outputs, slot_claim(layout, column, claims.pi), value);
     }
     outputs.ring_offset = layout.placements[qkeccak].offset;
-    // The bus's claims, every table column's but the output lanes', and the two limbs'.
-    const tables_claims = verifier_layout.table_columns_count - state_lanes;
-    assert(outputs.stack_claims_count == claims.bus.claims_count + tables_claims + 2);
+    const tables_claims = verifier_layout.table_columns_count - vm.layout.virtual_columns;
+    assert(outputs.stack_claims_count == claims.bus.claims_count + tables_claims + 3);
     assert(claims.pi.len == layout.placements[verifier_layout.memory_0].n_vars);
 }
 
-fn stack_claim_push(outputs: *Outputs, claim: pcs.StackClaim) void {
+fn stack_claim_push(outputs: *Outputs, claim: pcs.StackClaim, value: E) void {
     assert(outputs.stack_claims_count < stack_claims_max);
     assert(claim.offset % (@as(u64, 1) << @intCast(claim.low_point.len)) == 0);
     outputs.stack_claims[outputs.stack_claims_count] = claim;
+    outputs.stack_claim_values[outputs.stack_claims_count] = value;
     outputs.stack_claims_count += 1;
 }
 
@@ -645,11 +720,11 @@ fn stack_claim_push(outputs: *Outputs, claim: pcs.StackClaim) void {
 /// which folds into the one opening like every other point claim. Upstream: `slot_claim`.
 fn slot_claim(layout: *const Layout, column: u32, point: []const E) pcs.StackClaim {
     const placement = layout.placements[column];
-    const offset = if (vm.layout.keccak_value(column)) |lane| switch (lane) {
+    const offset = if (vm.layout.keccak_column(column)) |kind| switch (kind) {
         .slot => |slot| layout.placements[qkeccak].offset + (@as(u64, slot) << @intCast(point.len)),
-        .output => unreachable,
+        .virtual => unreachable,
     } else placement.offset;
-    if (vm.layout.keccak_value(column) == null) assert(placement.n_vars == point.len);
+    if (vm.layout.keccak_column(column) == null) assert(placement.n_vars == point.len);
     assert(offset < layout.shape.committed_len());
     return .{ .offset = offset, .low_point = point };
 }
@@ -684,22 +759,21 @@ pub fn verify(
     return verifier.verify_execution(memory, &program.bytecode, &bytes, proof);
 }
 
-/// The scalars of the proof of a run of this layout: the verifier's count for its shape.
-pub fn stream_scalars(layout: *const Layout) u32 {
-    var bus_depth: u32 = 0;
+/// The front-stream wire bytes of the proof of a run of this layout: the verifier's count.
+pub fn stream_bytes(layout: *const Layout) u32 {
     var kappas: [vm.layout.side_blocks_count]u32 = undefined;
     var offsets: [vm.layout.side_blocks_count]u64 = undefined;
     for (&kappas, &layout.push) |*kappa, *block| kappa.* = block.kappa;
-    bus_depth = verifier.stack_offsets(&kappas, &offsets);
+    const bus_depth = verifier.stack_offsets(&kappas, &offsets);
     var table_log_height: u32 = 0;
     for (layout.taus) |tau| table_log_height = @max(table_log_height, tau);
-    const result = verifier.stream_scalars(.{
+    const result = verifier.stream_bytes(.{
         .bus_depth = bus_depth,
         .table_log_height = table_log_height,
         .keccak = .{ .log_steps = layout.taus[op_keccak], .depth = constants.keccak_depth },
         .stack_log = layout.shape.mu,
     });
-    assert(result <= verifier.stream_scalars_max);
+    assert(result <= verifier.stream_bytes_max);
     assert(bus_depth >= table_log_height);
     return result;
 }
@@ -713,7 +787,7 @@ pub const Sizes = struct {
 
 /// The bytes `prove` pushes on the arena for a run of this layout at this rate on
 /// `worker_count` workers: the layout and the stages' outputs, the stack, the commitment, the
-/// output lanes, and the most any stage pushes above them.
+/// virtual columns, and the most any stage pushes above them.
 pub fn arena_bytes(layout: *const Layout, sizes: Sizes) u64 {
     assert(sizes.worker_count >= 1);
     assert(sizes.log_inv_rate >= constants.log_inv_rate_min);
@@ -727,7 +801,7 @@ pub fn arena_bytes(layout: *const Layout, sizes: Sizes) u64 {
     const base = eq.bytes_of(Layout, 1) + eq.bytes_of(Outputs, 1) +
         eq.bytes_of(K, stack_words) + prover_pcs.commit_memory_bytes(stack_words, shape, workers);
     const steps = @as(u64, 1) << @intCast(layout.taus[op_keccak]);
-    const virt = eq.bytes_of(K, state_lanes * steps);
+    const virt = eq.bytes_of(K, vm.layout.virtual_columns * steps);
     var stages: u64 = virt + eq.bytes_of(K, powers_count_max(layout));
     stages = @max(stages, virt + prover_pcs.commit_arena_bytes(stack_words, shape, workers));
     stages = @max(stages, virt + leaf.arena_bytes(layout, workers));
@@ -736,7 +810,9 @@ pub fn arena_bytes(layout: *const Layout, sizes: Sizes) u64 {
         .log_steps = layout.taus[op_keccak],
         .steps = layout.rows[op_keccak],
     };
-    stages = @max(stages, prover_keccak.arena_bytes(reduction, workers));
+    const keccak_claim = eq.bytes_of([verifier_keccak.bits]E, 1) +
+        eq.bytes_of([64 * qkeccak_slots_total]E, 1);
+    stages = @max(stages, keccak_claim + prover_keccak.arena_bytes(reduction, workers));
     stages = @max(stages, prover_pcs.open_arena_bytes(.{
         .log_n = layout.shape.mu,
         .log_inv_rate = sizes.log_inv_rate,

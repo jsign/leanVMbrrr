@@ -26,7 +26,7 @@ const Bytecode = verifier_bytecode.Bytecode;
 
 const fixtures_count = 12;
 const corpus_count = 76;
-const runs_count = 115;
+const runs_count = 116;
 const directories_max = 128;
 const name_bytes_max = 96;
 const limits = &vm.Limits.tests;
@@ -168,11 +168,10 @@ const Harness = struct {
         target.witness = try isa.dump.load_streams(&harness.streams_storage, stream_bytes);
         const public_input = try harness.read("{s}/public_input.bin", .{directory});
         defer gpa.free(public_input);
-        try std.testing.expectEqual(32, public_input.len);
-        target.public_input_bytes = public_input[0..32].*;
+        try std.testing.expectEqual(48, public_input.len);
         target.public_input = .{
-            E.from_bytes(public_input[0..16]),
-            E.from_bytes(public_input[16..32]),
+            E.from_bytes(public_input[0..24]),
+            E.from_bytes(public_input[24..48]),
         };
     }
 
@@ -193,7 +192,6 @@ const Loaded = struct {
     compiled: isa.CompiledProgram,
     witness: []const isa.Stream,
     public_input: [2]E,
-    public_input_bytes: [32]u8,
 };
 
 /// A little-endian cursor over a vector file.
@@ -222,9 +220,9 @@ const Cursor = struct {
     }
 
     fn element(cursor: *Cursor) E {
-        const bytes = cursor.take(16);
-        assert(bytes.len == 16);
-        return E.from_bytes(bytes[0..16]);
+        const bytes = cursor.take(24);
+        assert(bytes.len == 24);
+        return E.from_bytes(bytes[0..24]);
     }
 
     fn done(cursor: *const Cursor) bool {
@@ -253,10 +251,10 @@ fn expect_execution(cursor: *Cursor, execution: *const vm.Execution) !void {
 fn memory_digest(gpa: std.mem.Allocator, memory: *const vm.Memory) !keccak.Digest {
     assert(std.math.isPowerOfTwo(memory.len()));
     assert(memory.len() <= @as(u64, 1) << @intCast(limits.cells_log));
-    const image = try gpa.alloc(u8, @intCast(16 * memory.len()));
+    const image = try gpa.alloc(u8, @intCast(24 * memory.len()));
     defer gpa.free(image);
     for (0..@intCast(memory.len())) |index| {
-        image[16 * index ..][0..16].* = memory.word(index).to_bytes();
+        image[24 * index ..][0..24].* = memory.word(index).to_bytes();
     }
     return keccak.keccak256(image);
 }
@@ -298,7 +296,8 @@ fn check_case(harness: *Harness, case: *const Case, target: struct {
     try harness.load(&loaded, directory);
     const public_input = try harness.read("generated/{s}/{s}/public_input.bin", case.*);
     defer gpa.free(public_input);
-    try std.testing.expectEqualSlices(u8, public_input, &loaded.public_input_bytes);
+    const expected_pi = keccak.Digest.from_halves(loaded.public_input).bytes;
+    try std.testing.expectEqualSlices(u8, public_input, &expected_pi);
     try check_bytecode(harness, case, &loaded.compiled);
 
     const execution = target.execution;
@@ -319,9 +318,9 @@ fn check_case(harness: *Harness, case: *const Case, target: struct {
     // The final image is the case's, byte for byte.
     const image = try harness.read("generated/{s}/{s}/memory.bin", case.*);
     defer gpa.free(image);
-    try std.testing.expectEqual(16 * execution.mem.len(), image.len);
+    try std.testing.expectEqual(24 * execution.mem.len(), image.len);
     for (0..@intCast(execution.mem.len())) |index| {
-        const expected = E.from_bytes(image[16 * index ..][0..16]);
+        const expected = E.from_bytes(image[24 * index ..][0..24]);
         if (expected.equal(execution.mem.word(index))) continue;
         std.debug.print("vm: cell {d} differs\n", .{index});
         return error.TestUnexpectedResult;
@@ -371,12 +370,12 @@ fn check_announced(harness: *Harness, case: *const Case, execution: *const vm.Ex
     const proof = try harness.read("generated/{s}/{s}/proof.bin", case.*);
     defer gpa.free(proof);
     var cursor: Cursor = .{ .bytes = proof };
-    try std.testing.expect(proof.len >= 8 * 16);
-    try std.testing.expect(cursor.element().equal(.{ .c0 = log_mem, .c1 = 0 }));
+    try std.testing.expect(proof.len >= 8 * 24);
+    try std.testing.expect(cursor.element().equal(.{ .c0 = log_mem, .c1 = 0, .c2 = 0 }));
     for (execution.rows()) |count| {
-        try std.testing.expect(cursor.element().equal(.{ .c0 = count, .c1 = 0 }));
+        try std.testing.expect(cursor.element().equal(.{ .c0 = count, .c1 = 0, .c2 = 0 }));
     }
-    try std.testing.expect(cursor.element().equal(.{ .c0 = rate, .c1 = 0 }));
+    try std.testing.expect(cursor.element().equal(.{ .c0 = rate, .c1 = 0, .c2 = 0 }));
 }
 
 /// `layout.bin`: the run's layout, and the kappa sources of its bytecode.
@@ -412,11 +411,11 @@ fn check_layout(harness: *Harness, directory: []const u8, run: struct {
         try std.testing.expectEqual(cursor.word32(), placement.n_vars);
         try std.testing.expectEqual(cursor.word64(), placement.offset);
     }
-    const none: vm.layout.KappaSource = .{ .source = std.math.maxInt(u32), .adjustment = 0 };
+    const none: vm.layout.KappaSource = .{ .source = std.math.maxInt(u32), .adj = 0 };
     for (vm.layout.col_kappa_sources(log_bytecode)) |source| {
         const expected: vm.layout.KappaSource = .{
             .source = cursor.word32(),
-            .adjustment = cursor.word32(),
+            .adj = cursor.word32(),
         };
         try std.testing.expectEqual(expected, source orelse none);
     }
@@ -425,7 +424,7 @@ fn check_layout(harness: *Harness, directory: []const u8, run: struct {
     try std.testing.expectEqual(cursor.word32(), blocks.len);
     for (blocks) |block| {
         try std.testing.expectEqual(cursor.word32(), block.source);
-        try std.testing.expectEqual(cursor.word32(), block.adjustment);
+        try std.testing.expectEqual(cursor.word32(), block.adj);
     }
     try std.testing.expect(cursor.done());
 }
@@ -452,7 +451,7 @@ fn check_witness(harness: *Harness, case: *const Case, run: struct {
         const mark = run.arena.mark();
         defer run.arena.release(mark);
         const q = run.arena.push(K, layout.shape.committed_len());
-        const virt = run.arena.push(K, vm.keccak.state_lanes * steps);
+        const virt = run.arena.push(K, vm.layout.virtual_columns * steps);
         var built: vm.Witness = undefined;
         vm.build(&built, &.{
             .program = &loaded.compiled,
@@ -564,8 +563,8 @@ test "vm: the 88 cases run, lay out and build their witness as upstream's prover
 /// The kind of a fault as `outcome.bin` numbers it: upstream's order, and ours last.
 fn fault_kind(fault: *const vm.Fault) u32 {
     const kind: u32 = @backingInt(std.meta.activeTag(fault.*));
-    assert(kind <= 9);
-    assert((kind == 9) == (fault.* == .limit));
+    assert(kind <= 10);
+    assert((kind == 10) == (fault.* == .limit));
     return kind;
 }
 
@@ -604,6 +603,7 @@ fn expect_fault(cursor: *Cursor, error_found: *const vm.ExecError) !void {
             try std.testing.expectEqualStrings(text, witness.message(&buffer));
         },
         .halt_outside_main => |halt| try std.testing.expectEqual(fp, halt.fp),
+        .keccak_input => |bad| try std.testing.expectEqual(cell, bad.cell),
         .back_solve_through_zero, .out_of_memory, .step_limit => {},
         // The storage is not upstream's to outgrow.
         .limit => return error.TestUnexpectedResult,
@@ -620,22 +620,18 @@ fn expect_known_answers(name: []const u8, execution: *const vm.Execution) !void 
         // Three SETs and both JUMPs, the last slot's included.
         try std.testing.expectEqual(5, execution.cycles);
         try std.testing.expectEqual([6]u64{ 0, 0, 3, 0, 2, 0 }, execution.rows());
-    } else if (eql(u8, name, "mul-128bit-word")) {
-        const x: E = .{ .c0 = 0x0123_4567_89ab_cdef, .c1 = 0xfeed_face_dead_beef };
-        const y: E = .{ .c0 = 0x9999_aaaa_bbbb_cccc, .c1 = 0x1357_9bdf_2468_ace0 };
+    } else if (eql(u8, name, "mul-192bit-word")) {
+        const x: E = .{
+            .c0 = 0x0123_4567_89ab_cdef,
+            .c1 = 0xfeed_face_dead_beef,
+            .c2 = 0x1122_3344_5566_7788,
+        };
+        const y: E = .{
+            .c0 = 0x9999_aaaa_bbbb_cccc,
+            .c1 = 0x1357_9bdf_2468_ace0,
+            .c2 = 0x8765_4321_fedc_ba98,
+        };
         try std.testing.expect(memory.word(4).equal(x.multiply(y)));
-    } else if (eql(u8, name, "keccak-writes-only-requested-cells")) {
-        var input: [isa.state_cells]E = undefined;
-        for (&input, 0..) |*cell, c| cell.* = memory.word(if (c < 4) 2 + c % 2 else c);
-        var state = vm.keccak.state_of_cells(false, &input);
-        keccak.keccak_f(&state);
-        const output = vm.keccak.cells_of_state(&state, false);
-        try std.testing.expect(memory.word(13).equal(output[0]));
-        try std.testing.expect(memory.word(26).equal(output[0]));
-        try std.testing.expect(memory.word(27).equal(output[1]));
-        // A cell not requested is not written.
-        for (14..26) |c| try std.testing.expect(memory.word(c).equal(E.zero));
-        for (28..39) |c| try std.testing.expect(memory.word(c).equal(E.zero));
     } else if (eql(u8, name, "pack64x2")) {
         const rows = execution.rows();
         try std.testing.expectEqual([3]u64{ 1, 1, 2 }, [3]u64{ rows[0], rows[1], rows[4] });

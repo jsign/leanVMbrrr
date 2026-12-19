@@ -27,7 +27,7 @@
 //! Memory: the eq table and every joined table's state are pushed on the arena, and released
 //! before the column evaluations. The claims go into a `TableClaims` the caller owns.
 //!
-//! Upstream: `crates/experimental_prover/lean_vm_core/src/constraints.rs`.
+//! Upstream: `crates/prover/lean_vm_core/src/constraints.rs`.
 
 const std = @import("std");
 const stdx = @import("../stdx.zig");
@@ -559,19 +559,20 @@ fn finish(sums: *const [2]Acc8, constant: E) [2]E {
 /// Upstream: `entries` of `expand`.
 inline fn entries(summand: *const Summand, values: []const K8, out: []E8) void {
     assert(out.len == summand.state_width());
-    // A lane group holds its elements in memory order whatever the backend.
-    comptime assert(@sizeOf(E8) == @sizeOf([dot.rows]E));
+    comptime assert(@sizeOf(K8) == @sizeOf([dot.rows]u64));
     const words: []const [dot.rows]u64 = @ptrCast(values);
     const count = summand.lin_count;
-    const lin: *[dot.rows]E = @ptrCast(&out[0]);
-    dot.dot8(summand.lin_weights[0..count], summand.lin_columns[0..count], words, lin);
+    var lin_rows: [dot.rows]E = undefined;
+    dot.dot8(summand.lin_weights[0..count], summand.lin_columns[0..count], words, &lin_rows);
+    out[0] = E8.from_array(&lin_rows);
     for (summand.lefts[0..summand.groups_count], 0..) |left, group| {
         const start = summand.group_starts[group];
         const end = summand.group_starts[group + 1];
         out[1 + 2 * group] = E8.from_k(&values[left]);
-        const right: *[dot.rows]E = @ptrCast(&out[2 + 2 * group]);
+        var right_rows: [dot.rows]E = undefined;
         const weights = summand.right_weights[start..end];
-        dot.dot8(weights, summand.right_columns[start..end], words, right);
+        dot.dot8(weights, summand.right_columns[start..end], words, &right_rows);
+        out[2 + 2 * group] = E8.from_array(&right_rows);
     }
 }
 
@@ -1129,7 +1130,7 @@ fn test_word(state: *u64) u64 {
 }
 
 fn test_element(state: *u64) E {
-    const result: E = .{ .c0 = test_word(state), .c1 = test_word(state) };
+    const result: E = .{ .c0 = test_word(state), .c1 = test_word(state), .c2 = test_word(state) };
     assert(result.c0 != 0);
     assert(result.c1 != 0);
     return result;

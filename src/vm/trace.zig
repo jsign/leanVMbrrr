@@ -1,22 +1,24 @@
 //! Per-opcode trace rows, emitted during execution and assembled into a `Trace`.
 //!
 //! A row carries only what the witness fill cannot recover: the step's `(pc, fp)` and the access
-//! counts read at access time. Everything else is a function of those: operands and immediates
-//! come from `prog[pc]`, addresses from `fp` plus those operands, and values from the final memory
-//! image, which is write-once and so still holds what each accessed cell held when it was
-//! accessed. An access count is held as its exponent: the column holds `g^k`, the row `k`.
+//! counts read at access time (plus `KECCAK`'s unpinned read fill and placed-write fills).
+//! Everything else is a function of those: operands and immediates come from `prog[pc]`,
+//! addresses from `fp` plus those operands, and values from the final memory image, which is
+//! write-once and so still holds what each accessed cell held when it was accessed. An access
+//! count is held as its exponent: the column holds `g^k`, the row `k`.
 //!
-//! Upstream: `crates/stable_prover/lean_vm_core/src/cpu/trace.rs`.
+//! Upstream: `crates/prover/lean_vm_core/src/cpu/trace.rs`.
 
 const std = @import("std");
 const stdx = @import("../stdx.zig");
+const verifier_layout = @import("../verifier/layout.zig");
 const isa = @import("../isa/isa.zig");
 const assert = stdx.assert;
 
 pub const tables_count = 6;
-/// Cells one `KECCAK` row flushes: thirteen read, thirteen written or, past what it writes,
-/// cancelled. Upstream: `keccak::ROW_CELLS`.
-pub const row_cells = 2 * isa.state_cells;
+/// Cells one `KECCAK` row flushes: nine message cells, four capacity cells, the value slots' four
+/// read, then thirteen written or, past what it writes, cancelled. Upstream: `keccak::ROW_CELLS`.
+pub const row_cells = verifier_layout.keccak_counts;
 
 /// An `XOR` or `MUL` row: the three cells are `fp + a`, `fp + b`, `fp + c`. Upstream: `Xrow`.
 pub const Xrow = extern struct {
@@ -56,14 +58,17 @@ pub const Jrow = extern struct {
     bytecode_read: u32,
 };
 
-/// A `KECCAK` row: the access count of each cell, in the order the table flushes them (the four
-/// `m` cells, the four `tail` cells, `b8`, the four `cap` cells, then the thirteen output cells),
-/// zero for one the row does not write. Upstream: `Krow`.
+/// A `KECCAK` row: the access count of each cell in flush order (nine message cells, four
+/// capacity cells, four value-slot cells, then thirteen output cells, zero for one not written),
+/// the read limb with no lane, and a placed write's fills `[fill_b, part_b, part_a, fill_a]`.
+/// Upstream: `Krow`.
 pub const Krow = extern struct {
     pc: u32,
     fp: u32,
     r: [row_cells]u32,
     bytecode_read: u32,
+    fill: u64,
+    placed: [4]u64,
 };
 
 /// The rows of a run, a slice per table, and the per-pc execution counts. Upstream: `Trace`.
@@ -92,7 +97,8 @@ pub const Trace = struct {
 };
 
 comptime {
+    assert(row_cells == 30);
     assert(@sizeOf(Xrow) == 24);
-    assert(@sizeOf(Krow) == 4 * (3 + row_cells));
+    assert(@sizeOf(Krow) == 176);
     assert(isa.Stats.tables.len == tables_count);
 }

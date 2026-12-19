@@ -4,16 +4,18 @@
 //! proves it (`Program`, with its stacked bytecode). Machine words are the verifier's field
 //! elements, and `g_pow` is the g-power a bytecode operand or index holds.
 //!
-//! Upstream: `crates/isa/src/lib.rs`. Its `pretty.rs` formats counts for people and is not ported,
-//! and neither is the `Prover` trait of its `prover.rs`, which only `Stats` (`prover.zig`) is.
+//! Upstream: `crates/isa/src/lib.rs`. Its `pretty.rs` formats counts for people and is not ported.
 
 const std = @import("std");
 const stdx = @import("../stdx.zig");
 const field = @import("../field.zig");
+const verifier_bytecode = @import("../verifier/bytecode.zig");
+const verifier_layout = @import("../verifier/layout.zig");
 const assert = stdx.assert;
 const E = field.E;
 const K = field.K;
 
+pub const keccak = @import("keccak.zig");
 pub const program = @import("program.zig");
 pub const prover = @import("prover.zig");
 pub const dump = @import("dump.zig");
@@ -22,12 +24,17 @@ pub const GPowTables = program.GPowTables;
 pub const g_pow = program.g_pow;
 pub const encode = program.encode;
 pub const Stats = prover.Stats;
+pub const KeccakOp = keccak.KeccakOp;
+pub const Limbs = keccak.Limbs;
 
-/// Cells a sponge state occupies. Upstream: `STATE_CELLS`.
-pub const state_cells = 13;
-/// The rate cells of a state, the nine a block of a message laid out in cells covers.
+/// Message cells a `KECCAK` reads: a block's nine, the rate lanes 0..17 in a layout.
 /// Upstream: `RATE_CELLS`.
-pub const rate_cells = 9;
+pub const rate_cells = verifier_layout.keccak_reads;
+/// Capacity cells a `KECCAK` reads, lanes 17..25 two to a cell. Upstream: `CAP_CELLS`.
+pub const cap_cells = verifier_layout.keccak_cap_cells;
+/// Cells a sponge state occupies: nine rate cells then four capacity cells.
+/// Upstream: `STATE_CELLS`.
+pub const state_cells = verifier_layout.keccak_state_cells;
 
 /// An instruction's kind, which is also its table's index and the exponent of its bytecode tag.
 /// Upstream: the variants of `Op`, in `verifier::layout`'s `OP_*` order.
@@ -37,17 +44,16 @@ pub const Opcode = enum(u8) { xor = 0, mul = 1, set = 2, deref = 3, jump = 4, ke
 pub const Op = union(Opcode) {
     xor: Ternary,
     mul: Ternary,
-    /// The immediate stored into `mem[fp + o]`: a full machine word. A `K`-valued constant rides
-    /// the low limb with `c1 = 0`.
+    /// The immediate stored into `mem[fp + o]`: a full 192-bit machine word. A `K`-valued
+    /// constant rides the low limb with `c1 = c2 = 0`.
     set: Set,
     deref: Deref,
     jump: Jump,
-    /// The Keccak-f[1600] permutation of a 25-lane state held in thirteen cells, read in the
-    /// layout `in_odd` names and written to consecutive cells from `out` in the layout `out_odd`
-    /// names (`keccak_cell_lanes` of the verifier's layout): the first `out_cells` of the thirteen
-    /// output cells, the others untouched. The cells read are four independently addressed cells
-    /// `m`, four consecutive cells from `tail`, the cell `b8`, and four consecutive cells from
-    /// `cap`.
+    /// `KECCAK`: the Keccak-f[1600] permutation of a state whose rate lanes 0..17 nine message
+    /// cells give (from byte 0, or byte 8 under `in_odd`) and whose capacity lanes 17..25 four
+    /// cells from `cap` give; under `val` input bytes 42..62 and 62..82 come from value slots
+    /// `x[0]` and `x[1]`. Writes output under `state` (13 cells), `two` (2 cells), or
+    /// `place = o` (20 bytes at byte `o` in 2 or 3 cells).
     keccak: Keccak,
 
     pub const Ternary = struct { a: u32, b: u32, c: u32 };
@@ -60,39 +66,72 @@ pub const Op = union(Opcode) {
         b8: u32,
         cap: u32,
         out: u32,
-        in_odd: bool,
-        out_odd: bool,
-        out_cells: OutCells,
+        x: [2]u32,
+        flags: KeccakFlags,
     };
 };
 
-/// How many of a `KECCAK`'s thirteen output cells it writes, from `out` on: the first, the first
-/// two (a 256-bit digest), or all thirteen (a state a later block reads). Two bytecode flags carry
-/// the choice, so the program fixes it, never the prover. Upstream: `OutCells`.
-pub const OutCells = enum(u8) {
-    one,
-    two,
-    all,
+/// A `KECCAK`'s flags, the bits of one bytecode word (`verifier::layout::KECCAK_FLAG_*`).
+/// Upstream: `KeccakFlags`.
+pub const KeccakFlags = struct {
+    in_odd: bool = false,
+    out_odd: bool = false,
+    val: bool = false,
+    state: bool = false,
+    two: bool = false,
+    place: ?u8 = null,
 
-    pub fn cells(out_cells: OutCells) u32 {
-        const result: u32 = switch (out_cells) {
-            .one => 1,
-            .two => 2,
-            .all => state_cells,
-        };
-        assert(result >= 1);
-        assert(result <= state_cells);
+    /// The bytecode word, or `null` if `place` names no flag or the flags combine invalidly.
+    /// Upstream: `KeccakFlags::word`.
+    pub fn word(flags: KeccakFlags) ?u64 {
+        const place_bit: u64 = if (flags.place) |o| blk: {
+            if (o % 2 != 0 or o >= 16) return null;
+            break :blk @as(u64, 1) << @intCast(verifier_layout.keccak_flag_place + o / 2);
+        } else 0;
+        const result = place_bit |
+            (@as(u64, @intFromBool(flags.in_odd)) << verifier_layout.keccak_flag_in_odd) |
+            (@as(u64, @intFromBool(flags.out_odd)) << verifier_layout.keccak_flag_out_odd) |
+            (@as(u64, @intFromBool(flags.val)) << verifier_layout.keccak_flag_val) |
+            (@as(u64, @intFromBool(flags.state)) << verifier_layout.keccak_flag_state) |
+            (@as(u64, @intFromBool(flags.two)) << verifier_layout.keccak_flag_two);
+        if (!verifier_bytecode.keccak_flags_are_valid(result)) return null;
+        assert(result != 0);
         return result;
     }
 
-    /// The bytecode flags: whether output cell 1 is written, and whether cells `2..13` are.
-    pub fn flags(out_cells: OutCells) struct { two: bool, all: bool } {
-        const two = out_cells != .one;
-        const all = out_cells == .all;
-        // Writing every cell writes the second.
-        if (all) assert(two);
-        assert(@as(u32, @intFromBool(two)) + @intFromBool(all) <= 2);
-        return .{ .two = two, .all = all };
+    /// Decode a bytecode flag word, or `null` if invalid.
+    pub fn from_word(raw: u64) ?KeccakFlags {
+        if (!verifier_bytecode.keccak_flags_are_valid(raw)) return null;
+        var place: ?u8 = null;
+        for (0..8) |k| {
+            if ((raw >> @intCast(verifier_layout.keccak_flag_place + k)) & 1 == 1) {
+                place = @intCast(2 * k);
+            }
+        }
+        const decoded: KeccakFlags = .{
+            .in_odd = (raw >> verifier_layout.keccak_flag_in_odd) & 1 == 1,
+            .out_odd = (raw >> verifier_layout.keccak_flag_out_odd) & 1 == 1,
+            .val = (raw >> verifier_layout.keccak_flag_val) & 1 == 1,
+            .state = (raw >> verifier_layout.keccak_flag_state) & 1 == 1,
+            .two = (raw >> verifier_layout.keccak_flag_two) & 1 == 1,
+            .place = place,
+        };
+        assert(decoded.word().? == raw);
+        return decoded;
+    }
+
+    /// Cells written from `out`: 13 under `state`, 2 under `two`, or `placed_cells(o)`.
+    /// Upstream: `KeccakFlags::written`.
+    pub fn written(flags: KeccakFlags) u32 {
+        const result: u32 = if (flags.place) |o|
+            verifier_layout.placed_cells(o)
+        else if (flags.two)
+            2
+        else
+            state_cells;
+        assert(result >= 2);
+        assert(result <= state_cells);
+        return result;
     }
 };
 
@@ -220,8 +259,7 @@ pub const CompiledProgram = struct {
     /// The size of `main`'s frame.
     main_frame: u32,
     /// The allocation and advice hints, by pc: the hints of pc `p` are
-    /// `hints[hint_starts[p]..hint_starts[p + 1]]`, in the order they run. Upstream keeps a map
-    /// from pc to a `Vec`.
+    /// `hints[hint_starts[p]..hint_starts[p + 1]]`, in the order they run.
     hints: []const RHint,
     hint_starts: []const u32,
     /// The witness stream names and print labels the hints name.
@@ -246,23 +284,29 @@ pub const CompiledProgram = struct {
 };
 
 comptime {
-    assert(state_cells == 2 * rate_cells - 5);
+    assert(state_cells == rate_cells + cap_cells);
+    assert(state_cells == 13);
     assert(@backingInt(Opcode.keccak) == 5);
 }
 
-test "isa: the hint names and the output cells are upstream's" {
+test "isa: the hint names and KECCAK flags are upstream's" {
     try std.testing.expectEqualStrings("FrameAddress", RHint.kind_name(.frame_address));
     try std.testing.expectEqualStrings("AllocArm", RHint.kind_name(.alloc_arm));
     try std.testing.expectEqualStrings("CellAddress", RHint.kind_name(.cell_address));
     try std.testing.expectEqualStrings("Inverse", RHint.kind_name(.inverse));
     try std.testing.expectEqualStrings("Print", RHint.kind_name(.print));
-    try std.testing.expectEqual(13, OutCells.all.cells());
-    try std.testing.expect(!OutCells.one.flags().two);
-    try std.testing.expect(OutCells.two.flags().two and !OutCells.two.flags().all);
+    const placed14: KeccakFlags = .{ .place = 14 };
+    try std.testing.expect(placed14.word() != null);
+    try std.testing.expectEqual(3, placed14.written());
+    try std.testing.expectEqual(placed14, KeccakFlags.from_word(placed14.word().?).?);
+    try std.testing.expectEqual(@as(?u64, null), (KeccakFlags{ .place = 16 }).word());
+    try std.testing.expectEqual(@as(?u64, null), (KeccakFlags{ .place = 3 }).word());
+    try std.testing.expectEqual(@as(?u64, null), (KeccakFlags{ .two = true, .place = 0 }).word());
     try std.testing.expect(DerefMode.pc.f_pc() and !DerefMode.pc.f_fp());
 }
 
 test {
+    _ = keccak;
     _ = program;
     _ = prover;
     _ = dump;

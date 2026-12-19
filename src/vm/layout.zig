@@ -2,20 +2,24 @@
 //! sizes: the bus blocks, the stack's placements over the verifier's column numbering, the
 //! tables' heights, and the prover's witness (`build`).
 //!
-//! Upstream: `crates/stable_prover/lean_vm_core/src/cpu/layout.rs`. A table's bus blocks flush
-//! the verifier's tuples (`tables` of `src/verifier/layout.zig`), which are upstream's flushes
-//! over the table's monomials, so they are not written twice.
+//! Upstream: `crates/prover/lean_vm_core/src/cpu/layout.rs`. A table's bus blocks flush the
+//! verifier's tuples (`tables` of `src/verifier/layout.zig`), which are upstream's flushes over
+//! the table's monomials, so they are not written twice.
 
 const std = @import("std");
 const stdx = @import("../stdx.zig");
 const constants = @import("../constants.zig");
 const field = @import("../field.zig");
+const keccak = @import("../keccak.zig");
 const primitives_field = @import("../primitives/field.zig");
+const verifier_keccak = @import("../verifier/keccak_gkr.zig");
 const verifier_layout = @import("../verifier/layout.zig");
+const keccak_gkr = @import("../keccak_gkr/keccak_gkr.zig");
 const isa = @import("../isa/isa.zig");
 const Pool = @import("../parallel/pool.zig");
 const Arena = @import("../memory/arena.zig");
 const execute_file = @import("execute.zig");
+const trace_file = @import("trace.zig");
 const tables = @import("tables.zig");
 const vm_keccak = @import("keccak.zig");
 const witness = @import("witness.zig");
@@ -27,107 +31,44 @@ const Placement = witness.Placement;
 const StackShape = witness.StackShape;
 
 pub const tables_count = verifier_layout.tables_count;
-/// The Keccak reduction's committed states `q_keccak`, `2^(slot_log + tau)` words for `2^tau`
-/// steps: the one copy of the `KECCAK` input lanes, whose columns are virtual. Upstream: `QKECCAK`.
+/// The Keccak reduction's committed states `q_keccak`. Upstream: `QKECCAK`.
 pub const qkeccak = verifier_layout.qkeccak;
 /// Every column, the shared ones then each table's. Upstream: `N_COLUMNS`.
 pub const columns_count = verifier_layout.columns_count;
+/// Virtual columns the KECCAK table keeps outside `q`: output words then input words.
+pub const virtual_columns = verifier_keccak.output_words + verifier_keccak.input_words;
 const global_column_bases = verifier_layout.global_column_bases;
 const table_widths = verifier_layout.table_widths;
 const op_keccak = verifier_layout.op_keccak;
 const state_lanes = vm_keccak.state_lanes;
 
-/// A `KECCAK` column that `q_keccak` carries. Both kinds are virtual, with no placement of their
-/// own. Upstream: `KeccakLane`.
-pub const KeccakLane = union(enum) {
-    /// A column whose words are `q_keccak`'s slot: an input lane (slot = lane), or one of the
-    /// columns riding the spare slots.
-    slot: u32,
-    /// Output lane `l`, whose claim is the Keccak reduction's claim on the permutation's output.
-    output: u32,
-};
-
-/// What `q_keccak` holds for the global column `column`, if it holds anything. Upstream:
-/// `keccak_value`.
-pub fn keccak_value(column: u32) ?KeccakLane {
-    assert(column < columns_count);
-    if (verifier_layout.qkeccak_slot(column)) |slot| return .{ .slot = slot };
-    const outputs = global_column_bases[op_keccak] + tables.keccakt.v_out;
-    if (column < outputs) return null;
-    const lane = column - outputs;
-    if (lane >= state_lanes) return null;
-    assert(lane < state_lanes);
-    return .{ .output = lane };
-}
+pub const KeccakColumn = verifier_layout.KeccakColumn;
+pub const keccak_column = verifier_layout.keccak_column;
 
 comptime {
-    // `q_keccak`'s slots as the verifier counts them: the committed states', then a spare one
-    // per riding column.
     assert(vm_keccak.slots == verifier_layout.qkeccak_slots);
     const slots_whole = verifier_layout.qkeccak_slots + verifier_layout.qkeccak_spare;
     assert(1 << vm_keccak.slot_log == slots_whole);
     assert(columns_count == global_column_bases[tables_count - 1] + table_widths[tables_count - 1]);
 }
 
-/// A column's log size as `value(source) + adjustment`: source 0 is the constant 0, source 1 is
-/// `log_mem`, and source `2 + t` is table `t`'s log height.
-pub const KappaSource = struct { source: u32, adjustment: u32 };
+/// A column's log size as `value(source) + adjustment`.
+pub const KappaSource = verifier_layout.KappaSource;
 
-/// The committed columns' kappa sources, for the recursion guest's in-circuit certification of
-/// the stacked size. Null marks a virtual column, never committed. Upstream: `col_kappa_sources`.
-pub fn col_kappa_sources(log_bytecode: u32) [columns_count]?KappaSource {
-    var sources: [columns_count]?KappaSource = @splat(KappaSource{ .source = 0, .adjustment = 0 });
-    sources[verifier_layout.memory_0] = .{ .source = 1, .adjustment = 0 };
-    sources[verifier_layout.memory_1] = .{ .source = 1, .adjustment = 0 };
-    sources[verifier_layout.memory_final_counters] = .{ .source = 1, .adjustment = 0 };
-    sources[verifier_layout.bytecode_final_counters] = .{ .source = 0, .adjustment = log_bytecode };
-    // `q_keccak` is `2^(slot_log + tau)` words, and the KECCAK table is `2^tau` rows.
-    sources[qkeccak] = .{ .source = 2 + op_keccak, .adjustment = vm_keccak.slot_log };
-    for (global_column_bases, table_widths, 0..) |base, width, table| {
-        const source: KappaSource = .{ .source = @intCast(2 + table), .adjustment = 0 };
-        @memset(sources[base..][0..width], source);
-    }
-    // The columns `q_keccak` carries are virtual: it holds the input lanes and the KECCAK columns
-    // riding its spare slots, and the output lanes are the reduction's to prove.
-    for (&sources, 0..) |*source, column| {
-        if (keccak_value(@intCast(column)) != null) source.* = null;
-    }
-    assert(sources[qkeccak] != null);
-    assert(sources[global_column_bases[op_keccak] + tables.keccakt.v_in] == null);
-    return sources;
-}
+/// The committed columns' kappa sources. Upstream: `column_kappa_sources`.
+pub const col_kappa_sources = verifier_layout.column_kappa_sources;
 
 /// The most bus blocks: the three framework blocks of each of the two sides, and the tables'.
-pub const blocks_max = 6 + 2 * verifier_layout.push_blocks_count +
-    verifier_layout.count_blocks_count;
+pub const blocks_max = verifier_layout.total_bus_blocks_count;
 
-/// The bus blocks' kappa sources, as `col_kappa_sources` numbers them, in side order (push, pull,
-/// count) as the layout builds the blocks. Upstream: `block_kappa_sources`.
+/// The bus blocks' kappa sources, in side order (push, pull, count).
 pub fn block_kappa_sources(log_bytecode: u32, target: *[blocks_max]KappaSource) void {
-    const framework = [3]KappaSource{
-        .{ .source = 0, .adjustment = 0 },
-        .{ .source = 1, .adjustment = 0 },
-        .{ .source = 0, .adjustment = log_bytecode },
-    };
-    var count: u32 = 0;
-    for (0..3) |side| {
-        if (side < 2) {
-            target[count..][0..3].* = framework;
-            count += 3;
-        }
-        for (&verifier_layout.tables, 0..) |*table, index| {
-            const blocks = if (side == 2) table.counts.len else table.push.len;
-            const source: KappaSource = .{ .source = @intCast(2 + index), .adjustment = 0 };
-            @memset(target[count..][0..blocks], source);
-            count += @intCast(blocks);
-        }
-    }
-    assert(count == blocks_max);
+    target.* = verifier_layout.block_kappa_sources(log_bytecode);
+    assert(target.len == blocks_max);
     assert(target[0].source == 0);
 }
 
-/// Each column's log size at the announced sizes, null for a virtual column. Upstream:
-/// `col_kappas`.
+/// Each column's log size at the announced sizes, null for a virtual column.
 fn col_kappas(sizes: struct {
     log_mem: u32,
     log_bytecode: u32,
@@ -139,23 +80,18 @@ fn col_kappas(sizes: struct {
     values[2..].* = sizes.taus;
     var kappas: [columns_count]?u32 = undefined;
     for (col_kappa_sources(sizes.log_bytecode), &kappas) |source, *kappa| {
-        kappa.* = if (source) |s| values[s.source] + s.adjustment else null;
+        kappa.* = if (source) |s| values[s.source] + s.adj else null;
     }
     assert(kappas[verifier_layout.memory_0].? == sizes.log_mem);
     assert(kappas[qkeccak].? == sizes.taus[op_keccak] + vm_keccak.slot_log);
     return kappas;
 }
 
-/// One coordinate of a boundary block's tuple: public, or a single committed column. Upstream:
-/// the variants of `Coord` a boundary block takes.
+/// One coordinate of a boundary block's tuple: public, or a single committed column.
 pub const Coordinate = union(enum) {
-    /// A domain separator, an opcode, the seed count one. Upstream: `Const`.
     constant: K,
-    /// A committed column, by its global index. Upstream: `Col`.
     column: u32,
-    /// The index column `g^z`, free through its factored MLE. Upstream: `Index`.
     index,
-    /// Column `s` of the stacked bytecode, public. Upstream: `Public`.
     public: u32,
 };
 
@@ -174,14 +110,12 @@ pub const Boundary = struct {
 /// A table's flush: the table, and the tuple it flushes, over its monomials and local columns.
 pub const Flush = struct { owner: u32, tuple: verifier_layout.Tuple };
 
-/// A flushing rule: `2^kappa` rows, each a tuple. The first `rows` flush; the rest are a table's
-/// padding rows, whose leaves are one. Upstream: `Block`, whose `padding` the prover never reads.
+/// A flushing rule: `2^kappa` rows, each a tuple.
 pub const Block = struct {
     kappa: u32,
     rows: u64,
     tuple: union(enum) { boundary: Boundary, flush: Flush },
 
-    /// A boundary block, every row of which flushes. Upstream: `Block::full`.
     fn full(kappa: u32, coordinates: []const Coordinate) Block {
         assert(coordinates.len <= bus_slots);
         assert(kappa < 64);
@@ -201,7 +135,6 @@ pub const side_blocks_count = boundary_blocks_count + verifier_layout.push_block
 pub const count_blocks_count = verifier_layout.count_blocks_count;
 
 comptime {
-    // `block_kappa_sources` counts the blocks the layout builds.
     assert(blocks_max == 2 * side_blocks_count + count_blocks_count);
 }
 
@@ -210,19 +143,13 @@ comptime {
 pub const Layout = struct {
     push: [side_blocks_count]Block,
     pull: [side_blocks_count]Block,
-    /// The count channel: the read-count columns, whose product must be nonzero.
     count: [count_blocks_count]Block,
-    /// Per-column placement in the stacked witness, from the columns' log sizes alone.
     placements: [columns_count]Placement,
-    /// The stacked witness's shape: its announced `2^mu` size, and the lane blocks of it the
-    /// prover commits.
     shape: StackShape,
     taus: [tables_count]u32,
-    /// Rows per table the program executed, at most `2^taus[t]`: the rest are padding rows.
     rows: [tables_count]u64,
 
-    /// Words of the committed columns, before the stack's pad to a power of two. Upstream:
-    /// `committed_size`.
+    /// Words of the committed columns, before the stack's pad to a power of two.
     pub fn committed_size(layout: *const Layout) u64 {
         var total: u64 = 0;
         for (&layout.placements) |*placement| {
@@ -234,8 +161,7 @@ pub const Layout = struct {
     }
 };
 
-/// The public `Layout` of a run of a `2^log_bytecode`-instruction program with `2^log_mem` cells
-/// of memory and `rows` rows in each table. Upstream: `layout_of`.
+/// The public `Layout` of a run. Upstream: `layout_of`.
 pub fn layout_of(target: *Layout, sizes: struct {
     log_bytecode: u32,
     log_mem: u32,
@@ -255,11 +181,7 @@ pub fn layout_of(target: *Layout, sizes: struct {
     assert(target.shape.mu >= target.placements[qkeccak].n_vars);
 }
 
-/// The blocks no table owns, the same on both sides but for the count each array is seeded and
-/// finalized at. The run starts at `(pc, fp) = (g^0, g^0)` and ends at the bytecode's last
-/// instruction, `fp` back at `g^0`; a memory cell is seeded with its two limbs at count one; the
-/// bytecode's tuples are its public columns, every one of them flushed, so a padding instruction
-/// cancels at count one.
+/// The blocks no table owns: boundary state, memory (three limbs), and bytecode.
 fn boundary_blocks(target: *Layout, sizes: struct { log_bytecode: u32, log_mem: u32 }) void {
     const one = K.one;
     const final_pc = (@as(u64, 1) << @intCast(sizes.log_bytecode)) - 1;
@@ -276,18 +198,17 @@ fn boundary_blocks(target: *Layout, sizes: struct { log_bytecode: u32, log_mem: 
         .{ .constant = primitives_field.g_pow(final_pc) },
         .{ .constant = one },
     });
-    // A cell's two limbs, seeded at count one and finalized at its final count.
-    var cells: [5]Coordinate = .{
+    var cells: [6]Coordinate = .{
         .{ .constant = memory },
         .index,
         .{ .constant = one },
         .{ .column = verifier_layout.memory_0 },
         .{ .column = verifier_layout.memory_1 },
+        .{ .column = verifier_layout.memory_2 },
     };
     target.push[1] = .full(sizes.log_mem, &cells);
     cells[2] = .{ .column = verifier_layout.memory_final_counters };
     target.pull[1] = .full(sizes.log_mem, &cells);
-    // Each later slot is the stacked bytecode's column of that slot.
     var coordinates: [bus_slots]Coordinate = undefined;
     coordinates[0..3].* = .{ .{ .constant = bytecode }, .index, .{ .constant = one } };
     for (coordinates[3..], 3..) |*coordinate, slot| coordinate.* = .{ .public = @intCast(slot) };
@@ -298,8 +219,7 @@ fn boundary_blocks(target: *Layout, sizes: struct { log_bytecode: u32, log_mem: 
     assert(target.pull[1].kappa == sizes.log_mem);
 }
 
-/// Each table's flushes, a block of the table's height on each side, then its read counts, a
-/// block each on the count side.
+/// Each table's flushes and read counts.
 fn table_blocks(target: *Layout) void {
     var side: u32 = boundary_blocks_count;
     var count: u32 = 0;
@@ -326,47 +246,44 @@ fn table_blocks(target: *Layout) void {
     assert(count == count_blocks_count);
 }
 
-/// Every table's log height: the least that holds its rows, at least its floor. Upstream:
-/// `table_logs`.
+/// Every table's log height: the least that holds its rows, at least its floor.
 pub fn table_logs(rows: [tables_count]u64) [tables_count]u32 {
     var taus: [tables_count]u32 = undefined;
     for (&taus, rows, verifier_layout.table_log_floors) |*tau, count, floor| {
         tau.* = @max(stdx.log2_ceil(count), floor);
     }
-    // The KECCAK table is the Keccak reduction's batch.
     assert(taus[op_keccak] == vm_keccak.n_steps_log(rows[op_keccak]));
     assert(taus[0] >= verifier_layout.table_log_floors[0]);
     return taus;
 }
 
-/// The prover's witness: the stack `q`, which holds every committed column at its placed offset,
-/// and the `KECCAK` output lanes, which the bus reads but nothing commits. Upstream: `Witness`.
+/// The prover's witness: the stack `q`, and the `KECCAK` output and input word columns.
 pub const Witness = struct {
     q: []K,
-    /// The output lanes, lane `l` at `l * 2^tau`, `tau` the KECCAK table's log height.
+    /// Output words (`output_words * 2^tau`) followed by input words (`input_words * 2^tau`).
     virt: []K,
     layout: *const Layout,
-    /// What the Keccak reduction needs beside `q`, which holds the states it rebuilds its
-    /// witness from.
     keccak_reduction: vm_keccak.Reduction,
 
-    /// One read-only view per column, in global column order: the window into the stack for a
-    /// committed column or a column `q_keccak` carries, the lane's buffer for an output lane.
-    /// Upstream: `columns`.
+    /// One read-only view per column, in global column order. Upstream: `columns`.
     pub fn columns(witness_built: *const Witness, target: *[columns_count][]const K) void {
         const layout = witness_built.layout;
         const steps = @as(u64, 1) << @intCast(layout.taus[op_keccak]);
         const states = layout.placements[qkeccak].offset;
         for (&layout.placements, target, 0..) |*placement, *column, index| {
-            column.* = if (keccak_value(@intCast(index))) |lane| switch (lane) {
+            column.* = if (keccak_column(@intCast(index))) |kind| switch (kind) {
                 .slot => |slot| view(witness_built.q, states + slot * steps, steps),
-                .output => |l| view(witness_built.virt, l * steps, steps),
+                .virtual => blk: {
+                    const local = @as(u32, @intCast(index)) - global_column_bases[op_keccak];
+                    const offset = (local - verifier_layout.keccak_out) * steps;
+                    break :blk view(witness_built.virt, offset, steps);
+                },
             } else if (placement.is_virtual())
                 &.{}
             else
                 view(witness_built.q, placement.offset, @as(u64, 1) << @intCast(placement.n_vars));
         }
-        assert(witness_built.virt.len == state_lanes * steps);
+        assert(witness_built.virt.len == virtual_columns * steps);
         assert(target[qkeccak].len == steps << vm_keccak.slot_log);
     }
 };
@@ -386,7 +303,7 @@ pub const BuildOptions = struct {
     arena: *Arena,
     /// `layout.shape.committed_len()` words.
     q: []K,
-    /// `state_lanes * 2^tau` words, `tau` the KECCAK table's log height.
+    /// `virtual_columns * 2^tau` words, `tau` the KECCAK table's log height.
     virt: []K,
 };
 
@@ -397,34 +314,40 @@ pub fn build(target: *Witness, options: *const BuildOptions) void {
     const execution = options.execution;
     assert(options.q.len == layout.shape.committed_len());
     const steps = @as(u64, 1) << @intCast(layout.taus[op_keccak]);
-    assert(options.virt.len == state_lanes * steps);
+    assert(options.virt.len == virtual_columns * steps);
     const arena = options.arena;
     const mark = arena.mark();
     defer arena.release(mark);
-    // Every pc, frame base, operand and access count a fill writes is a g-power below this.
+
     const powers_count = @max(execution.mem_used, options.program.prog.len, execution.trace.counts);
     const gpow = arena.push(K, powers_count);
     primitives_field.g_powers(options.pool, gpow);
 
     var windows: [columns_count][]K = undefined;
     witness.split_stack(options.q, &layout.placements, &windows);
-    // The padding past the placed columns. Every placed word is written below.
     @memset(options.q[@intCast(layout.committed_size())..], K.zero);
-    const keccak_windows = keccak_windows_split(&windows, options.virt, steps);
+
+    const q_keccak = windows[qkeccak];
+    assert(q_keccak.len == steps << vm_keccak.slot_log);
+    const states = q_keccak[0..@intCast(vm_keccak.slots * steps)];
+    build_keccak_states(options.pool, arena, options.program, execution, states);
+    assign_keccak_windows(&windows, q_keccak, options.virt, steps);
+
     const context: tables.FillContext = .{
         .trace = &execution.trace,
         .memory = &execution.mem,
         .gpow = gpow,
         .prog = options.program.prog,
+        .keccak_inputs = states[0..@intCast(state_lanes * steps)],
+        .keccak_height = steps,
     };
     inline for (0..tables_count) |table| {
         const opcode: isa.Opcode = @fromBackingInt(@intCast(table));
         const base = global_column_bases[table];
         const width = table_widths[table];
-        const own = if (opcode == .keccak) &keccak_windows else windows[base..][0..width];
         tables.fill(opcode, .{
             .context = &context,
-            .windows = own,
+            .windows = windows[base..][0..width],
             .height = @as(u64, 1) << @intCast(layout.taus[table]),
             .pool = options.pool,
         });
@@ -442,77 +365,125 @@ pub fn build(target: *Witness, options: *const BuildOptions) void {
     assert(target.keccak_reduction.steps <= steps);
 }
 
-/// The windows of the KECCAK table's fill: its columns, each output lane the lane's buffer, each
-/// input lane its slot of `q_keccak`, then the slots of the state after `depth` rounds. The
-/// columns riding the spare slots get their slots.
-fn keccak_windows_split(
-    windows: *[columns_count][]K,
-    virt: []K,
-    steps: u64,
-) [table_widths[op_keccak] + state_lanes][]K {
-    const base = global_column_bases[op_keccak];
-    const q_keccak = windows[qkeccak];
-    assert(q_keccak.len == steps << vm_keccak.slot_log);
-    const slot = struct {
-        fn slot(words: []K, index: u64, count: u64) []K {
-            assert(count > 0);
-            assert((index + 1) * count <= words.len);
-            return words[@intCast(index * count)..][0..@intCast(count)];
-        }
-    }.slot;
-    for (0..verifier_layout.qkeccak_spare) |k| {
-        const window = slot(q_keccak, vm_keccak.slots + k, steps);
-        windows[base + verifier_layout.spare_local(@intCast(k))] = window;
+/// Reconstructs each executed `KECCAK` row's input state from write-once memory and writes the
+/// committed segment states into `states` via `keccak_gkr.commit_states`.
+fn build_keccak_states(
+    pool: *Pool,
+    arena: *Arena,
+    program: *const CompiledProgram,
+    execution: *const Execution,
+    states: []K,
+) void {
+    const count = execution.trace.keccak.len;
+    const shape = keccak_gkr.Shape.init(count, vm_keccak.depth);
+    assert(states.len == shape.slots() * shape.n());
+    const mark = arena.mark();
+    defer arena.release(mark);
+    const inputs = arena.push(keccak.State, count);
+    if (count > 0) {
+        const job: KeccakInputsJob = .{
+            .rows = execution.trace.keccak,
+            .prog = program.prog,
+            .memory = &execution.mem,
+            .out = inputs,
+        };
+        pool.for_each_range(count, &job, KeccakInputsJob.run);
     }
-    var result: [table_widths[op_keccak] + state_lanes][]K = undefined;
-    @memcpy(result[0..table_widths[op_keccak]], windows[base..][0..table_widths[op_keccak]]);
-    for (0..state_lanes) |lane| {
-        result[tables.keccakt.v_in + lane] = slot(q_keccak, lane, steps);
-        result[tables.keccakt.v_out + lane] = slot(virt, lane, steps);
-        result[table_widths[op_keccak] + lane] = slot(q_keccak, state_lanes + lane, steps);
-    }
-    for (result) |window| assert(window.len == steps);
-    return result;
+    keccak_gkr.commit_states(pool, arena, shape, inputs, states);
 }
 
-/// The shared columns, from one pass over the image: each cell's two limbs and final count
-/// `g^count`, then each pc's final count.
+const KeccakInputsJob = struct {
+    rows: []const trace_file.Krow,
+    prog: []const isa.Op,
+    memory: *const execute_file.Memory,
+    out: []keccak.State,
+
+    fn run(job: *const KeccakInputsJob, worker: u32, range: Pool.Range) void {
+        assert(worker < Pool.workers_max);
+        assert(range.end <= job.rows.len);
+        const read_cells = verifier_layout.keccak_read_cells;
+        for (range.start..range.end) |index| {
+            const row = &job.rows[index];
+            const op = isa.KeccakOp.from_op(&job.prog[row.pc]);
+            var reads: [read_cells]isa.Limbs = undefined;
+            for (&reads, 0..) |*read_limbs, c| {
+                const parts = op.cell_parts(@intCast(c));
+                const word = job.memory.word(@as(u64, row.fp) + parts.offset + parts.step);
+                assert(word.c2 == 0);
+                read_limbs.* = .{ word.c0, word.c1 };
+            }
+            const res = isa.keccak.keccak_input(op.flags, &reads);
+            job.out[index] = res.ok.state;
+        }
+    }
+};
+
+/// Assigns the KECCAK table's virtual/spare windows: `v_out` and `v_inw` into `virt`, spare
+/// slots from `q_keccak`, and leaves `v_in` empty because `commit_states` already wrote them.
+fn assign_keccak_windows(
+    windows: *[columns_count][]K,
+    q_keccak: []K,
+    virt: []K,
+    steps: u64,
+) void {
+    const base = global_column_bases[op_keccak];
+    assert(q_keccak.len == steps << vm_keccak.slot_log);
+    assert(virt.len == virtual_columns * steps);
+    for (0..verifier_layout.qkeccak_spare) |k| {
+        const start = (vm_keccak.slots + k) * steps;
+        windows[base + verifier_layout.spare_local(@intCast(k))] =
+            q_keccak[@intCast(start)..][0..@intCast(steps)];
+    }
+    for (0..verifier_keccak.output_words) |w| {
+        windows[base + tables.keccakt.v_out + w] =
+            virt[@intCast(w * steps)..][0..@intCast(steps)];
+    }
+    for (0..verifier_keccak.input_words) |v| {
+        const start = (verifier_keccak.output_words + v) * steps;
+        windows[base + tables.keccakt.v_inw + v] =
+            virt[@intCast(start)..][0..@intCast(steps)];
+    }
+}
+
+/// The shared columns: each cell's three limbs and final count, then each pc's final count.
 fn fill_shared(
     windows: *const [columns_count][]K,
     execution: *const Execution,
     gpow: []const K,
     pool: *Pool,
 ) void {
-    comptime assert(verifier_layout.global_columns_count == 5);
+    comptime assert(verifier_layout.global_columns_count == 6);
     const Job = struct {
-        low: []K,
-        high: []K,
+        limb0: []K,
+        limb1: []K,
+        limb2: []K,
         count: []K,
         memory: *const execute_file.Memory,
         gpow: []const K,
 
         fn run(job: *const @This(), worker: u32, range: Pool.Range) void {
             assert(worker < Pool.workers_max);
-            assert(range.end <= job.low.len);
+            assert(range.end <= job.limb0.len);
             for (range.start..range.end) |index| {
                 const cell = job.memory.cell(index);
-                job.low[index] = .{ .word = cell.word.c0 };
-                job.high[index] = .{ .word = cell.word.c1 };
+                job.limb0[index] = .{ .word = cell.word.c0 };
+                job.limb1[index] = .{ .word = cell.word.c1 };
+                job.limb2[index] = .{ .word = cell.word.c2 };
                 job.count[index] = job.gpow[cell.count];
             }
         }
     };
     const job: Job = .{
-        .low = windows[verifier_layout.memory_0],
-        .high = windows[verifier_layout.memory_1],
+        .limb0 = windows[verifier_layout.memory_0],
+        .limb1 = windows[verifier_layout.memory_1],
+        .limb2 = windows[verifier_layout.memory_2],
         .count = windows[verifier_layout.memory_final_counters],
         .memory = &execution.mem,
         .gpow = gpow,
     };
-    // A memory column spans the image.
-    assert(job.low.len == execution.mem.len());
+    assert(job.limb0.len == execution.mem.len());
     assert(job.count.len == execution.mem.len());
-    pool.for_each_range(job.low.len, &job, Job.run);
+    pool.for_each_range(job.limb0.len, &job, Job.run);
     const counters = windows[verifier_layout.bytecode_final_counters];
     assert(counters.len == execution.trace.bytecode_count.len);
     for (counters, execution.trace.bytecode_count) |*counter, count| counter.* = gpow[count];

@@ -22,6 +22,7 @@ const constants = @import("../constants.zig");
 const field = @import("../field.zig");
 const keccak = @import("../keccak.zig");
 const primitives_field = @import("../primitives/field.zig");
+const verifier_layout = @import("../verifier/layout.zig");
 const isa = @import("../isa/isa.zig");
 const hints_file = @import("hints.zig");
 const trace_file = @import("trace.zig");
@@ -116,7 +117,7 @@ pub const Cell = extern struct {
 };
 
 comptime {
-    assert(@sizeOf(Cell) == 24);
+    assert(@sizeOf(Cell) == 32);
 }
 
 /// The write-once data memory: `len` cells, a power of two. Cells past the ones the run touched
@@ -251,6 +252,8 @@ pub const Fault = union(enum) {
     halt_outside_main: struct { fp: u32 },
     /// More than `steps_max` instructions: runaway recursion, or a loop that never ends.
     step_limit,
+    /// A `KECCAK` input cell has a nonzero top limb or forbidden bytes under `val`.
+    keccak_input: struct { cell: u32 },
     /// The run needs more of something than its storage holds.
     limit: Limit,
 };
@@ -298,30 +301,23 @@ pub const Limits = struct {
         .powers_log = 20,
     };
 
-    /// The benchmark workloads: at most 2,755,841 cycles (sphincs500), a memory of `2^22` cells,
-    /// tables of at most `2^21` rows (MUL of fibonacci2m), `2^17` KECCAK rows (xmss1300), and an
-    /// aggregation bytecode of `2^19` instructions.
+    /// The benchmark workloads: at most 3,545,890 cycles (recursion16), a memory of `2^23` cells
+    /// (sphincs500 and recursion16), tables of at most `2^21` rows (MUL of fibonacci2m), `2^19`
+    /// KECCAK rows (sphincs500), and an aggregation bytecode of `2^19` instructions.
     pub const workloads: Limits = .{
-        .cells_log = 22,
+        .cells_log = 23,
         .steps = 1 << 22,
-        .rows = .{ 1 << 21, 1 << 21, 1 << 20, 1 << 20, 1 << 17, 1 << 18 },
+        .rows = .{ 1 << 21, 1 << 21, 1 << 20, 1 << 20, 1 << 18, 1 << 19 },
         .bytecode_log = 19,
         .links = 1 << 20,
         .unconstrained_reads = 1 << 10,
         .streams = 256,
         .names = 1024,
-        .powers_log = 23,
+        .powers_log = 24,
     };
 
-    /// The benchmarks: `workloads`, and `recursion16`, whose node over sixteen children runs
-    /// 3,263,744 cycles over 5,173,847 cells, so a memory of `2^23`. The C ABI runtime keeps
-    /// `workloads`, because it takes the memory of its largest statement at startup.
-    pub const benchmarks: Limits = limits: {
-        var result = workloads;
-        result.cells_log = 23;
-        result.powers_log = 24;
-        break :limits result;
-    };
+    /// The benchmarks: same as `workloads`.
+    pub const benchmarks: Limits = workloads;
 
     fn check(limits: *const Limits) void {
         assert(@as(u64, 1) << @intCast(limits.cells_log) <= cells_max);
@@ -765,15 +761,17 @@ const Machine = struct {
 
     fn power(machine: *const Machine, k: u32) E {
         const result = E.from_k(.{ .word = machine.gpow.power(k) });
-        assert(result.c1 == 0);
+        assert(result.c1 == 0 and result.c2 == 0);
         assert(result.c0 != 0);
         return result;
     }
 
     /// A memory word that has to lie in K, or why it does not. Upstream: `in_k`.
     fn in_k(machine: *Machine, what: What, value: E) Failure!K {
-        if (value.c1 != 0) return machine.fail(.{ .not_in_k = .{ .what = what, .value = value } });
-        assert(value.c1 == 0);
+        if (value.c1 != 0 or value.c2 != 0) {
+            return machine.fail(.{ .not_in_k = .{ .what = what, .value = value } });
+        }
+        assert(value.c1 == 0 and value.c2 == 0);
         assert(@backingInt(what) < @typeInfo(What).@"enum".field_names.len);
         return .{ .word = value.c0 };
     }
@@ -1052,7 +1050,9 @@ fn step_deref(machine: *Machine, at: *const Step, deref: Op.Deref) Failure!void 
     const a1 = try machine.cell_at(at.fp, deref.o1);
     const read = try machine.read(a1);
     const pointer = read.word;
-    if (pointer.c1 != 0) return machine.fail(.{ .wild_pointer = .{ .value = pointer } });
+    if (pointer.c1 != 0 or pointer.c2 != 0) {
+        return machine.fail(.{ .wild_pointer = .{ .value = pointer } });
+    }
     const a2 = try deref_address(machine, .{ .word = pointer.c0 }, deref.o2) orelse {
         return machine.fail(.{ .wild_pointer = .{ .value = pointer } });
     };
@@ -1139,42 +1139,75 @@ fn step_jump(machine: *Machine, at: *const Step, jump: Op.Jump) Failure!Next {
 /// The permutation of the cells read into the cells written. The Keccak reduction proves the
 /// output: the run computes it for the later reads.
 fn step_keccak(machine: *Machine, at: *const Step, keccak_op: *const Op.Keccak) Failure!void {
-    const op = tables.KeccakOp.of(keccak_op);
-    // Only the cells accessed need an address: the input and those `out` holds.
-    const written = state_cells + op.out_cells.cells();
-    var cells: [row_cells]u32 = @splat(0);
-    for (cells[0..written], 0..) |*cell, c| {
+    const read_cells = verifier_layout.keccak_read_cells;
+    const op = isa.KeccakOp.from_op(&.{ .keccak = keccak_op.* });
+    var cells: [read_cells]u32 = undefined;
+    for (&cells, 0..) |*cell, c| {
         const parts = op.cell_parts(@intCast(c));
         cell.* = try machine.cell_at(try machine.cell_at(at.fp, parts.offset), parts.step);
     }
-    // The counts in flush order, so a cell two operands alias pairs each access with its own
-    // count. A cell not written keeps count 0.
     var row: Krow = .{
         .pc = at.pc,
         .fp = at.fp,
         .r = @splat(0),
         .bytecode_read = at.bytecode_read,
+        .fill = 0,
+        .placed = @splat(0),
     };
-    var input: [state_cells]E = undefined;
-    for (&input, row.r[0..state_cells], cells[0..state_cells]) |*word, *count, cell| {
-        const read = try machine.read(cell);
-        word.* = read.word;
-        count.* = read.count;
+    var reads: [read_cells]isa.Limbs = undefined;
+    for (&reads, cells, 0..) |*read_limbs, cell, c| {
+        const access = try machine.read(cell);
+        if (access.word.c2 != 0) return machine.fail(.{ .keccak_input = .{ .cell = cell } });
+        read_limbs.* = .{ access.word.c0, access.word.c1 };
+        row.r[c] = access.count;
     }
-    var lanes = vm_keccak.state_of_cells(op.in_odd, &input);
+    var lanes: keccak.State = undefined;
+    switch (isa.keccak.keccak_input(op.flags, &reads)) {
+        .ok => |ok| {
+            lanes = ok.state;
+            row.fill = ok.fill;
+        },
+        .bad_read => |c| return machine.fail(.{ .keccak_input = .{ .cell = cells[c] } }),
+    }
     keccak.keccak_f(&lanes);
-    const output = vm_keccak.cells_of_state(&lanes, op.out_odd);
-    const outputs = written - state_cells;
-    for (row.r[state_cells..written], cells[state_cells..written], output[0..outputs]) |
-        *count,
-        cell,
-        word,
-    | {
-        count.* = try machine.put_counted(cell, word);
-    }
+    try keccak_write_outputs(machine, at.fp, &op, &lanes, &row);
     try machine.row_push(.keccak, row);
-    assert(written > state_cells);
-    assert(written <= row_cells);
+    assert(op.flags.written() >= 2);
+}
+
+fn keccak_write_outputs(
+    machine: *Machine,
+    fp: u32,
+    op: *const isa.KeccakOp,
+    lanes: *const keccak.State,
+    row: *Krow,
+) Failure!void {
+    const writes = verifier_layout.keccak_read_cells;
+    const base = try machine.cell_at(fp, op.out());
+    const count = op.flags.written();
+    assert(writes + count <= row_cells);
+    if (op.flags.place) |o| {
+        var out_cells: [3]u32 = undefined;
+        var prior: [3]isa.Limbs = undefined;
+        for (0..count) |c| {
+            out_cells[c] = try machine.cell_at(base, @intCast(c));
+            const word = machine.get(out_cells[c]);
+            prior[c] = .{ word.c0, word.c1 };
+        }
+        const placed = isa.keccak.place_value(prior[0..count], lanes, o);
+        for (0..count) |j| {
+            const word: E = .{ .c0 = placed.cells[j][0], .c1 = placed.cells[j][1], .c2 = 0 };
+            row.r[writes + j] = try machine.put_counted(out_cells[j], word);
+        }
+        row.placed = placed.fills;
+    } else {
+        const state_words = isa.keccak.cells_of_state(op.flags.out_odd, lanes);
+        for (0..count) |j| {
+            const cell = try machine.cell_at(base, @intCast(j));
+            const word: E = .{ .c0 = state_words[j][0], .c1 = state_words[j][1], .c2 = 0 };
+            row.r[writes + j] = try machine.put_counted(cell, word);
+        }
+    }
 }
 
 fn finish(target: *Execution, machine: *const Machine, cycles: u64) void {
@@ -1360,15 +1393,15 @@ fn hint_log2_ceil(machine: *Machine, fp: u32, h: Payload(.log2_ceil)) Failure!vo
 }
 
 fn hint_bit_decompose(machine: *Machine, fp: u32, h: Payload(.bit_decompose)) Failure!void {
-    assert(h.nbits <= 128);
-    const value = primitives_field.to_u128(machine.get(try machine.cell_at(fp, h.value)));
+    assert(h.nbits <= 192);
+    const value = machine.get(try machine.cell_at(fp, h.value));
     const base = try bits_base(machine, fp, h.bits, .{
         .len = h.nbits,
         .what = .decompose_pointer,
     });
     for (0..h.nbits) |j| {
-        const bit: u64 = @intCast((value >> @intCast(j)) & 1);
-        try machine.put(base + @as(u32, @intCast(j)), .{ .c0 = bit, .c1 = 0 });
+        const bit: u64 = primitives_field.bit_at(value, @intCast(j));
+        try machine.put(base + @as(u32, @intCast(j)), .{ .c0 = bit, .c1 = 0, .c2 = 0 });
     }
     assert(base + h.nbits <= cells_max);
 }
@@ -1386,15 +1419,15 @@ fn hint_bit_decompose_exp(machine: *Machine, fp: u32, h: Payload(.bit_decompose_
     });
     for (0..h.nbits) |j| {
         const bit: u64 = @intCast((n >> @intCast(j)) & 1);
-        try machine.put(base + @as(u32, @intCast(j)), .{ .c0 = bit, .c1 = 0 });
+        try machine.put(base + @as(u32, @intCast(j)), .{ .c0 = bit, .c1 = 0, .c2 = 0 });
     }
     assert(n < @as(u128, 1) << 64);
 }
 
 fn hint_windows_exp(machine: *Machine, fp: u32, h: Payload(.windows_exp)) Failure!void {
-    assert(@as(u64, h.start) + @as(u64, h.width) * h.count <= 128);
+    assert(@as(u64, h.start) + @as(u64, h.width) * h.count <= 192);
     assert(h.width <= 16);
-    const value = primitives_field.to_u128(machine.get(try machine.cell_at(fp, h.value)));
+    const value = machine.get(try machine.cell_at(fp, h.value));
     const base = try bits_base(machine, fp, h.dest, .{
         .len = h.at +| h.count,
         .what = .windows_pointer,
@@ -1402,8 +1435,8 @@ fn hint_windows_exp(machine: *Machine, fp: u32, h: Payload(.windows_exp)) Failur
     for (0..h.count) |i| {
         var window: u64 = 0;
         for (0..h.width) |j| {
-            const bit = (value >> @intCast(h.start + i * h.width + j)) & 1;
-            window |= @as(u64, @intCast(bit)) << @intCast(j);
+            const bit: u64 = primitives_field.bit_at(value, @intCast(h.start + i * h.width + j));
+            window |= bit << @intCast(j);
         }
         const cell = base + h.at + @as(u32, @intCast(i));
         try machine.put(cell, E.from_k(primitives_field.g_pow(window)));
@@ -1444,11 +1477,11 @@ fn hint_digit_decompose_exp(
 
 fn hint_field_limbs(machine: *Machine, fp: u32, h: Payload(.field_limbs)) Failure!void {
     assert(h.len >= 1);
-    assert(h.len <= 2);
+    assert(h.len <= 3);
     const value = machine.get(try machine.cell_at(fp, h.value));
-    const limbs = [2]u64{ value.c0, value.c1 };
+    const limbs = [3]u64{ value.c0, value.c1, value.c2 };
     const base = try machine.run_at(.{ .base = fp, .offset = h.base, .len = h.len });
     for (limbs[0..h.len], 0..) |limb, j| {
-        try machine.put(base + @as(u32, @intCast(j)), .{ .c0 = limb, .c1 = 0 });
+        try machine.put(base + @as(u32, @intCast(j)), .{ .c0 = limb, .c1 = 0, .c2 = 0 });
     }
 }

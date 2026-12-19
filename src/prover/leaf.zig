@@ -22,7 +22,7 @@
 //! them, and are released before the decomposition. What the bus hands on goes into a `BusProof`
 //! the caller owns.
 //!
-//! Upstream: `crates/experimental_prover/lean_vm_core/src/leaf.rs`.
+//! Upstream: `crates/prover/lean_vm_core/src/leaf.rs`.
 
 const std = @import("std");
 const stdx = @import("../stdx.zig");
@@ -30,9 +30,9 @@ const constants = @import("../constants.zig");
 const field = @import("../field.zig");
 const primitives = @import("../primitives/primitives.zig");
 const primitives_field = @import("../primitives/field.zig");
+const multilinear = @import("../primitives/multilinear.zig");
 const lanes = @import("../primitives/lanes.zig");
 const verifier_layout = @import("../verifier/layout.zig");
-const verifier_bus = @import("../verifier/bus.zig");
 const verifier_multilinear = @import("../verifier/multilinear.zig");
 const vm_layout = @import("../vm/layout.zig");
 const Pool = @import("../parallel/pool.zig");
@@ -59,12 +59,12 @@ const tables_count = verifier_layout.tables_count;
 const columns_count = verifier_layout.columns_count;
 const bus_slots = constants.bus_slots;
 const bus_bits = constants.bus_bits;
-/// The committed columns the boundary blocks name: the memory's two limbs and its final counts,
+/// The committed columns the boundary blocks name: the memory's three limbs and its final counts,
 /// and the bytecode's final counts.
-pub const claims_max = 4;
-/// The most terms a block's leaf is a sum of: a monomial of its table each, or a coordinate of a
-/// boundary block each.
-const formula_terms_max = verifier_layout.monomials_max + bus_slots;
+pub const claims_max = 5;
+/// The most terms a block's leaf is a sum of: a flush block's terms, or a boundary block's
+/// coordinates.
+const formula_terms_max: u32 = @max(verifier_layout.block_terms_max, bus_slots);
 /// The most terms a leaf formula holds while a difference of two is formed.
 const terms_max = 2 * formula_terms_max;
 /// The longest point of the bus: its tree's depth.
@@ -175,7 +175,6 @@ pub fn prove_balance(context: *const pcs.Context, input: *const Input, target: *
     assert(trees[1].depth == mu);
     assert(trees[2].depth <= mu);
     const state = context.state;
-    state.grind(verifier_bus.bus_grinding_bits(mu));
     state.samples(&trees[0].weights);
     trees[0].beta = state.sample();
     trees[1].weights = trees[0].weights;
@@ -907,13 +906,34 @@ fn bytecode_share(
     assert(next == terms_count);
     var weights = push.weights;
     context.state.add_scalar(primitives_field.dot(&weights, &slots));
-    var point: [bus_bits]E = undefined;
-    pcs.product_sumcheck(context.state, &.{
-        .a = &weights,
-        .b = &slots,
-        .width = 1,
-        .scale = E.one,
-    }, &point);
+    var len: u32 = bus_slots;
+    for (0..bus_bits) |_| {
+        const pairs = len / 2;
+        var c0 = E.zero;
+        var c2 = E.zero;
+        for (0..pairs) |i| {
+            c0 = c0.add(weights[2 * i].multiply(slots[2 * i]));
+            const dw = weights[2 * i].add(weights[2 * i + 1]);
+            const ds = slots[2 * i].add(slots[2 * i + 1]);
+            c2 = c2.add(dw.multiply(ds));
+        }
+        context.state.add_round_poly(&.{ c0, E.zero, c2 }, false);
+        const r = context.state.sample();
+        for (0..pairs) |i| {
+            weights[i] = multilinear.interp(.{
+                .low = weights[2 * i],
+                .high = weights[2 * i + 1],
+                .at = r,
+            });
+            slots[i] = multilinear.interp(.{
+                .low = slots[2 * i],
+                .high = slots[2 * i + 1],
+                .at = r,
+            });
+        }
+        len = pairs;
+    }
+    assert(len == 1);
     context.state.add_scalar(slots[0]);
 }
 
@@ -1002,9 +1022,13 @@ test "prover: the built leaves are their definition, every block at its offset" 
     trees[2].init(&layout.count);
     for (&trees, 0..) |*tree, index| {
         for (&tree.weights) |*weight| {
-            weight.* = .{ .c0 = test_word(&state), .c1 = test_word(&state) };
+            weight.* = .{
+                .c0 = test_word(&state),
+                .c1 = test_word(&state),
+                .c2 = test_word(&state),
+            };
         }
-        tree.beta = if (index == 2) E.zero else .{ .c0 = 27, .c1 = 18 };
+        tree.beta = if (index == 2) E.zero else .{ .c0 = 27, .c1 = 18, .c2 = 9 };
     }
     trees[1].weights = trees[0].weights;
     trees[2].weights = @splat(E.zero);

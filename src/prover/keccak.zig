@@ -3,14 +3,10 @@
 //!
 //! The committed column `q_keccak` holds every step's input lanes and its state every `depth`
 //! rounds before the output, a slot per lane and a word per step; the output is not committed.
-//! The `KECCAK` table commits no lane of its own: a claim on an input lane is a claim on its slot
-//! of `q_keccak`, and the claims on the output lanes are the reduction's claim on the
-//! permutation's output. The reduction proves the rounds between, and its two claims on
-//! `q_keccak` join the one opening.
+//! The reduction proves the rounds between and leaves one ring-switched opening of `q_keccak`.
 //!
-//! Upstream: `crates/stable_prover/lean_vm_core/src/keccak.rs` (`Reduction::prove`), and
-//! `Openings::into_pcs_claims` of `crates/stable_prover/keccak_gkr/src/open.rs`. The vm's
-//! `src/vm/keccak.zig` holds the rest of `keccak.rs`.
+//! Upstream: `crates/prover/lean_vm_core/src/keccak.rs` (`Reduction::prove`), and
+//! `Opening::into_pcs_claims` of `crates/prover/keccak_gkr/src/open.rs`.
 
 const std = @import("std");
 const stdx = @import("../stdx.zig");
@@ -33,14 +29,14 @@ pub fn shape_of(reduction: vm_keccak.Reduction) keccak_gkr.Shape {
 }
 
 /// Rebuild the reduction's witness from `q_keccak`, the whole committed column, and run the
-/// reduction, into `openings`. The witness's blocks go on the arena and are released before this
+/// reduction, into `opening`. The witness's blocks go on the arena and are released before this
 /// returns. Upstream: `Reduction::prove`.
 pub fn prove(
     context: *const pcs.Context,
     reduction: vm_keccak.Reduction,
     q_keccak: []const K,
     output: *const keccak_gkr.OutputClaim,
-    openings: *keccak_gkr.Openings,
+    opening: *keccak_gkr.Opening,
 ) void {
     const shape = shape_of(reduction);
     assert(q_keccak.len == @as(u64, 1) << @intCast(shape.stack_log()));
@@ -59,7 +55,7 @@ pub fn prove(
     keccak_gkr.prove(&witness, context.pool, arena, context.state, .{
         .committed = q_keccak,
         .output = output,
-    }, openings);
+    }, opening);
 }
 
 /// The bytes `prove` pushes on the arena: the witness's blocks, then the more of what rebuilding
@@ -75,39 +71,27 @@ pub fn arena_bytes(reduction: vm_keccak.Reduction, worker_count: u32) u64 {
     return result;
 }
 
-/// The openings as claims on the committed states, placed at `offset` of the stack: the inputs'
-/// ring-switched, the outputs' a point claim to add to the batch. `points` holds the ring's one
-/// point, and lives as long as the claims. Upstream: `Openings::into_pcs_claims`.
+/// The opening as a ring-switched claim on `q_keccak`, placed at `offset` of the stack. `points`
+/// holds the ring's one point and lives as long as the claim. Upstream: `Opening::into_pcs_claims`.
 pub fn into_pcs_claims(
-    openings: *const keccak_gkr.Openings,
+    opening: *const keccak_gkr.Opening,
     offset: u64,
     points: *[1][]const E,
-) struct { ring: pcs.RingSwitchOpen, outputs: ?pcs.StackClaim } {
-    points[0] = openings.inputs();
+) pcs.RingSwitchOpen {
+    points[0] = opening.point_slice();
     const ring: pcs.RingSwitchOpen = .{ .offset = offset, .points = points };
-    const outputs: ?pcs.StackClaim = if (openings.outputs()) |low_point|
-        .{ .offset = offset, .low_point = low_point }
-    else
-        null;
     assert(ring.points.len == 1);
     assert(offset % (@as(u64, 1) << @intCast(points[0].len)) == 0);
-    return .{ .ring = ring, .outputs = outputs };
+    return ring;
 }
 
-test "prover: the openings become the ring claim and a point claim at q_keccak's offset" {
-    var openings: keccak_gkr.Openings = undefined;
-    openings.inputs_count = 15;
-    openings.outputs_count = 15;
-    for (&openings.inputs_point, &openings.outputs_point, 0..) |*input, *output, i| {
-        input.* = .{ .c0 = i, .c1 = 0 };
-        output.* = .{ .c0 = 0, .c1 = i };
-    }
+test "prover: the opening becomes the ring claim at q_keccak's offset" {
+    var opening: keccak_gkr.Opening = undefined;
+    opening.point_count = 15;
+    for (&opening.point, 0..) |*coord, i| coord.* = .{ .c0 = i, .c1 = 0, .c2 = 0 };
     var points: [1][]const E = undefined;
-    const claims = into_pcs_claims(&openings, 1 << 15, &points);
-    try std.testing.expectEqual(1 << 15, claims.ring.offset);
-    try std.testing.expectEqual(15, claims.ring.qkeccak_vars());
-    try std.testing.expectEqual(1 << 15, claims.outputs.?.offset);
-    try std.testing.expect(claims.outputs.?.low_point[3].equal(.{ .c0 = 0, .c1 = 3 }));
-    openings.outputs_count = 0;
-    try std.testing.expectEqual(null, into_pcs_claims(&openings, 0, &points).outputs);
+    const ring = into_pcs_claims(&opening, 1 << 15, &points);
+    try std.testing.expectEqual(1 << 15, ring.offset);
+    try std.testing.expectEqual(15, ring.qkeccak_vars());
+    try std.testing.expect(ring.points[0][3].equal(.{ .c0 = 3, .c1 = 0, .c2 = 0 }));
 }

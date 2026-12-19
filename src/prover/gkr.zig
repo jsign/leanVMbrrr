@@ -20,14 +20,13 @@
 //! and goes when it is done. A fold writes into a buffer of half the rows and back, so no two
 //! workers write where another reads.
 //!
-//! Upstream: `crates/experimental_prover/lean_vm_core/src/gkr.rs`, its scalar kernels: the
+//! Upstream: `crates/prover/lean_vm_core/src/gkr.rs`, its scalar kernels: the
 //! `vertical` ones need VPCLMULQDQ.
 
 const std = @import("std");
 const stdx = @import("../stdx.zig");
 const constants = @import("../constants.zig");
 const field = @import("../field.zig");
-const sponge = @import("../sponge.zig");
 const multilinear = @import("../primitives/multilinear.zig");
 const verifier_bus = @import("../verifier/bus.zig");
 const vm_layout = @import("../vm/layout.zig");
@@ -42,7 +41,6 @@ const assert = stdx.assert;
 const E = field.E;
 const Element = kernel.Element;
 const Unreduced = kernel.Unreduced;
-const grinding_bits = sponge.grinding_bits;
 
 pub const trees_count = constants.bus_trees_count;
 /// The deepest leaf cube of a side.
@@ -60,25 +58,9 @@ const message_task_pairs = 256;
 /// Rows per task of `next_level`. Upstream: `ROWS`.
 const level_task_rows = 1 << 9;
 
-/// The grind of a sumcheck round: its polynomial is `eq` times a product of four lines, degree
-/// five. In the last layer the challenge is also a coordinate of `zeta`, which the table
-/// sumcheck's zerocheck reads, one more: six, as many bits. Upstream: `ROUND_GRIND`.
-pub const round_grind = grinding_bits(4 + 1);
-
 comptime {
-    assert(grinding_bits(4 + 1 + 1) == round_grind);
     assert(trees_count == 3);
     assert(fold_task_pairs % 2 == 0);
-}
-
-/// The grind before a layer's `(u_0, u_1)`, or the binary layer's `u_0`, its `step`
-/// coordinates: the children's multilinear has degree `step` in them. The last layer's are
-/// `zeta`'s first coordinates, which the zerocheck also reads, `step` more. Upstream: `y_grind`.
-pub fn y_grind(step: u32, last: bool) u32 {
-    assert(step == 1 or step == 2);
-    const result = grinding_bits(@as(u128, step) << @intFromBool(last));
-    assert(result <= 2);
-    return result;
 }
 
 pub const Range = struct { start: u64, end: u64 };
@@ -231,7 +213,7 @@ pub fn prove_products(
     var values = roots(context.state, &levels[top], mu);
     var point_count: u32 = 0;
     if (mu % 2 == 1) {
-        binary_layer(context.state, &levels[top], mu == 1);
+        binary_layer(context.state, &levels[top]);
         point[0] = context.state.sample();
         for (&values, levels[top]) |*value, level| {
             const high = if (level.count > 1) level.values[1] else E.one;
@@ -276,8 +258,7 @@ fn roots(state: *ProverState, tops: *const [trees_count]Level, mu: u32) [trees_c
 /// The root-most layer of an odd-depth tree, binary, its two children the top level, with no
 /// sumcheck rounds. Its `lambda` is drawn as every layer's, though it batches nothing. The caller
 /// samples `u_0`.
-fn binary_layer(state: *ProverState, tops: *const [trees_count]Level, last: bool) void {
-    state.grind(grinding_bits(trees_count - 1));
+fn binary_layer(state: *ProverState, tops: *const [trees_count]Level) void {
     _ = state.sample();
     for (tops) |level| {
         assert(level.count >= 1);
@@ -285,7 +266,6 @@ fn binary_layer(state: *ProverState, tops: *const [trees_count]Level, last: bool
         const high = if (level.count > 1) level.values[1] else E.one;
         state.add_scalars(&.{ level.values[0], high });
     }
-    state.grind(y_grind(1, last));
 }
 
 /// The level two above `below`: each row's product, an incomplete last row padded with the
@@ -366,7 +346,7 @@ inline fn pair_lines(values: []const E, rows: u64, p: u64) [2][4]Element {
     inline for (&low, &slope, 0..) |*g, *s, c| {
         g.* = kernel.load(&lower[c]);
         const upper = if (2 * p + 1 < rows) kernel.load(&values[@intCast(8 * p + 4 + c)]) else one;
-        s.* = g.* ^ upper;
+        s.* = g.*.add(upper);
     }
     return .{ low, slope };
 }
@@ -404,7 +384,6 @@ fn layer(context: *const pcs.Context, input: LayerInput, values: *[trees_count]E
         };
         assert(tree.rows <= @as(u64, 1) << @intCast(rounds));
     }
-    state.grind(grinding_bits(trees_count - 1));
     const lambda = state.sample();
     var chi: [depth_max]E = undefined;
     sumcheck(context, &trees, .{
@@ -418,8 +397,6 @@ fn layer(context: *const pcs.Context, input: LayerInput, values: *[trees_count]E
         four.* = tree.values[0..4].*;
         state.add_scalars(four);
     }
-    const last = rounds + 2 == input.point.len;
-    state.grind(y_grind(2, last));
     const u_0 = state.sample();
     const u_1 = state.sample();
     for (values, &children) |*value, four| {
@@ -491,9 +468,8 @@ fn round_send(state: *ProverState, messages: *const [trees_count]Message, lambda
     }
     coefficients[0] = field.sum(&coefficients);
     state.add_scalars(&coefficients);
-    state.grind(round_grind);
     assert(coefficients.len == 4);
-    assert(round_grind <= sponge.security_bits);
+    assert(state.stream_len >= 4 * @sizeOf(E));
     return state.sample();
 }
 
@@ -537,7 +513,7 @@ inline fn split_sum(
     const mask = (@as(u64, 1) << @intCast(weights.low_bits)) - 1;
     assert(range.start < range.end);
     assert(weights.low.len == mask + 1);
-    var total: [4]Element = @splat(@splat(0));
+    var total: [4]Element = @splat(E.zero);
     var start = range.start;
     // A piece spans at most as many blocks as there are pairs.
     while (start < range.end) {
@@ -557,7 +533,7 @@ inline fn split_sum(
             .{ high, high, high, high },
             .{ reduced_low[0], reduced_low[1], reduced_high[0], reduced_high[1] },
         );
-        inline for (&total, scaled) |*sum, value| sum.* ^= value;
+        inline for (&total, scaled) |*sum, value| sum.* = sum.*.add(value);
         start = end;
     }
     var result: Message = undefined;
@@ -577,15 +553,15 @@ inline fn quartic_summand(lines: [2][4]Element, weight: Element) [4]Unreduced {
     const right0 = first[2];
     const right2 = first[3];
     const second = kernel.multiply4(
-        .{ a0, d0, a0 ^ d0, g[2] ^ s[2] },
-        .{ g[1], s[1], g[1] ^ s[1], g[3] ^ s[3] },
+        .{ a0, d0, a0.add(d0), g[2].add(s[2]) },
+        .{ g[1], s[1], g[1].add(s[1]), g[3].add(s[3]) },
     );
     const left0 = second[0];
     const left2 = second[1];
     const left_at_one = second[2];
     const right_at_one = second[3];
-    const left1 = left_at_one ^ left0 ^ left2;
-    const right1 = right_at_one ^ right0 ^ right2;
+    const left1 = left_at_one.add(left0).add(left2);
+    const right1 = right_at_one.add(right0).add(right2);
     const products = kernel.multiply_unreduced4(
         .{ left0, left2, left1, left_at_one },
         .{ right0, right2, right1, right_at_one },
@@ -594,8 +570,8 @@ inline fn quartic_summand(lines: [2][4]Element, weight: Element) [4]Unreduced {
     const c4 = products[1];
     const middle = products[2];
     const at_one = products[3];
-    const cross_even = kernel.product_unreduced(left0 ^ left2, right0 ^ right2);
-    const cross_high = kernel.product_unreduced(left1 ^ left2, right1 ^ right2);
+    const cross_even = kernel.product_unreduced(left0.add(left2), right0.add(right2));
+    const cross_high = kernel.product_unreduced(left1.add(left2), right1.add(right2));
     const add = kernel.add_unreduced;
     return .{
         add(c0, at_one),
@@ -618,7 +594,7 @@ fn pass(pool: *Pool, trees: *[trees_count]LayerTree, options: PassOptions) [tree
     var job: PassJob = .{
         .trees = trees,
         .weights = options.weights,
-        .r = if (options.fold) |r| kernel.from(r) else @splat(0),
+        .r = if (options.fold) |r| kernel.from(r) else E.zero,
         .fold = options.fold != null,
         .task_pairs = if (options.fold != null) fold_task_pairs else message_task_pairs,
         .tasks_first = undefined,
@@ -783,10 +759,10 @@ fn fold_rows(values: []const E, rows: u64, range: Range, r: Element, target: []E
                 kernel.load(&values[@intCast(8 * row + 4 + c)])
             else
                 kernel.one;
-            s.* = l.* ^ high;
+            s.* = l.*.add(high);
         }
         const products = kernel.multiply4(sum, .{ r, r, r, r });
-        inline for (0..4) |c| kernel.store(&target[4 * i + c], low[c] ^ products[c]);
+        inline for (0..4) |c| kernel.store(&target[4 * i + c], low[c].add(products[c]));
     }
 }
 
@@ -857,7 +833,7 @@ test "prover: the radix-four claims are the leaves' values, a short prefix as th
     try arena.init(.{ .bytes = 1 << 25 });
     defer arena.deinit();
     const gpa = std.testing.allocator;
-    const streams = [2][]E{ try gpa.alloc(E, 1 << 12), try gpa.alloc(E, 1 << 12) };
+    const streams = [2][]u8{ try gpa.alloc(u8, 1 << 17), try gpa.alloc(u8, 1 << 17) };
     defer for (streams) |stream| gpa.free(stream);
     for (0..13) |mu_index| {
         const mu: u32 = @intCast(mu_index);
@@ -866,7 +842,7 @@ test "prover: the radix-four claims are the leaves' values, a short prefix as th
     }
 }
 
-fn test_depth(pool: *Pool, arena: *Arena, mu: u32, streams: [2][]E) !void {
+fn test_depth(pool: *Pool, arena: *Arena, mu: u32, streams: [2][]u8) !void {
     assert(mu <= 12);
     assert(streams[0].len == streams[1].len);
     const full = @as(u64, 1) << @intCast(mu);
@@ -878,7 +854,9 @@ fn test_depth(pool: *Pool, arena: *Arena, mu: u32, streams: [2][]E) !void {
         tree.* = arena.push(E, count);
         copy.* = arena.push(E, full);
         @memset(copy.*, E.one);
-        for (tree.*, 0..) |*leaf, row| leaf.* = .{ .c0 = 1 + row + t * 100_003, .c1 = row + t };
+        for (tree.*, 0..) |*leaf, row| {
+            leaf.* = .{ .c0 = 1 + row + t * 100_003, .c1 = row + t, .c2 = row * 7 + t };
+        }
         // A stretch of identity leaves inside the tree, marked as a table's padding rows are.
         if (count >= 64) {
             const run: Range = .{ .start = count / 4 + 3 * t, .end = count / 2 + 5 };
@@ -915,8 +893,9 @@ fn test_depth(pool: *Pool, arena: *Arena, mu: u32, streams: [2][]E) !void {
             const want = test_mle(arena, tree, point.*);
             try std.testing.expect(want.equal(value));
         }
-        try std.testing.expect(state.stream_slice()[0].equal(test_product(dense[0])));
-        try std.testing.expect(state.stream_slice()[1].equal(test_product(dense[2])));
+        const bytes = state.stream_bytes();
+        try std.testing.expect(E.from_bytes(bytes[0..24]).equal(test_product(dense[0])));
+        try std.testing.expect(E.from_bytes(bytes[24..48]).equal(test_product(dense[2])));
     }
     for (points[0], points[1]) |a, b| try std.testing.expect(a.equal(b));
 }
@@ -958,11 +937,13 @@ test "prover: a quartic round message is the round polynomial, evaluated directl
     defer arena.deinit();
     for ([_]u64{ 2, 4, 8, 16, 1 << 13 }) |width| {
         const below = arena.push(E, 4 * width);
-        for (below, 0..) |*value, i| value.* = .{ .c0 = 17 * i + width + 1, .c1 = i * i + 3 };
+        for (below, 0..) |*value, i| {
+            value.* = .{ .c0 = 17 * i + width + 1, .c1 = i * i + 3, .c2 = 5 * i + 7 };
+        }
         const variables = std.math.log2_int(u64, width) - 1;
         const point = arena.push(E, variables);
         for (point, 0..) |*coordinate, i| {
-            coordinate.* = .{ .c0 = 31 * i + 6, .c1 = 961 * i * i + 3 };
+            coordinate.* = .{ .c0 = 31 * i + 6, .c1 = 961 * i * i + 3, .c2 = 13 * i + 1 };
         }
         const equality = arena.push(E, width / 2);
         multilinear.eq_table_serial(point, equality);
@@ -977,7 +958,7 @@ test "prover: a quartic round message is the round polynomial, evaluated directl
         const linear = message[0].add(message[1]).add(message[2]).add(message[3]);
         const constant = test_direct(below, equality, E.zero);
         const coefficients = [5]E{ constant, linear, message[1], message[2], message[3] };
-        const y: E = .{ .c0 = 0, .c1 = 1 };
+        const y: E = .{ .c0 = 0, .c1 = 1, .c2 = 0 };
         for ([_]E{ E.zero, E.one, y, y.multiply(y), y.add(E.one) }) |x| {
             const want = test_direct(below, equality, x);
             try std.testing.expect(multilinear.poly_eval(&coefficients, x).equal(want));
@@ -1006,7 +987,7 @@ fn test_direct(rows: []const E, eq_table: []const E, x: E) E {
 
 test "prover: products_into is the product of each four" {
     var values: [4 * 7]E = undefined;
-    for (&values, 0..) |*value, i| value.* = .{ .c0 = 3 * i + 1, .c1 = i * i };
+    for (&values, 0..) |*value, i| value.* = .{ .c0 = 3 * i + 1, .c1 = i * i, .c2 = i + 5 };
     var out: [7]E = undefined;
     products_into(&values, &out);
     for (out, 0..) |product, row| {

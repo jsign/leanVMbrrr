@@ -142,7 +142,9 @@ test "prover: combine_rows and dot_rows are the naive sums, at every worker coun
     var rows: [count * width]u64 = undefined;
     for (&rows) |*word| word.* = test_word(&state);
     var weights: [count]E = undefined;
-    for (&weights) |*weight| weight.* = .{ .c0 = test_word(&state), .c1 = test_word(&state) };
+    for (&weights) |*weight| {
+        weight.* = .{ .c0 = test_word(&state), .c1 = test_word(&state), .c2 = test_word(&state) };
+    }
     var combined_want: [width]E = @splat(E.zero);
     var dots_want: [width]E = @splat(E.zero);
     for (0..count) |r| {

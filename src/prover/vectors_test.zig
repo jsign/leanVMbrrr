@@ -52,7 +52,7 @@ pub const Harness = struct {
     gpow: vm.GPow,
     stacked: []u64,
     bytecode_storage: []align(8) u8,
-    stream: []E,
+    stream: []u8,
     openings: *pcs.Openings,
     verifier_buffer: []align(@alignOf(verifier.Memory)) u8,
     verifier_memory: *verifier.Memory,
@@ -93,7 +93,7 @@ pub const Harness = struct {
         const words = isa.Program.stacked_words(prog_max);
         harness.stacked = try arena.alloc(u64, words);
         harness.bytecode_storage = try arena.alignedAlloc(u8, .@"8", Bytecode.storage_size(words));
-        harness.stream = try arena.alloc(E, verifier.stream_scalars_max);
+        harness.stream = try arena.alloc(u8, verifier.stream_bytes_max);
         harness.openings = try arena.create(pcs.Openings);
         const verifier_limits: verifier.Limits = .{ .bytecode_log_max = limits.bytecode_log };
         const memory_bytes = verifier.Memory.size(verifier_limits);
@@ -101,7 +101,7 @@ pub const Harness = struct {
         harness.verifier_memory = verifier.Memory.init(harness.verifier_buffer, verifier_limits);
         harness.encoded = try arena.alloc(u8, 1 << 22);
         assert(harness.storage.cells.len == @as(u64, 1) << @intCast(limits.cells_log));
-        assert(harness.stream.len == verifier.stream_scalars_max);
+        assert(harness.stream.len == verifier.stream_bytes_max);
         return harness;
     }
 
@@ -184,10 +184,10 @@ pub const Harness = struct {
         target.witness = try isa.dump.load_streams(&harness.streams_storage, stream_bytes);
         const public_input = try harness.read("{s}/public_input.bin", .{directory});
         defer gpa.free(public_input);
-        try std.testing.expectEqual(32, public_input.len);
+        try std.testing.expectEqual(48, public_input.len);
         target.public_input = .{
-            E.from_bytes(public_input[0..16]),
-            E.from_bytes(public_input[16..32]),
+            E.from_bytes(public_input[0..24]),
+            E.from_bytes(public_input[24..48]),
         };
         try target.program.init(.{
             .compiled = &target.compiled,
@@ -285,11 +285,10 @@ fn report_proof_diff(
     assert(expected.len > 0);
     assert(bytes.len > 0);
     if (std.mem.findDiff(u8, expected, bytes)) |offset| {
-        const scalars = proved.state.stream_count;
-        const scalar = offset / @sizeOf(E);
-        if (scalar < scalars) {
-            std.debug.print("prover: {s}/{s}: the stream differs at scalar {d} of {d}\n", .{
-                case.set, case.name, scalar, scalars,
+        const stream_len = proved.state.stream_len;
+        if (offset < stream_len) {
+            std.debug.print("prover: {s}/{s}: the stream differs at byte {d} of {d}\n", .{
+                case.set, case.name, offset, stream_len,
             });
         } else {
             std.debug.print("prover: {s}/{s}: Merkle bytes differ at {d} of {d}\n", .{
@@ -424,8 +423,8 @@ fn debug_case(case: *const Case) bool {
 
 /// The programs of upstream's `cpu/mod.rs` tests that prove: `vectors/generated/prove/runs`.
 const runs = [_][]const u8{
-    "keccak-writes-only-requested-cells",
-    "keccak-permutes-in-both-layouts",
+    "keccak-rows-hash-through-memory",
+    "value-and-placed-rows",
     "halts-in-the-final-state",
 };
 
@@ -536,12 +535,12 @@ test "prover: the stages hand on upstream's points, claims and opening claims" {
         try expect_bus(&cursor, &inspection.bus);
         try expect_tables(&cursor, &inspection.tables);
         try expect_points(&cursor, inspection.keccak_instance[0..inspection.keccak_instance_count]);
-        for (inspection.keccak_lanes) |lane| try std.testing.expect(cursor.element().equal(lane));
+        try std.testing.expect(cursor.element().equal(inspection.keccak_value));
         try std.testing.expectEqual(cursor.word32(), inspection.stack_claims_count);
         for (inspection.stack_claims[0..inspection.stack_claims_count]) |*claim| {
             try expect_claim(&cursor, claim);
         }
-        try expect_claim(&cursor, &inspection.ring);
+        try expect_ring(&cursor, &inspection.ring);
         try std.testing.expect(cursor.done());
     }
 }
@@ -573,6 +572,15 @@ fn expect_claim(cursor: *Cursor, claim: *const prove_file.Inspection.Claim) !voi
     assert(claim.point_count <= claim.point.len);
     try std.testing.expectEqual(cursor.word64(), claim.offset);
     try expect_points(cursor, claim.point_slice());
+    try std.testing.expect(cursor.element().equal(claim.value));
+}
+
+fn expect_ring(cursor: *Cursor, ring: *const prove_file.Inspection.RingClaim) !void {
+    assert(ring.point_count > 0);
+    assert(ring.point_count <= ring.point.len);
+    try std.testing.expectEqual(cursor.word64(), ring.offset);
+    try expect_points(cursor, ring.point_slice());
+    for (ring.slices) |slice| try std.testing.expect(cursor.element().equal(slice));
 }
 
 /// A count, then that many elements.
@@ -611,10 +619,10 @@ const Cursor = struct {
     }
 
     fn element(cursor: *Cursor) E {
-        assert(cursor.at + 16 <= cursor.bytes.len);
-        const bytes = cursor.take(16);
-        assert(bytes.len == 16);
-        return E.from_bytes(bytes[0..16]);
+        assert(cursor.at + @sizeOf(E) <= cursor.bytes.len);
+        const bytes = cursor.take(@sizeOf(E));
+        assert(bytes.len == @sizeOf(E));
+        return E.from_bytes(bytes[0..@sizeOf(E)]);
     }
 
     fn done(cursor: *const Cursor) bool {

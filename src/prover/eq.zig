@@ -9,6 +9,7 @@ const field = @import("../field.zig");
 const primitives_field = @import("../primitives/field.zig");
 const multilinear = @import("../primitives/multilinear.zig");
 const lanes = @import("../primitives/lanes.zig");
+const verifier_layout = @import("../verifier/layout.zig");
 const Pool = @import("../parallel/pool.zig");
 const Arena = @import("../memory/arena.zig");
 const assert = stdx.assert;
@@ -95,7 +96,7 @@ pub fn eq_table_bytes(variables: u32) u64 {
 pub const Term = struct { a: []const K, b: ?[]const K = null };
 
 /// The most terms one `eq_sums` takes: a table's columns.
-pub const terms_max = 128;
+pub const terms_max = @max(128, verifier_layout.table_width_max);
 
 /// `sum_z eq(point, z) * a(z) * b(z)` for every term, in one pass over the rows, into `target`.
 /// A task is a row of the high table: its terms are summed against the low one and scaled once.
@@ -229,7 +230,7 @@ fn test_word(state: *u64) u64 {
 }
 
 fn test_element(state: *u64) E {
-    const result: E = .{ .c0 = test_word(state), .c1 = test_word(state) };
+    const result: E = .{ .c0 = test_word(state), .c1 = test_word(state), .c2 = test_word(state) };
     assert(result.c0 != 0);
     assert(result.c1 != 0);
     return result;

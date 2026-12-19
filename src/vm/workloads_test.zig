@@ -95,10 +95,10 @@ fn expect_run(run: []const u8, proof: []const u8, execution: *const vm.Execution
 
     // The proof starts with `log_mem`, the six row counts and the rate, each one scalar.
     const announced = 2 + rows.len;
-    try std.testing.expect(proof.len >= 16 * announced);
+    try std.testing.expect(proof.len >= 24 * announced);
     const scalar = struct {
         fn at(bytes: []const u8, index: u64) u64 {
-            return std.mem.readInt(u64, bytes[@intCast(16 * index)..][0..8], .little);
+            return std.mem.readInt(u64, bytes[@intCast(24 * index)..][0..8], .little);
         }
     };
     const log_mem = stdx.log2_exact(execution.mem.len()).?;
@@ -122,7 +122,7 @@ fn run_workload(gpa: std.mem.Allocator, storage: *Storage, name: []const u8) !u6
     const witness = try isa.dump.load_streams(&storage.streams, stream_bytes);
     const public_input = try read(gpa, "generated/workloads/{s}/public_input.bin", .{name});
     defer gpa.free(public_input);
-    try std.testing.expectEqual(32, public_input.len);
+    try std.testing.expectEqual(48, public_input.len);
 
     var execution: vm.Execution = undefined;
     const io = std.testing.io;
@@ -130,7 +130,7 @@ fn run_workload(gpa: std.mem.Allocator, storage: *Storage, name: []const u8) !u6
     try vm.execute(&execution, &.{
         .program = &compiled,
         .witness = witness,
-        .public_input = .{ E.from_bytes(public_input[0..16]), E.from_bytes(public_input[16..32]) },
+        .public_input = .{ E.from_bytes(public_input[0..24]), E.from_bytes(public_input[24..48]) },
         .storage = &storage.machine,
         .gpow = &storage.gpow,
     });
