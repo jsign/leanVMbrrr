@@ -1,11 +1,11 @@
 //! The formats every exporter of compiled programs writes: `program.bin`, `streams.bin` and
 //! `public_input.bin`, which `src/bin/vm.rs`'s header documents, and the little-endian writers
-//! behind them. `vm` and `workloads` include this file as a module.
+//! behind them. `vm`, `prove` and `workloads` include this file as a module.
 
 #![allow(dead_code)]
 
-use isa::{BitsDest, CompiledProgram, DerefMode, Op, OutCells, RHint};
-use stable_primitives::field::F128;
+use isa::{BitsDest, CompiledProgram, DerefMode, Op, RHint};
+use primitives::field::F192;
 
 pub fn put_u32(out: &mut Vec<u8>, value: u32) {
     out.extend(value.to_le_bytes());
@@ -15,9 +15,10 @@ pub fn put_u64(out: &mut Vec<u8>, value: u64) {
     out.extend(value.to_le_bytes());
 }
 
-pub fn put_e(out: &mut Vec<u8>, value: F128) {
+pub fn put_e(out: &mut Vec<u8>, value: F192) {
     put_u64(out, value.c0);
     put_u64(out, value.c1);
+    put_u64(out, value.c2);
 }
 
 pub fn put_string(out: &mut Vec<u8>, text: &str) {
@@ -35,7 +36,6 @@ pub fn intern(names: &mut Vec<String>, name: &str) -> u32 {
 
 pub fn op_record(op: &Op) -> [u32; 12] {
     let mut r = [0u32; 12];
-    let flag = u32::from;
     let words: Vec<u32> = match *op {
         Op::Xor { a, b, c } => vec![0, a, b, c],
         Op::Mul { a, b, c } => vec![1, a, b, c],
@@ -43,7 +43,8 @@ pub fn op_record(op: &Op) -> [u32; 12] {
             let half = |w: u64| [w as u32, (w >> 32) as u32];
             let [c0l, c0h] = half(k.c0);
             let [c1l, c1h] = half(k.c1);
-            vec![2, o, c0l, c0h, c1l, c1h]
+            let [c2l, c2h] = half(k.c2);
+            vec![2, o, c0l, c0h, c1l, c1h, c2l, c2h]
         }
         Op::Deref { o1, o2, o3, mode } => {
             let mode = match mode {
@@ -60,16 +61,11 @@ pub fn op_record(op: &Op) -> [u32; 12] {
             b8,
             cap,
             out,
-            in_odd,
-            out_odd,
-            out_cells,
+            x,
+            flags,
         } => {
-            let cells = match out_cells {
-                OutCells::One => 0,
-                OutCells::Two => 1,
-                OutCells::All => 2,
-            };
-            vec![5, m[0], m[1], m[2], m[3], tail, b8, cap, out, flag(in_odd), flag(out_odd), cells]
+            let word = u32::try_from(flags.word().expect("valid KECCAK flags")).unwrap();
+            vec![5, m[0], m[1], m[2], m[3], tail, b8, cap, out, x[0], x[1], word]
         }
     };
     r[..words.len()].copy_from_slice(&words);
@@ -192,7 +188,7 @@ pub fn program_bytes(program: &CompiledProgram) -> Vec<u8> {
     out
 }
 
-pub fn streams_bytes(witness: &[(String, Vec<Vec<F128>>)]) -> Vec<u8> {
+pub fn streams_bytes(witness: &[(String, Vec<Vec<F192>>)]) -> Vec<u8> {
     let mut out = Vec::new();
     put_u32(&mut out, u32::try_from(witness.len()).unwrap());
     for (name, entries) in witness {
@@ -206,9 +202,8 @@ pub fn streams_bytes(witness: &[(String, Vec<Vec<F128>>)]) -> Vec<u8> {
     out
 }
 
-pub fn public_input_bytes(public_input: &[F128; 2]) -> Vec<u8> {
+pub fn public_input_bytes(public_input: &[F192; 2]) -> Vec<u8> {
     let mut out = Vec::new();
     public_input.iter().for_each(|&v| put_e(&mut out, v));
     out
 }
-

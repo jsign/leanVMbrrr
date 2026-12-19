@@ -1,0 +1,1 @@
+line 7: keccak_row val=1 reads message cell 3 as value bytes, so it must hold zero: a literal 0 or a frame cell a literal 0 was stored into

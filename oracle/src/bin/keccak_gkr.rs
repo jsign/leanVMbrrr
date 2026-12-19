@@ -1,50 +1,49 @@
-//! Upstream's Keccak GKR reduction (`stable_keccak_gkr`), on batches of random, all-zero and
+//! Upstream's Keccak GKR reduction (`keccak_gkr`), on batches of random, all-zero and
 //! partly filled inputs, and whole batch proofs that `verifier::verify_keccak_batch` accepts.
 //!
 //!     cargo run --release --bin keccak_gkr -- <output directory>
 //!
-//! Every number is a little-endian `u64` word. An `E` is two words, `c0` then `c1`, and a `K` one.
+//! Every number is little-endian `u64` words. An `E` is three words, `c0`, `c1`, then `c2`, and a
+//! `K` one.
 //!
 //! `reduction_d<depth>_n<instances>.bin`, one file per case (`_zero` when every input is the
 //! all-zero state), a run of `Witness::prove` on a transcript that binds the output claim alone:
 //!
 //! - `instances`, `depth`, `n_log`, `stack_log`;
 //! - the transcript's seed: the IV, `keccak256(b"keccak-gkr-vectors")`, as four words, then the
-//!   public input, four words: `n_log`, `depth`, `log_inv_rate = 1` and zero (what
-//!   `batch_bench::batch_transcript` binds);
+//!   public input, four words: `n_log`, `depth`, `log_inv_rate = 1` and zero;
 //! - the inputs, `instances` states of 25 words, instance after instance;
 //! - the committed block, `2^stack_log` words of `K`: slot `s` of instance `i` at `s * n + i`. The
-//!   first `slots * n` are what `Witness::generate` writes, the rest random words that ride the
-//!   spare slots, which the openings fold;
-//! - the output claim: the instance point, `n_log` `E`, and the 25 output lanes there, `E` each.
-//!   Before the reduction the transcript grinds `grinding_bits(n_log)`, samples the point, and
-//!   binds the lanes (`batch_bench::output_claim`);
-//! - the stream the transcript holds after the reduction, from its first scalar: its count, then
-//!   the scalars;
-//! - the openings: whether a committed output is opened (0 or 1), its point's count and
-//!   coordinates, then the inputs' point's count and coordinates. Their values are the stream's:
-//!   the scalar the output opening sends, and its last 64.
+//!   first `slots * n` are what `Witness::write_committed` writes, the rest random words that ride
+//!   the spare slots, which the openings fold;
+//! - the output claim: the instance point (`n_log` `E`), the lane point (`LANE_BITS` = 5 `E`),
+//!   the block weights count (`u64`) and weights (`E` each), and the claimed output `value` (`E`).
+//!   Before the reduction the transcript samples `instance` and `lanes` and binds `output.value`;
+//! - the stream the transcript holds after the reduction, from its first scalar: its count (`u64`),
+//!   then the scalars (`E` each);
+//! - the opening: its point's count (`u64`), coordinates (`E` each), and its 64 slice values (`E`
+//!   each).
 //!
 //! `batch_d<depth>_n<instances>.bin`, a whole proof of a batch proved alone, as
-//! `batch_bench::run` makes it at `log_inv_rate = 1` (commitment, output claim, reduction, ring
-//! switch and opening), which `verifier::verify_keccak_batch` accepts:
+//! `benches/hash_batch.rs` makes it at `log_inv_rate = 1` (commitment, OOD sample, output claim,
+//! reduction, ring switch and opening), which `verifier::verify_keccak_batch` accepts:
 //!
 //! - `instances`, `depth`, `n_log`, `stack_log`, `log_inv_rate`;
 //! - the IV, `keccak256(b"keccak-gkr-batch-vectors")`, four words;
 //! - the inputs and the committed block, as above;
-//! - the proof as `Proof::to_bytes` writes it: its byte count, then the bytes, zero-padded to
-//!   whole words. Its stream starts with the root's two scalars, the OOD sample's nonce and
-//!   value, the instance's nonce and the 25 output lanes, then the reduction's scalars.
+//! - the proof bytes: its byte count (`u64`), then the bytes, zero-padded to whole words.
 
 use std::fs;
 use std::path::Path;
 
-use fiat_shamir_prover::grinding_bits;
-use stable_keccak_gkr::{Openings, OutputClaim, Shape, Witness};
-use stable_primitives::field::{F64, F128, F128Unreduced};
-use stable_primitives::hash::STATE_LANES;
-use stable_primitives::multilinear::eq_table;
-use stable_primitives::transcript::ProverState;
+use fiat_shamir_prover::ProverState;
+use keccak_gkr::{OutputClaim, Shape, Witness};
+use pcs::ood::ood_sample;
+use pcs::stack_open::open_batch_mixed_whir_stacked;
+use pcs::whir::commit as whir_commit;
+use primitives::field::{F64, F192};
+use primitives::hash::STATE_LANES;
+use verifier::keccak::LANE_BITS;
 
 const REDUCTION_LABEL: &[u8] = b"keccak-gkr-vectors";
 const BATCH_LABEL: &[u8] = b"keccak-gkr-batch-vectors";
@@ -60,9 +59,12 @@ impl SplitMix64 {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     }
+
+    fn element(&mut self) -> F192 {
+        F192::new(self.next(), self.next(), self.next())
+    }
 }
 
-/// How a case's inputs are drawn.
 #[derive(Clone, Copy)]
 enum Inputs {
     Random,
@@ -82,73 +84,31 @@ impl Out {
         }
     }
 
-    fn elements(&mut self, values: &[F128]) {
+    fn elements(&mut self, values: &[F192]) {
         for value in values {
             self.words(&value.to_limbs());
         }
     }
 
     fn stream(&mut self, bytes: &[u8]) {
-        assert_eq!(bytes.len() % 16, 0);
+        assert_eq!(bytes.len() % 24, 0);
         self.0.extend(bytes);
     }
 }
 
-/// Copied from `crates/stable_prover/keccak_gkr/src/batch_bench.rs`, lines 104 to 108
-/// (`batch_transcript`), which is `pub(crate)`.
 fn batch_transcript(label: &[u8], shape: Shape, log_inv_rate: usize) -> ProverState {
-    let iv = verifier::Digest(stable_primitives::hash::hash(label)).words();
+    let iv = verifier::Digest(primitives::hash::hash(label)).words();
     let statement = [shape.n_log(), shape.depth(), log_inv_rate, 0].map(|w| w as u64);
     ProverState::new(iv, statement)
 }
 
-/// Copied from `crates/stable_prover/keccak_gkr/src/batch_bench.rs`, lines 112 to 141
-/// (`output_claim`), which is `pub(crate)`.
-fn output_claim(ps: &mut ProverState, shape: Shape, inputs: &[[u64; STATE_LANES]]) -> OutputClaim {
-    ps.grind(grinding_bits(shape.n_log() as u128));
-    let instance = ps.sample_vec(shape.n_log());
-    let permute = |mut state: [u64; STATE_LANES]| {
-        stable_primitives::hash::keccak_f(&mut state);
-        state
-    };
-    let padding = permute([0; STATE_LANES]);
-    let eq = eq_table(&instance);
-    let lanes = stable_parallel::fold_reduce(
-        shape.n(),
-        || [F128Unreduced::ZERO; STATE_LANES],
-        |acc, i| {
-            let output = inputs.get(i).map_or(padding, |&x| permute(x));
-            for (acc, word) in acc.iter_mut().zip(output) {
-                *acc ^= eq[i].mul_base_unreduced(F64(word));
-            }
-        },
-        |mut a, b| {
-            for (a, b) in a.iter_mut().zip(b) {
-                *a ^= b;
-            }
-            a
-        },
-    );
-    OutputClaim {
-        instance,
-        lanes: lanes.map(F128Unreduced::reduce),
-    }
+struct Batch {
+    shape: Shape,
+    states: Vec<[u64; STATE_LANES]>,
+    committed: Vec<F64>,
+    witness: Witness,
 }
 
-/// Copied from `crates/stable_prover/keccak_gkr/src/batch_bench.rs`, lines 145 to 148
-/// (`open_commitment`), which is `pub(crate)`.
-fn open_commitment(
-    ps: &mut ProverState,
-    committed: stable_pcs::Committed,
-    stack: Vec<F64>,
-    openings: Openings,
-) {
-    let (ring, outputs) = openings.into_pcs_claims(0);
-    stable_pcs::open(ps, committed, stack, outputs.as_slice(), &ring);
-}
-
-/// The inputs of a case, and its committed block: what `Witness::generate` writes, then random
-/// words in the spare slots.
 fn batch(rng: &mut SplitMix64, instances: usize, depth: usize, inputs: Inputs) -> Batch {
     let shape = Shape::new(instances, depth);
     let states: Vec<[u64; STATE_LANES]> = (0..instances)
@@ -158,8 +118,16 @@ fn batch(rng: &mut SplitMix64, instances: usize, depth: usize, inputs: Inputs) -
         })
         .collect();
     let mut committed = vec![F64(0); 1 << shape.stack_log()];
-    stable_keccak_gkr::commit_states(shape, &states, &mut committed[..shape.slots() * shape.n()]);
-    for word in &mut committed[shape.slots() * shape.n()..] {
+    let used = shape.slots() * shape.n();
+    // SAFETY: `write_committed` writes every element of `committed[..used]`.
+    unsafe {
+        Witness::write_committed(
+            shape,
+            &states,
+            primitives::as_uninit_mut(&mut committed[..used]),
+        );
+    }
+    for word in &mut committed[used..] {
         *word = F64(rng.next());
     }
     let witness = Witness::from_committed(shape, states.len(), &committed);
@@ -169,13 +137,6 @@ fn batch(rng: &mut SplitMix64, instances: usize, depth: usize, inputs: Inputs) -
         committed,
         witness,
     }
-}
-
-struct Batch {
-    shape: Shape,
-    states: Vec<[u64; STATE_LANES]>,
-    committed: Vec<F64>,
-    witness: Witness,
 }
 
 impl Batch {
@@ -208,67 +169,79 @@ fn reduction(
     instances: usize,
     depth: usize,
     inputs: Inputs,
+    with_block_weights: bool,
 ) {
     let batch = batch(rng, instances, depth, inputs);
     let shape = batch.shape;
     let mut out = Out(Vec::new());
     batch.header(&mut out);
-    out.words(&verifier::Digest(stable_primitives::hash::hash(REDUCTION_LABEL)).words());
+    out.words(&verifier::Digest(primitives::hash::hash(REDUCTION_LABEL)).words());
     out.words(&[shape.n_log(), shape.depth(), LOG_INV_RATE, 0].map(|w| w as u64));
     batch.data(&mut out);
 
     let mut ps = batch_transcript(REDUCTION_LABEL, shape, LOG_INV_RATE);
-    let output = output_claim(&mut ps, shape, &batch.states);
-    ps.add_scalars(&output.lanes);
-    let openings = batch.witness.prove(&mut ps, &batch.committed, &output);
-    out.elements(&output.instance);
-    out.elements(&output.lanes);
-    // Only scalars were sent (no Merkle openings), so the raw proof is the stream.
+    let instance = ps.sample_vec(shape.n_log());
+    let lanes = ps.sample_vec(LANE_BITS);
+    let mut output = OutputClaim::of_inputs(shape, &batch.states, instance.clone(), &lanes);
+    if with_block_weights {
+        for w in &mut output.block_weights {
+            *w = rng.element();
+        }
+    }
+    ps.add_scalar(output.value);
+    let opening = batch.witness.prove(&mut ps, &batch.committed, &output);
+    out.elements(&instance);
+    out.elements(&lanes);
+    out.word(output.block_weights.len() as u64);
+    out.elements(&output.block_weights);
+    out.elements(&[output.value]);
+
     let stream = ps.into_proof();
-    assert_eq!(stream.len() % 16, 0);
-    let scalars = stream.len() / 16;
+    assert_eq!(stream.len() % 24, 0);
+    let scalars = stream.len() / 24;
     out.word(scalars as u64);
     out.stream(&stream);
-    match &openings.outputs {
-        Some(point) => {
-            out.words(&[1, point.len() as u64]);
-            out.elements(point);
-        }
-        None => out.words(&[0, 0]),
-    }
-    out.word(openings.inputs.len() as u64);
-    out.elements(&openings.inputs);
+    out.word(opening.point.len() as u64);
+    out.elements(&opening.point);
+    assert_eq!(opening.slices.len(), 64);
+    out.elements(&opening.slices);
 
-    let suffix = match inputs {
-        Inputs::Random => "",
-        Inputs::Zero => "_zero",
+    let suffix = match (inputs, with_block_weights) {
+        (Inputs::Zero, _) => "_zero",
+        (Inputs::Random, true) => "_bw",
+        (Inputs::Random, false) => "",
     };
     let name = format!("reduction_d{depth}_n{instances}{suffix}.bin");
     fs::write(directory.join(&name), &out.0).expect("write the vector");
     println!("{name}: {} bytes, {scalars} scalars", out.0.len());
 }
 
-/// A whole batch proof, as `batch_bench::run` makes it (lines 37 to 45), checked by upstream's
-/// verifier before it is written.
 fn batch_proof(directory: &Path, rng: &mut SplitMix64, instances: usize, depth: usize) {
     let mut batch = batch(rng, instances, depth, Inputs::Random);
     let shape = batch.shape;
-    // Words past `committed_len` are not part of the commitment and remain zero.
-    batch.committed[shape.committed_len()..].fill(F64::ZERO);
-    let held = &batch.committed[..shape.committed_len()];
+    let held = shape.committed_len();
+    batch.committed[held..].fill(F64::ZERO);
     let mut out = Out(Vec::new());
     batch.header(&mut out);
     out.word(LOG_INV_RATE as u64);
-    let iv = stable_primitives::hash::hash(BATCH_LABEL);
+    let iv = primitives::hash::hash(BATCH_LABEL);
     out.words(&verifier::Digest(iv).words());
     batch.data(&mut out);
 
+    let config = verifier::derive_config(shape.stack_log(), LOG_INV_RATE).expect("whir config");
     let mut ps = batch_transcript(BATCH_LABEL, shape, LOG_INV_RATE);
-    let commitment = stable_pcs::commit(&mut ps, held, shape.stack_log(), LOG_INV_RATE);
-    let output = output_claim(&mut ps, shape, &batch.states);
-    ps.add_scalars(&output.lanes);
-    let openings = batch.witness.prove(&mut ps, &batch.committed, &output);
-    open_commitment(&mut ps, commitment, held.to_vec(), openings);
+    let (commitment, prover_data) = whir_commit(&batch.committed[..held], shape.stack_log(), LOG_INV_RATE);
+    ps.add_root(&commitment.root);
+    let ood = ood_sample(&mut ps, &batch.committed[..held], shape.stack_log());
+    let instance = ps.sample_vec(shape.n_log());
+    let lanes = ps.sample_vec(LANE_BITS);
+    let output = OutputClaim::of_inputs(shape, &batch.states, instance, &lanes);
+    ps.add_scalar(output.value);
+    let opening = batch.witness.prove(&mut ps, &batch.committed, &output);
+    let ring = opening.into_pcs_claims(0);
+    let mut committed = batch.committed;
+    committed.truncate(held);
+    open_batch_mixed_whir_stacked(&mut ps, shape.stack_log(), committed, prover_data, &config, &[ood], &ring);
     let bytes = ps.into_proof();
     verifier::verify_keccak_batch(&iv, shape.n_log(), shape.depth(), LOG_INV_RATE, &bytes)
         .expect("the batch proof verifies");
@@ -293,22 +266,17 @@ fn main() {
     fs::create_dir_all(directory).expect("create the directory");
 
     let mut rng = SplitMix64(0x6b65_6363_616b_676b);
-    // The VM's depth: one block, two, eight.
-    reduction(directory, &mut rng, 512, 12, Inputs::Random);
-    reduction(directory, &mut rng, 1024, 12, Inputs::Random);
-    reduction(directory, &mut rng, 4096, 12, Inputs::Random);
-    // Every state the padding block's, written as inputs.
-    reduction(directory, &mut rng, 1024, 12, Inputs::Zero);
-    // Fewer inputs than the batch: a partial block, and padding blocks after it; then no input
-    // at all, the padding block alone.
-    reduction(directory, &mut rng, 2600, 12, Inputs::Random);
-    reduction(directory, &mut rng, 0, 12, Inputs::Random);
-    // Other depths: four segments, three (a segment index past the last), one (no committed
-    // output), and twenty-four (a slot index of ten variables).
-    reduction(directory, &mut rng, 1100, 6, Inputs::Random);
-    reduction(directory, &mut rng, 600, 8, Inputs::Random);
-    reduction(directory, &mut rng, 300, 24, Inputs::Random);
-    reduction(directory, &mut rng, 300, 1, Inputs::Random);
+    reduction(directory, &mut rng, 512, 12, Inputs::Random, false);
+    reduction(directory, &mut rng, 1024, 12, Inputs::Random, false);
+    reduction(directory, &mut rng, 1024, 12, Inputs::Random, true);
+    reduction(directory, &mut rng, 4096, 12, Inputs::Random, false);
+    reduction(directory, &mut rng, 1024, 12, Inputs::Zero, false);
+    reduction(directory, &mut rng, 2600, 12, Inputs::Random, false);
+    reduction(directory, &mut rng, 0, 12, Inputs::Random, false);
+    reduction(directory, &mut rng, 1100, 6, Inputs::Random, false);
+    reduction(directory, &mut rng, 600, 8, Inputs::Random, false);
+    reduction(directory, &mut rng, 300, 24, Inputs::Random, false);
+    reduction(directory, &mut rng, 300, 1, Inputs::Random, false);
 
     batch_proof(directory, &mut rng, 1024, 12);
     batch_proof(directory, &mut rng, 600, 8);

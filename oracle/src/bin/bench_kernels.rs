@@ -19,14 +19,11 @@
 
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop, dead_code)]
 
-// Upstream's `pcs` names the crate `primitives`, and the copies below keep its paths.
-extern crate experimental_primitives as primitives;
-
 use std::hint::black_box;
 use std::time::Instant;
 
 use primitives::field::gf2_64::{mul_wide, reduce};
-use primitives::field::{F64, F128, F128Unreduced, mul4};
+use primitives::field::{F64, F192, F192Unreduced, mul4};
 use primitives::{cast_slice, cast_slice_mut};
 
 /// The generator of `src/kernels/generator.zig`.
@@ -149,7 +146,7 @@ fn k_mul(out: &mut [F64], a: &[F64], b: &[F64]) {
 }
 
 #[inline(never)]
-fn e_mul(out: &mut [F128], a: &[F128], b: &[F128]) {
+fn e_mul(out: &mut [F192], a: &[F192], b: &[F192]) {
     for ((out, &a), &b) in out.iter_mut().zip(a).zip(b) {
         *out = a * b;
     }
@@ -157,7 +154,7 @@ fn e_mul(out: &mut [F128], a: &[F128], b: &[F128]) {
 
 /// Upstream's four-wide entry point. Without VPCLMULQDQ it is four scalar products.
 #[inline(never)]
-fn e_mul4(out: &mut [F128], a: &[F128], b: &[F128]) {
+fn e_mul4(out: &mut [F192], a: &[F192], b: &[F192]) {
     let (out, a, b) = (out.as_chunks_mut::<4>().0, a.as_chunks::<4>().0, b.as_chunks::<4>().0);
     for ((out, a), b) in out.iter_mut().zip(a).zip(b) {
         *out = mul4(*a, *b);
@@ -165,8 +162,8 @@ fn e_mul4(out: &mut [F128], a: &[F128], b: &[F128]) {
 }
 
 #[inline(never)]
-fn e_dot(a: &[F128], b: &[F128]) -> F128 {
-    let mut sum = F128Unreduced::ZERO;
+fn e_dot(a: &[F192], b: &[F192]) -> F192 {
+    let mut sum = F192Unreduced::ZERO;
     for (&a, &b) in a.iter().zip(b) {
         sum ^= a.mul_unreduced(b);
     }
@@ -652,7 +649,7 @@ mod kernels {
         twiddle: u64,
     ) -> (core::arch::x86_64::__m256i, core::arch::x86_64::__m256i) {
         use core::arch::x86_64::*;
-        use primitives::field::gf2_64x2::x86_64::reduce_halves256;
+        use primitives::field::gf2_64x3::x86_64::reduce_halves256;
 
         #[cfg(target_feature = "vpclmulqdq")]
         let (even, odd) = {
@@ -694,7 +691,7 @@ mod kernels {
         use core::arch::x86_64::*;
 
         use primitives::field::F64;
-        use primitives::field::gf2_64x2::x86_64::reduce_halves256;
+        use primitives::field::gf2_64x3::x86_64::reduce_halves256;
         use primitives::{load_at, store_at};
 
         use super::fused_rows;
@@ -855,7 +852,7 @@ mod kernels {
         use core::arch::x86_64::*;
 
         use primitives::field::F64;
-        use primitives::field::gf2_64x2::x86_64::reduce_halves256;
+        use primitives::field::gf2_64x3::x86_64::reduce_halves256;
         use primitives::{load_at, store_at};
 
         use super::{fused_rows, radix8_schedule};
@@ -1051,21 +1048,21 @@ fn bench_field(config: &Config, n: usize) {
         report("k_mul", n, passes, ns, checksum(&out));
     }
     let mut rng = SplitMix64(SEED);
-    let (a, b) = (Words::random(&mut rng, 2 * n), Words::random(&mut rng, 2 * n));
+    let (a, b) = (Words::random(&mut rng, 3 * n), Words::random(&mut rng, 3 * n));
     if config.wants("e_mul") {
-        let mut out = Words::zeroed(2 * n);
+        let mut out = Words::zeroed(3 * n);
         let ns = time(passes, || e_mul(cast_slice_mut(black_box(&mut out)), cast_slice(&a), cast_slice(&b)));
         report("e_mul", n, passes, ns, checksum(&out));
     }
     if config.wants("e_mul4") && n % 4 == 0 {
-        let mut out = Words::zeroed(2 * n);
+        let mut out = Words::zeroed(3 * n);
         let ns = time(passes, || e_mul4(cast_slice_mut(black_box(&mut out)), cast_slice(&a), cast_slice(&b)));
         report("e_mul4", n, passes, ns, checksum(&out));
     }
     if config.wants("e_dot") {
-        let mut sum = F128::ZERO;
+        let mut sum = F192::ZERO;
         let ns = time(passes, || sum = e_dot(cast_slice(black_box(&a)), cast_slice(black_box(&b))));
-        report("e_dot", n, passes, ns, checksum(&[sum.c0, sum.c1]));
+        report("e_dot", n, passes, ns, checksum(&[sum.c0, sum.c1, sum.c2]));
     }
 }
 

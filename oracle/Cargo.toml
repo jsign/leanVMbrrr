@@ -12,21 +12,23 @@ publish = false
 [dependencies]
 verifier = { path = "../.upstream/leanVM/crates/verifier" }
 keccak256 = { path = "../.upstream/leanVM/crates/keccak256" }
-fiat_shamir_prover = { path = "../.upstream/leanVM/crates/fiat_shamir_prover" }
+fiat_shamir_prover = { path = "../.upstream/leanVM/crates/prover/fiat_shamir_prover" }
 isa = { path = "../.upstream/leanVM/crates/isa" }
-stable_parallel = { path = "../.upstream/leanVM/crates/stable_prover/parallel" }
-stable_primitives = { path = "../.upstream/leanVM/crates/stable_prover/primitives" }
-stable_pcs = { path = "../.upstream/leanVM/crates/stable_prover/pcs" }
-stable_keccak_gkr = { path = "../.upstream/leanVM/crates/stable_prover/keccak_gkr" }
-stable_lean_vm_core = { path = "../.upstream/leanVM/crates/stable_prover/lean_vm_core" }
-# The optimized tree's kernels, which `bench_kernels` measures.
-experimental_primitives = { path = "../.upstream/leanVM/crates/experimental_prover/primitives" }
-# `vm` compiles the test programs as upstream's export script does, and builds `stable_lean_vm_core`
+parallel = { path = "../.upstream/leanVM/crates/prover/parallel" }
+primitives = { path = "../.upstream/leanVM/crates/prover/primitives" }
+pcs = { path = "../.upstream/leanVM/crates/prover/pcs" }
+keccak_gkr = { path = "../.upstream/leanVM/crates/prover/keccak_gkr" }
+lean_vm_core = { path = "../.upstream/leanVM/crates/prover/lean_vm_core" }
+# Renamed so `workloads`'s `aggregation` overlay can wrap `dispatch::TieredProver` without editing
+# `aggregation`'s sources.
+upstream_dispatch = { package = "dispatch", path = "../.upstream/leanVM/crates/dispatch" }
+# `vm` compiles the test programs as upstream's export script does, and builds `lean_vm_core`
 # again from its sources as an overlay (`build.rs`), which uses `tracing` as upstream's crate does.
 zkdsl_compiler = { path = "../.upstream/leanVM/crates/zkdsl_compiler" }
 tracing = "0.1.26"
-# `workloads` runs upstream's aggregation on the benchmark's inputs.
+# `zkdsl` and `workloads` run upstream's aggregation on the benchmark's inputs.
 aggregation = { path = "../.upstream/leanVM/crates/aggregation", features = ["signers-cache"] }
+claims = { path = "../.upstream/leanVM/crates/claims" }
 lean_da = { path = "../.upstream/leanVM/crates/lean_da" }
 lean_xmss = { path = "../.upstream/leanVM/crates/lean_xmss" }
 lean_sphincs = { path = "../.upstream/leanVM/crates/lean_sphincs" }

@@ -1,0 +1,1 @@
+`main` takes no parameters: it has no caller, so nothing writes them

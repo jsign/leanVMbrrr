@@ -2,7 +2,7 @@
 //!
 //!     cargo run --release --bin primitives -- <output directory>
 //!
-//! Every number is little-endian. An `E` is its two limbs, `c0` then `c1`.
+//! Every number is little-endian. An `E` is its three limbs, `c0`, `c1`, then `c2`.
 //!
 //! `field/k.bin`: records of five `u64`: `a`, `b`, `a * b`, `a * a`, `a^-1`.
 //! `field/e.bin`: records of seven `E`: `a`, `b`, `a * b`, `a * a`, `a^-1`, `a * K(b.c0)`,
@@ -18,7 +18,8 @@
 use std::fs;
 use std::path::Path;
 
-use fiat_shamir_prover::{FiatShamirState, Sequential};
+use fiat_shamir_prover::FiatShamirState;
+use primitives::field::F192;
 use verifier::{E, K};
 
 /// The inputs are in the files, so no reader has to reproduce this generator.
@@ -34,7 +35,7 @@ impl SplitMix64 {
     }
 
     fn element(&mut self) -> E {
-        E::new(self.next(), self.next())
+        E::new(self.next(), self.next(), self.next())
     }
 }
 
@@ -44,6 +45,15 @@ const CORNERS: [u64; 8] = [0, 1, 2, u64::MAX, 1 << 63, 0xF000_0000_0000_0000, 0x
 fn put_e(out: &mut Vec<u8>, value: E) {
     out.extend(value.c0.to_le_bytes());
     out.extend(value.c1.to_le_bytes());
+    out.extend(value.c2.to_le_bytes());
+}
+
+fn to_f192(value: E) -> F192 {
+    F192::new(value.c0, value.c1, value.c2)
+}
+
+fn from_f192(value: F192) -> E {
+    E::new(value.c0, value.c1, value.c2)
 }
 
 fn field_k(rng: &mut SplitMix64) -> Vec<u8> {
@@ -68,8 +78,8 @@ fn field_e(rng: &mut SplitMix64) -> Vec<u8> {
     let mut operands: Vec<(E, E)> = Vec::new();
     for a in CORNERS {
         for b in CORNERS {
-            operands.push((E::new(a, b), E::new(b, a)));
-            operands.push((E::new(a, 0), E::new(0, b)));
+            operands.push((E::new(a, b, a ^ b), E::new(b, a ^ b, a)));
+            operands.push((E::new(a, 0, b), E::new(0, b, a)));
         }
     }
     operands.extend((0..4096).map(|_| (rng.element(), rng.element())));
@@ -104,7 +114,7 @@ fn sponge_trace(rng: &mut SplitMix64) -> Vec<u8> {
     let iv: [u64; 4] = std::array::from_fn(|_| rng.next());
     let public_input: [u64; 4] = std::array::from_fn(|_| rng.next());
     let mut out: Vec<u8> = iv.iter().chain(&public_input).flat_map(|word| word.to_le_bytes()).collect();
-    let mut state = FiatShamirState::<E>::new(iv, public_input);
+    let mut state = FiatShamirState::new(iv, public_input);
     // A grind is followed by a challenge, so the operation after a grind is a sample.
     let mut after_grind = false;
     for step in 0..6000u32 {
@@ -114,13 +124,13 @@ fn sponge_trace(rng: &mut SplitMix64) -> Vec<u8> {
         match choice {
             1 => {
                 let value = rng.element();
-                state.observe(value);
+                state.observe(to_f192(value));
                 put_e(&mut out, value);
             }
-            2 => put_e(&mut out, state.sample()),
+            2 => put_e(&mut out, from_f192(state.sample())),
             _ => {
                 let bits = 1 + (rng.next() % 12) as u8;
-                let nonce = state.grind::<Sequential>(u32::from(bits)).expect("a grind of at least one bit finds a nonce");
+                let nonce = state.grind(u32::from(bits)).expect("a grind of at least one bit finds a nonce");
                 out.push(bits);
                 out.extend(nonce.to_le_bytes());
                 after_grind = true;
@@ -129,7 +139,7 @@ fn sponge_trace(rng: &mut SplitMix64) -> Vec<u8> {
     }
     // The trace ends on a sample, which binds everything before it.
     out.push(2);
-    put_e(&mut out, state.sample());
+    put_e(&mut out, from_f192(state.sample()));
     out
 }
 

@@ -1,27 +1,18 @@
-//! Proofs of upstream's stable prover (`stable_lean_vm_core::cpu::prove`), and the values its
-//! stages hand on, which the proof's stream does not show: what `src/prover/` is checked against
-//! beside the fixtures' and the corpus's proofs. The stages are reached through the overlay of
-//! `build.rs`, as the `vm` exporter reaches the witness.
+//! Proofs of upstream's prover (`lean_vm_core::cpu::prove`), and the values its stages hand on,
+//! which the proof's stream does not show: what `src/prover/` is checked against beside the
+//! fixtures' and the corpus's proofs. The stages are reached through the overlay of `build.rs`.
 //!
 //!     cargo run --release --bin prove -- <output directory>
 //!     cargo run --release --bin prove -- --time <loop steps> <log_inv_rate> <threads> <passes>
 //!
-//! The second form writes nothing: it proves the chain program of
-//! `crates/stable_prover/lean_vm_core/tests/verifiers/fixture.rs` at `loop steps` steps, once to
-//! warm up and then `passes` times on a pool of `threads`, and prints the mean wall time of a
-//! proof and of each stage, upstream's stable prover's numbers beside ours.
-//!
-//! Every number is little-endian. An `E` is its two limbs, `c0` then `c1`.
+//! Every number is little-endian. An `E` is its three limbs, `c0`, `c1`, then `c2`.
 //!
 //! `runs/<name>/` holds the programs of upstream's `cpu/mod.rs` tests that prove: each a
 //! hand-assembled program at `TEST_LOG_INV_RATE`. Each directory holds `program.bin`,
-//! `streams.bin` and `public_input.bin` (as `src/bin/vm.rs`'s header documents them), the proof
-//! (`proof.wire`, `Proof::to_bytes`), and `stats.bin`, the `Stats` the proof came with: the
-//! cycles, the six table heights, the committed words and the memory used (`u64` each).
+//! `streams.bin` and `public_input.bin`, `proof.bin`, and `stats.bin`.
 //!
 //! `stages/<case>/stages.bin` holds, for a few small cases of `vectors/generated/fixtures` and
-//! `vectors/generated/corpus` (a case is `<program>-rate<r>`, its program in
-//! `vectors/generated/vm/programs/<program>/`):
+//! `vectors/generated/corpus`:
 //!
 //! - the bus: the point `zeta` (a count `u32`, then `E` each), then the boundary blocks' column
 //!   claims, a count (`u32`), each its column (`u32`), its point's length (`u32`, a prefix of
@@ -29,45 +20,37 @@
 //! - the table sumcheck: the point `chi` (a count `u32`, then `E` each), then per table its log
 //!   height (`u32`) and its columns' values there (a count `u32`, then `E` each);
 //! - the Keccak reduction's output claim: the instance point (a count `u32`, then `E` each), then
-//!   the 25 lanes (`E` each);
-//! - the opening's claims, in the order that feeds the batch's weights, the OOD sample's not
-//!   among them: a count (`u32`), each its offset in the stack (`u64`), then its point (a count
-//!   `u32`, then `E` each); then the ring-switched claim: its offset (`u64`) and its point (a
-//!   count `u32`, then `E` each).
+//!   the claimed `value` (`E`);
+//! - the opening's claims, in the order that feeds the batch's weights (the OOD sample's not among
+//!   them): a count (`u32`), each its offset in the stack (`u64`), its point (a count `u32`, then
+//!   `E` each) and its value (`E`); then the ring-switched claim: its offset (`u64`), its point
+//!   (a count `u32`, then `E` each), and its 64 slice values (`E` each).
 
 include!(concat!(env!("OUT_DIR"), "/vm_core.rs"));
 
-// The names upstream's crates take for the stable tree's, in the extern prelude, as `build.rs`'s
-// copy and the fixture expect them.
-extern crate fiat_shamir_prover as fiat_shamir;
-extern crate stable_keccak_gkr as keccak_gkr;
-extern crate stable_lean_vm_core as lean_vm_core;
-extern crate stable_parallel as parallel;
-extern crate stable_pcs as pcs;
-extern crate stable_primitives as primitives;
-
-// The chain program, from the test that defines it, as `formal/lean_vm/scripts/export-rust.sh`
-// includes it.
 #[allow(dead_code)]
-#[path = "../../../.upstream/leanVM/crates/stable_prover/lean_vm_core/tests/verifiers/fixture.rs"]
+#[path = "../../../.upstream/leanVM/crates/prover/lean_vm_core/tests/verifiers/fixture.rs"]
 mod fixture;
 
 #[path = "../dump.rs"]
 mod dump;
 use dump::*;
-use isa::{CompiledProgram, Op, OutCells, Program};
-use primitives::field::{F64, F128, g_pow};
-use primitives::transcript::ProverState;
+use fiat_shamir_prover::ProverState;
+use isa::{CompiledProgram, KeccakFlags, Op, Program};
+use primitives::field::{F64, F192, g_pow};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use verifier::layout::{GLOBAL_COLUMN_BASES, MEMORY_0, MEMORY_1, TABLE_WIDTHS};
-use vm_core::cpu::{self, KeccakLane, QKECCAK, Stats, keccak_value};
+use verifier::layout::{
+    GLOBAL_COLUMN_BASES, KeccakColumn, MEMORY_0, MEMORY_1, MEMORY_2, N_COLUMNS, NUM_GLOBAL_COLUMNS, TABLE_WIDTHS,
+    block_kappa_sources, keccak_column,
+};
+use verifier::{n_xi_powers, xi_form_base, xi_offsets};
+use vm_core::cpu::{self, QKECCAK, Stats, from_scalar, to_scalar};
 use vm_core::{constraints, leaf, tables};
 
-/// A program, its witness streams and its public input.
-type Case = (Program, Vec<(String, Vec<Vec<F128>>)>, [F128; 2]);
+type Case = (Program, Vec<(String, Vec<Vec<F192>>)>, [F192; 2]);
 
 fn main() {
     let arguments: Vec<String> = std::env::args().collect();
@@ -85,7 +68,6 @@ fn main() {
     for (name, case) in runs() {
         export_run(&out.join("runs").join(name), &case);
     }
-    // Two chains, the smallest program of each set, at the rates their cases take.
     for (name, steps, rate) in [("chain4-rate1", 4, 1), ("chain16-rate2", 16, 2)] {
         let (program, public_input) = fixture::chain(steps);
         let (proof, stages) = prove_staged(&program, &[], public_input, rate);
@@ -100,7 +82,6 @@ fn write(directory: &Path, file: &str, bytes: &[u8]) {
     fs::write(directory.join(file), bytes).unwrap_or_else(|e| panic!("write {file}: {e}"));
 }
 
-/// A run of `runs()`: its inputs, upstream's proof of it and the stats that came with it.
 fn export_run(directory: &Path, (program, witness, public_input): &Case) {
     fs::create_dir_all(directory).expect("create the run's directory");
     write(directory, "program.bin", &program_bytes(program));
@@ -124,18 +105,14 @@ fn export_run(directory: &Path, (program, witness, public_input): &Case) {
     );
 }
 
-/// `SET` of a prover word. Upstream: `cpu/mod.rs`, lines 349-352.
-fn set(o: u32, k: F128) -> Op {
-    Op::Set { o, k: cpu::to_scalar(&k) }
+fn set(o: u32, k: F192) -> Op {
+    Op::Set { o, k: to_scalar(&k) }
 }
 
-/// A K-embedded immediate. Upstream: `cpu/mod.rs`, lines 354-357.
-fn w(x: u64) -> F128 {
-    F128::new(x, 0)
+fn w(x: u64) -> F192 {
+    F192::new(x, 0, 0)
 }
 
-/// A hand-assembled program, started at `(pc, fp) = (0, 0)`. Upstream: `cpu/mod.rs`, lines
-/// 359-372.
 fn from_bytecode(prog: Vec<Op>, main_frame: u32) -> Program {
     Program::from(CompiledProgram {
         prog,
@@ -146,78 +123,157 @@ fn from_bytecode(prog: Vec<Op>, main_frame: u32) -> Program {
     })
 }
 
-/// Two KECCAK rows, the second reading the first's output. Upstream: `cpu/mod.rs`'s
-/// `keccak_program`, lines 374-419.
-fn keccak_program(a: F128, b: F128, tail: [F128; 4], b8: F128) -> Program {
-    let mut prog = vec![set(2, a), set(3, b)];
-    for (i, &t) in tail.iter().enumerate() {
-        prog.push(set(4 + i as u32, t));
+fn limb(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+}
+
+fn cells_of(bytes: &[u8]) -> Vec<F192> {
+    bytes.chunks(16).map(|c| F192::new(limb(c, 0), limb(c, 8), 0)).collect()
+}
+
+fn keccak_op(m: [u32; 4], tail: u32, b8: u32, cap: u32, out: u32, flags: KeccakFlags) -> Op {
+    Op::Keccak {
+        m,
+        tail,
+        b8,
+        cap,
+        out,
+        x: [19, 21],
+        flags,
     }
-    prog.push(set(8, b8));
-    for c in 0..4u32 {
-        prog.push(set(9 + c, F128::ZERO));
-    }
-    prog.push(Op::Keccak {
-        m: [2, 3, 2, 3],
-        tail: 4,
-        b8: 8,
-        cap: 9,
-        out: 13,
-        in_odd: false,
+}
+
+fn sponge_program() -> Program {
+    use primitives::hash::{PAD_FIRST, PAD_LAST};
+    let msg: Vec<u8> = (0..200u32).map(|i| (i * 7 + 3) as u8).collect();
+    let mut padded = msg;
+    padded.resize(272, 0);
+    padded[200] ^= PAD_FIRST;
+    padded[271] ^= PAD_LAST;
+    let cells = cells_of(&padded);
+    let mut prog: Vec<Op> = cells
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| set(2 + i as u32, c))
+        .collect();
+    prog.extend((19..23).map(|c| set(c, F192::ZERO)));
+    let flags = KeccakFlags::default();
+    let first = KeccakFlags {
+        state: true,
         out_odd: true,
-        out_cells: OutCells::All,
-    });
-    prog.push(Op::Keccak {
-        m: [13, 14, 15, 16],
-        tail: 17,
-        b8: 21,
-        cap: 22,
-        out: 26,
+        ..flags
+    };
+    prog.push(keccak_op([2, 3, 4, 5], 6, 10, 19, 30, first));
+    prog.extend((0..9).map(|c| Op::Xor {
+        a: 30 + c,
+        b: 10 + c,
+        c: 50 + c,
+    }));
+    let second = KeccakFlags {
         in_odd: true,
-        out_odd: false,
-        out_cells: OutCells::All,
-    });
-    for k in 0..2u32 {
-        prog.push(set(39 + k, F128::ONE));
+        two: true,
+        ..flags
+    };
+    prog.push(keccak_op([50, 51, 52, 53], 54, 58, 39, 60, second));
+    let duplex = KeccakFlags { state: true, ..flags };
+    prog.push(keccak_op([2, 3, 4, 5], 6, 38, 39, 62, duplex));
+    while prog.len() < 63 {
+        prog.push(set(100 + prog.len() as u32, F192::ONE));
     }
-    prog.push(Op::Xor { a: 0, b: 0, c: 0 }); // sentinel
-    assert_eq!(prog.len(), 16);
-    from_bytecode(prog, 64)
+    prog.push(Op::Xor { a: 0, b: 0, c: 0 });
+    from_bytecode(prog, 200)
 }
 
-/// Two KECCAK rows that write part of their output. Upstream: `cpu/mod.rs`'s
-/// `partial_keccak_program`, lines 421-445.
-fn partial_keccak_program() -> Program {
-    let mut prog = vec![set(2, w(3)), set(3, w(4))];
-    for c in 4..13u32 {
-        prog.push(set(c, w(u64::from(c))));
-    }
-    for (out, out_cells) in [(13, OutCells::One), (26, OutCells::Two)] {
-        prog.push(Op::Keccak {
-            m: [2, 3, 2, 3],
-            tail: 4,
-            b8: 8,
-            cap: 9,
-            out,
-            in_odd: false,
-            out_odd: false,
-            out_cells,
-        });
-    }
-    prog.push(Op::Xor { a: 13, b: 27, c: 40 });
-    prog.push(set(41, F128::ONE));
-    prog.push(Op::Xor { a: 0, b: 0, c: 0 }); // sentinel
-    assert_eq!(prog.len(), 16);
-    from_bytecode(prog, 64)
+fn th(input: &[u8]) -> [u8; 20] {
+    primitives::hash::hash(input)[..20].try_into().unwrap()
 }
 
-/// The program of `halts_in_the_final_state`, the JUMP in its last slot. Upstream: `cpu/mod.rs`,
-/// lines 506-524.
+fn padded(msg: &[u8]) -> [u8; 144] {
+    let mut b = [0u8; 144];
+    b[..msg.len()].copy_from_slice(msg);
+    b[msg.len()] ^= primitives::hash::PAD_FIRST;
+    b[primitives::hash::RATE - 1] ^= primitives::hash::PAD_LAST;
+    b
+}
+
+fn message_cells(block: &[u8; 144], fill: u64) -> [F192; 9] {
+    std::array::from_fn(|c| match c {
+        8 => F192::new(limb(block, 128), fill, 0),
+        c => F192::new(limb(block, 16 * c), limb(block, 16 * c + 8), 0),
+    })
+}
+
+fn val_message_cells(block: &[u8; 144], fill: u64) -> [F192; 9] {
+    let mut b = *block;
+    b[42..82].fill(0);
+    message_cells(&b, fill)
+}
+
+fn slot(v: &[u8]) -> Vec<F192> {
+    let mut b = [0u8; 32];
+    b[..v.len()].copy_from_slice(v);
+    cells_of(&b)
+}
+
+fn value_and_placed_program() -> Program {
+    let bytes = |n: usize, seed: u32| -> Vec<u8> { (0..n as u32).map(|i| (i * seed + 5) as u8).collect() };
+    let prefix = |tag: u8| [&bytes(41, 13)[..], &[tag]].concat();
+    let (x0, sib, around) = (bytes(20, 29), bytes(20, 31), bytes(48, 37));
+    let s1 = th(&[&prefix(1)[..], &x0].concat());
+    let s2 = th(&[&prefix(2)[..], &s1].concat());
+    let even_msg = bytes(120, 41);
+    let even = th(&even_msg);
+    let step = |tag: u8, x: &[u8]| val_message_cells(&padded(&[&prefix(tag)[..], x].concat()), 0x5a5a);
+    let (c1, c2) = (step(1, &x0), step(2, &s1));
+    let c3 = val_message_cells(&padded(&[&prefix(3)[..], &sib, &s2].concat()), 0x5a5a);
+    let c4 = message_cells(&padded(&even_msg), 0xdead);
+    let mut at14 = around;
+    at14[14..34].copy_from_slice(&even);
+    let mut prog: Vec<Op> = (12..20).map(|c| set(c, F192::ZERO)).collect();
+    for (cells, at) in [(&c1, 120), (&c2, 140), (&c3, 160), (&c4, 180)] {
+        prog.extend(cells.iter().zip(at..).map(|(&c, o)| set(o, c)));
+    }
+    let slots = [
+        (slot(&x0), 40),
+        (slot(&[0x01]), 42),
+        (slot(&sib), 50),
+        (cells_of(&at14), 100),
+    ];
+    for (cells, at) in slots {
+        prog.extend(cells.into_iter().zip(at..).map(|(c, o)| set(o, c)));
+    }
+    let row = |at: u32, x: [u32; 2], out, flags| Op::Keccak {
+        m: [at, at + 1, at + 2, at + 3],
+        tail: at + 4,
+        b8: at + 8,
+        cap: 12,
+        out,
+        x,
+        flags,
+    };
+    let placed = |val, place| KeccakFlags {
+        val,
+        place: Some(place),
+        ..Default::default()
+    };
+    prog.extend([
+        row(120, [40, 42], 46, placed(true, 0)),
+        row(140, [46, 42], 60, placed(true, 0)),
+        row(160, [50, 60], 82, placed(true, 6)),
+        row(180, [16, 18], 100, placed(false, 14)),
+    ]);
+    while prog.len() < 63 {
+        prog.push(set(200 + prog.len() as u32, F192::ONE));
+    }
+    prog.push(Op::Xor { a: 0, b: 0, c: 0 });
+    from_bytecode(prog, 400)
+}
+
 fn halting_program() -> Program {
-    let (last_pc, other_fp) = (F128::from(g_pow(7)), F128::from(g_pow(1)));
+    let (last_pc, other_fp) = (F192::from(g_pow(7)), F192::from(g_pow(1)));
     let fill = Op::Xor { a: 0, b: 0, c: 0 };
     let code = vec![
-        set(2, F128::ONE),
+        set(2, F192::ONE),
         set(3, last_pc),
         set(4, other_fp),
         Op::Jump { oc: 2, od: 3, of: 4 },
@@ -229,56 +285,68 @@ fn halting_program() -> Program {
     from_bytecode(code, 8)
 }
 
-/// The programs `cpu/mod.rs`'s tests prove, with the public input each proves on.
 fn runs() -> Vec<(&'static str, Case)> {
     let pi = [w(7), w(11)];
-    let a = F128::new(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210);
-    let b = F128::new(0xdead_beef_cafe_babe, 0x0bad_f00d_0bad_f00d);
-    let pad = F128::new(primitives::hash::PAD_FIRST as u64, 0);
-    let end = F128::new(primitives::hash::END_BIT, 0x5555);
-    let both = keccak_program(a, b, [pad, F128::ZERO, F128::ZERO, F128::ZERO], end);
     vec![
-        ("keccak-writes-only-requested-cells", (partial_keccak_program(), vec![], pi)),
-        ("keccak-permutes-in-both-layouts", (both, vec![], pi)),
+        ("keccak-rows-hash-through-memory", (sponge_program(), vec![], pi)),
+        ("value-and-placed-rows", (value_and_placed_program(), vec![], pi)),
         ("halts-in-the-final-state", (halting_program(), vec![], pi)),
     ]
 }
 
-/// `cpu::prove`, copied from `cpu/mod.rs` (lines 134-221) with its helpers, which the overlay
-/// cannot reach (`airs`, `finish_claims`, `keccak_output_claim`, `pi_point`, `slot_claim`,
-/// `announce_public`, lines 31-38, 103-130 and 231-310): the same stages in the same order, the
-/// values they hand on written down as `stages.bin` lays them out. Returns the proof and those
-/// bytes.
+/// Upstream: `crates/prover/lean_vm_core/src/cpu/mod.rs`, lines 199-313 (`prove_execution`),
+/// recording intermediate stage values to `stages.bin`.
 fn prove_staged(
     program: &Program,
-    witness: &[(String, Vec<Vec<F128>>)],
-    public_input: [F128; 2],
+    witness: &[(String, Vec<Vec<F192>>)],
+    public_input: [F192; 2],
     log_inv_rate: usize,
 ) -> (Vec<u8>, Vec<u8>) {
-    let exec = cpu::execute(program, witness, public_input).expect("the case runs");
+    let mut keccak_blocks = vm_core::keccak::Blocks::default();
+    let exec = vm_core::cpu::execute::execute_with(program, witness, public_input, &mut keccak_blocks.0)
+        .expect("the case runs");
     assert!(exec.unconstrained_reads.is_empty());
     let log_mem = exec.mem.len().trailing_zeros() as usize;
-    let layout = cpu::layout_of(program.prog.len().trailing_zeros() as usize, log_mem, exec.trace.row_counts());
-    let mut w = cpu::build(program, &exec, layout);
+    let log_bytecode = program.prog.len().trailing_zeros() as usize;
+    let layout = cpu::layout_of(log_bytecode, log_mem, exec.rows());
+    let mut w = cpu::build(program, &exec, layout, keccak_blocks);
     drop(exec);
     let mut ps = ProverState::new(
         verifier::Digest(program.bytecode().fiat_shamir_iv()).words(),
         verifier::Digest(cpu::public_input_bytes(&public_input)).words(),
     );
-    ps.add_scalar(F128::new(log_mem as u64, 0));
+    ps.add_scalar(F192::new(log_mem as u64, 0, 0));
     for n in w.layout.rows {
-        ps.add_scalar(F128::new(n as u64, 0));
+        ps.add_scalar(F192::new(n as u64, 0, 0));
     }
-    ps.add_scalar(F128::new(log_inv_rate as u64, 0));
-    let committed = vm_core::pcs::commit(&mut ps, &w.q, w.layout.shape.mu, log_inv_rate);
+    ps.add_scalar(F192::new(log_inv_rate as u64, 0, 0));
+    let committed = vm_core::pcs::commit(&mut ps, &w.q, w.layout.shape, log_inv_rate);
     let mut out = Vec::new();
+    let owners = block_owners(
+        log_bytecode,
+        [w.layout.push.len(), w.layout.pull.len(), w.layout.count.len()],
+    );
+    let spans: Vec<(usize, usize)> = GLOBAL_COLUMN_BASES.into_iter().zip(TABLE_WIDTHS).collect();
     let (bus, table_claims) = {
         let l = &w.layout;
         let cols = w.columns();
-        let bus = leaf::prove_balance([&l.push, &l.pull, &l.count], &cols, program.stacked_bytecode(), &mut ps);
-        ps.grind(verifier::grinding_bits(cpu::n_xi_powers() as u128 - 1));
+        let bus = leaf::prove_balance(
+            &l.push,
+            &l.pull,
+            &l.count,
+            &cols,
+            program.stacked_bytecode(),
+            &owners,
+            &spans,
+            &mut ps,
+        );
+        let verifier_tables = verifier::layout::tables();
         let xi = ps.sample();
-        let table_claims = constraints::prove(&airs(&l.taus, &bus, &cols, xi), &bus.point, &mut ps);
+        let table_claims = constraints::prove(
+            &airs(&l.taus, &bus, &cols, &spans, &verifier_tables, xi),
+            &bus.point,
+            &mut ps,
+        );
         (bus, table_claims)
     };
     drop(std::mem::take(&mut w.virt));
@@ -296,96 +364,149 @@ fn prove_staged(
         put_points(&mut out, &claims.evals);
     }
     let r_pi = ps.sample();
-    let mut slots = finish_claims(&w.layout, bus.claims, &table_claims, r_pi);
-    let qkeccak_place = w.layout.placements[QKECCAK];
-    let (offset, n_vars) = (qkeccak_place.offset, qkeccak_place.n_vars);
-    let claims = &table_claims[verifier::layout::OP_KECCAK];
-    let output = keccak_gkr::OutputClaim {
-        instance: claims.chi.clone(),
-        lanes: std::array::from_fn(|l| claims.evals[tables::keccakt::V_OUT + l]),
-    };
+    let output = keccak_output_claim(&mut ps, &table_claims);
+    let slots = finish_claims(&w.layout, bus.claims, &table_claims, r_pi, public_input);
     put_points(&mut out, &output.instance);
-    output.lanes.iter().for_each(|&lane| put_e(&mut out, lane));
-    let openings = w.keccak_reduction.prove(&mut ps, &w.q[offset..][..1 << n_vars], &output);
-    let (ring, outputs) = openings.into_pcs_claims(offset);
-    slots.extend(outputs);
+    put_e(&mut out, output.value);
+    let (offset, n_vars) = w.layout.window(QKECCAK);
+    let opening = w.keccak_reduction.prove(&mut ps, &w.q[offset..][..1 << n_vars], &output);
+    let ring = opening.into_pcs_claims(offset);
     put_u32(&mut out, slots.len() as u32);
     for claim in &slots {
-        put_u64(&mut out, claim.offset as u64);
-        put_points(&mut out, &claim.low_point);
+        let vm_core::pcs::StackClaim::Point {
+            offset,
+            low_point,
+            value,
+        } = claim;
+        put_u64(&mut out, *offset as u64);
+        put_points(&mut out, low_point);
+        put_e(&mut out, *value);
     }
     put_u64(&mut out, ring.offset as u64);
-    put_points(&mut out, &ring.points[0]);
+    put_points(&mut out, &ring.claims[0].suffix_point);
+    let slices = ring.claims[0].s_hat_v.as_ref().expect("s_hat_v present");
+    assert_eq!(slices.len(), 64);
+    for &slice in slices {
+        put_e(&mut out, slice);
+    }
     vm_core::pcs::open(&mut ps, committed, w.q, &slots, &ring);
     (ps.into_proof(), out)
 }
 
-fn put_points(out: &mut Vec<u8>, point: &[F128]) {
+fn put_points(out: &mut Vec<u8>, point: &[F192]) {
     put_u32(out, point.len() as u32);
     point.iter().for_each(|&coordinate| put_e(out, coordinate));
 }
 
-/// Upstream: `cpu/mod.rs`'s `airs`, lines 103-130.
+fn block_owners(log_bytecode: usize, sides: [usize; 3]) -> [Vec<Option<(usize, usize)>>; 3] {
+    let src = block_kappa_sources(log_bytecode);
+    let mut it = src
+        .into_iter()
+        .map(|(source, _)| source.checked_sub(2).map(|t| (t, GLOBAL_COLUMN_BASES[t])));
+    sides.map(|n| it.by_ref().take(n).collect())
+}
+
 fn airs<'a>(
     taus: &[usize; tables::N_TABLES],
     bus: &leaf::BusProof,
     cols: &'a [&'a [F64]],
-    xi: F128,
+    spans: &[(usize, usize)],
+    verifier_tables: &[verifier::layout::Table],
+    xi: F192,
 ) -> Vec<constraints::Air<'a>> {
-    let base = cpu::xi_form_base();
-    let pows = primitives::field::powers(xi, cpu::n_xi_powers());
-    let offsets = constraints::xi_offsets(tables::tables().iter().map(|t| t.n_constraints()));
+    let base = xi_form_base(verifier_tables);
+    let pows = primitives::field::powers(xi, n_xi_powers(verifier_tables));
+    let offsets = xi_offsets(verifier_tables);
     tables::tables()
         .iter()
-        .zip(taus)
+        .zip(taus.iter().zip(spans))
         .enumerate()
-        .map(|(t, (&table, &tau))| {
-            let identities = table.constraint(&pows[offsets[t]..][..table.n_constraints()]);
+        .map(|(t, (&table, (&tau, &(start, n))))| {
+            let identities = table.constraint(&pows[offsets[t]..][..verifier_tables[t].n_constraints()]);
             let bus_forms = (0..verifier::N_BUS_TREES).map(|s| bus.forms[s][t].scaled(pows[base + s]));
             constraints::Air {
                 tau,
-                cols: &cols[GLOBAL_COLUMN_BASES[t]..][..TABLE_WIDTHS[t]],
-                form: constraints::Form::sum(bus_forms.chain([identities])),
+                cols: &cols[start..start + n],
+                form: leaf::BusForm::sum(bus_forms.chain([identities])),
             }
         })
         .collect()
 }
 
-/// Upstream: `cpu/mod.rs`'s `finish_claims` and `pi_point`, lines 231-271.
+fn keccak_output_claim(ps: &mut ProverState, table_claims: &[constraints::Claims]) -> keccak_gkr::OutputClaim {
+    use verifier::keccak::{INPUT_WORDS, OUTPUT_WORDS};
+    let claims = &table_claims[verifier::layout::OP_KECCAK];
+    let weights = primitives::multilinear::eq_table(&ps.sample_vec(verifier::KECCAK_WORD_BITS));
+    let (out, input) = (
+        &weights[..OUTPUT_WORDS],
+        &weights[verifier::KECCAK_INPUT_BASE..][..INPUT_WORDS],
+    );
+    let out_evals = &claims.evals[tables::keccakt::V_OUT..][..OUTPUT_WORDS];
+    let scalars = |words: &[F192], weights: fn(&[verifier::E]) -> Vec<verifier::E>| -> Vec<F192> {
+        let words: Vec<_> = words.iter().map(to_scalar).collect();
+        weights(&words).into_iter().map(from_scalar).collect()
+    };
+    keccak_gkr::OutputClaim {
+        instance: claims.chi.clone(),
+        weights: scalars(out, verifier::keccak::output_weights),
+        value: out.iter().zip(out_evals).map(|(&w, &v)| w * v).sum(),
+        block_weights: scalars(input, verifier::keccak::input_weights),
+    }
+}
+
 fn finish_claims(
     l: &cpu::Layout,
     bus_claims: Vec<leaf::ColumnClaim>,
     table_claims: &[constraints::Claims],
-    r_pi: F128,
+    r_pi: F192,
+    public_input: [F192; 2],
 ) -> Vec<vm_core::pcs::StackClaim> {
-    let bus = bus_claims.into_iter().map(|c| (c.col, c.point));
-    let tables = (0..tables::N_TABLES).flat_map(|t| {
-        (GLOBAL_COLUMN_BASES[t]..GLOBAL_COLUMN_BASES[t] + TABLE_WIDTHS[t])
-            .filter(|&col| !matches!(keccak_value(col), Some(KeccakLane::Output(_))))
-            .map(move |col| (col, table_claims[t].chi.clone()))
-    });
-    let mut point = vec![F128::ZERO; l.placements[MEMORY_0].n_vars];
+    let mut claims = bus_claims;
+    claims.reserve(N_COLUMNS - NUM_GLOBAL_COLUMNS);
+    for (t, table) in tables::tables().iter().enumerate() {
+        for c in 0..table.n_committed_columns() {
+            let col = GLOBAL_COLUMN_BASES[t] + c;
+            if keccak_column(col).is_some_and(KeccakColumn::is_virtual) {
+                continue;
+            }
+            claims.push(leaf::ColumnClaim {
+                col,
+                point: table_claims[t].chi.clone(),
+                value: table_claims[t].evals[c],
+            });
+        }
+    }
+    let [a, b] = public_input;
+    let limbs = [(a.c0, b.c0), (a.c1, b.c1), (a.c2, b.c2)];
+    let mut point = vec![F192::ZERO; l.window(MEMORY_0).1];
     point[0] = r_pi;
-    let pi = [MEMORY_0, MEMORY_1].map(|col| (col, point.clone()));
-    (bus.chain(tables).chain(pi))
-        .map(|(col, point)| slot_claim(l, col, point))
+    for col in [MEMORY_0, MEMORY_1, MEMORY_2] {
+        let (x, y) = limbs[col - MEMORY_0];
+        claims.push(leaf::ColumnClaim {
+            col,
+            point: point.clone(),
+            value: primitives::multilinear::interp_k(F64(x), F64(y), r_pi),
+        });
+    }
+    claims
+        .into_iter()
+        .map(|c| {
+            if let Some(KeccakColumn::Slot(slot)) = keccak_column(c.col) {
+                return vm_core::pcs::StackClaim::Point {
+                    offset: l.window(QKECCAK).0 + (slot << c.point.len()),
+                    low_point: c.point,
+                    value: c.value,
+                };
+            }
+            vm_core::pcs::StackClaim::Point {
+                offset: l.window(c.col).0,
+                low_point: c.point,
+                value: c.value,
+            }
+        })
         .collect()
 }
 
-/// Upstream: `cpu/mod.rs`'s `slot_claim`, lines 293-310.
-fn slot_claim(l: &cpu::Layout, col: usize, point: Vec<F128>) -> vm_core::pcs::StackClaim {
-    let offset = match keccak_value(col) {
-        Some(KeccakLane::Slot(slot)) => l.placements[QKECCAK].offset + (slot << point.len()),
-        _ => l.placements[col].offset,
-    };
-    vm_core::pcs::StackClaim {
-        offset,
-        low_point: point,
-    }
-}
-
-/// The mean time of upstream's stable prover on the chain program, and of each of its stages,
-/// from the spans `stage!` opens, on a pool of `threads`.
 fn time(steps: usize, rate: usize, threads: usize, passes: usize) {
     parallel::set_num_threads(threads);
     parallel::init();
@@ -408,7 +529,7 @@ fn time(steps: usize, rate: usize, threads: usize, passes: usize) {
         let mean = start.elapsed() / passes as u32;
         let stats = stats.unwrap();
         println!(
-            "upstream stable: chain{steps} at rate {rate}, {threads} threads: {} us a proof ({} cycles)",
+            "upstream prover: chain{steps} at rate {rate}, {threads} threads: {} us a proof ({} cycles)",
             mean.as_micros(),
             stats.cycles
         );
@@ -420,8 +541,6 @@ fn time(steps: usize, rate: usize, threads: usize, passes: usize) {
     });
 }
 
-/// The spans of `stage!`, upstream's stages. A span of one of these names inside another is not
-/// a stage: the opening commits its deeper levels in a span named `Commit`.
 const STAGES: [&str; 7] = [
     "Execute program",
     "Build witness",
@@ -432,11 +551,9 @@ const STAGES: [&str; 7] = [
     "PCS open",
 ];
 
-/// A `tracing` subscriber that adds up the time spent in each stage, outermost spans only.
 struct StageTimes {
     stages: std::sync::Arc<std::sync::Mutex<HashMap<String, Duration>>>,
     open: std::sync::Mutex<HashMap<u64, (String, Instant)>>,
-    /// The stage spans entered and not yet exited, outermost first.
     entered: std::sync::Mutex<Vec<u64>>,
 }
 
@@ -456,9 +573,7 @@ impl tracing::Subscriber for StageTimes {
     }
 
     fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
     fn event(&self, _: &tracing::Event<'_>) {}
 
     fn enter(&self, span: &tracing::span::Id) {

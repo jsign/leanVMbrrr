@@ -1,10 +1,10 @@
-//! Upstream's polynomial commitment (`stable_pcs`): the additive NTT, the prover's Merkle helpers
+//! Upstream's polynomial commitment (`pcs`): the additive NTT, the prover's Merkle helpers
 //! (`fiat_shamir_prover::merkle`), and whole commitments and openings of stacks.
 //!
 //!     cargo run --release --bin pcs -- <output directory>
 //!
-//! Every file is a sequence of little-endian `u64` words. An `E` is two words, `c0` then `c1`, a
-//! digest four words, its bytes in order. A list is its count, one word, then its entries.
+//! Every file is a sequence of little-endian `u64` words. An `E` is three words, `c0`, `c1`, then
+//! `c2`, a digest four words, its bytes in order. A list is its count, one word, then its entries.
 //!
 //! The inputs are drawn from SplitMix64 (the reference algorithm: add `0x9E3779B97F4A7C15`, then
 //! the two multiply-xorshift rounds), and every input is in the files except the stacks of
@@ -26,29 +26,29 @@
 //!   count (`u64`) and its pruned opening bytes zero-padded to whole words. The node `i` of level `l`
 //!   is `hash_words([l, i, 0x6e6f6465])`, and word `j` of row `q` is `q << 32 | j << 8 | 0x5a`.
 //!
-//! `open_<log_n>_<log_inv_rate>.bin`: a stack committed with `commit` then opened with `open`, as
-//! `lean_vm_core` drives them, on a `ProverState` seeded with the IV and the public input:
+//! `open_<log_n>_<log_inv_rate>.bin`: a stack committed with `whir::commit` + `ood::ood_sample`
+//! then opened with `open_batch_mixed_whir_stacked`, as `lean_vm_core` drives them, on a
+//! `ProverState` seeded with the IV and the public input:
 //!
 //! - `log_n, log_inv_rate, lanes, stack_seed`, then the IV and the public input, four words each;
-//! - the point claims as a list, each `offset, variables`, then its `variables` coordinates;
+//! - the point claims as a list, each `offset, variables`, its `variables` coordinates, and its
+//!   claimed value (`E`);
 //! - the ring-switched claims: `offset, count, variables`, then `count` points of `variables`
 //!   coordinates each;
 //! - the root `commit` sent (four words), and `ProverState::into_proof` as its byte count and its
 //!   bytes, zero-padded to whole words.
-//!
-//! The stack is `lanes << (log_n - 6)` words, from SplitMix64 seeded with `stack_seed`, a block of
-//! 64 words at a time: a draw `d` picks the block's kind by `d % 8`, `0` all zero, `1` a copy of
-//! the block before (zero for the first), `2` each word a draw's low byte, anything else each word
-//! a draw.
 
 use std::fs;
 use std::path::Path;
 
+use fiat_shamir_prover::ProverState;
 use fiat_shamir_prover::merkle::{hash_words, open as open_paths};
-use stable_pcs::ntt::AdditiveNttF64;
-use stable_pcs::{RingSwitchOpen, StackClaim, commit, open};
-use stable_primitives::field::{F64, F128};
-use stable_primitives::transcript::ProverState;
+use pcs::ntt::AdditiveNttF64;
+use pcs::ood::ood_sample;
+use pcs::stack_open::{RingSwitchClaim, RingSwitchOpen, StackClaim, open_batch_mixed_whir_stacked};
+use pcs::whir::commit as whir_commit;
+use primitives::field::{F64, F192};
+use primitives::multilinear::mle_eval_par;
 
 struct SplitMix64(u64);
 
@@ -65,8 +65,8 @@ impl SplitMix64 {
         (0..n).map(|_| F64(self.next())).collect()
     }
 
-    fn elements(&mut self, n: usize) -> Vec<F128> {
-        (0..n).map(|_| F128::new(self.next(), self.next())).collect()
+    fn elements(&mut self, n: usize) -> Vec<F192> {
+        (0..n).map(|_| F192::new(self.next(), self.next(), self.next())).collect()
     }
 }
 
@@ -83,11 +83,12 @@ impl Out {
         }
     }
 
-    fn elements(&mut self, values: &[F128]) {
+    fn elements(&mut self, values: &[F192]) {
         for value in values {
-            let [c0, c1] = value.to_limbs();
+            let [c0, c1, c2] = value.to_limbs();
             self.word(c0);
             self.word(c1);
+            self.word(c2);
         }
     }
 
@@ -129,7 +130,6 @@ fn ntt(directory: &Path) {
         }
     }
 
-    // `dim, log_d, lanes`: one lane and several, each domain matching `dim`.
     let inverses = [
         (1usize, 1usize, 1usize),
         (3, 3, 2),
@@ -153,9 +153,6 @@ fn ntt(directory: &Path) {
         out.words(&data);
     }
 
-    // `dim, log_d, lanes, log_inv_rate`: small shapes, every rate and the lane counts the
-    // commitments use, and cosets past `CHUNK` (2^14 words), which take the multi-layer passes of
-    // `RUN` (2^7) words.
     let encodes = [
         (1usize, 1usize, 1usize, 0usize),
         (1, 1, 1, 1),
@@ -199,7 +196,6 @@ fn merkle(directory: &Path) {
     let mut rng = SplitMix64(0x6d65_726b_6c65);
     let mut out = Out(Vec::new());
 
-    // Across the sponge's 17-word rate: one block, a full block, and two.
     let lengths = [0usize, 1, 2, 4, 16, 17, 18, 33, 34, 35, 64];
     out.word(lengths.len() as u64);
     for length in lengths {
@@ -212,7 +208,6 @@ fn merkle(directory: &Path) {
         out.bytes(&digest);
     }
 
-    // `num_leaves, row_words`, positions repeated and in any order.
     let cases = [
         (1usize, 4usize),
         (2, 1),
@@ -259,17 +254,29 @@ fn stack_words(seed: u64, len: usize) -> Vec<F64> {
     words
 }
 
-/// The kinds of point claims the VM makes, placed as `stack_open`'s own tests place them:
-/// inside one lane and spanning lanes, a low point shared at separated offsets and by two
-/// lanes, claims on `q_keccak`, the public input's points, one over the whole stack and one past
-/// the committed lanes.
-fn point_claims(rng: &mut SplitMix64, log_n: usize, lanes: usize, ring: (usize, usize)) -> Vec<StackClaim> {
+fn eval_slice(stack: &[F64], offset: usize, point: &[F192]) -> F192 {
+    let len = 1usize << point.len();
+    let start = offset.min(stack.len());
+    let end = (offset + len).min(stack.len());
+    let slice = &stack[start..end];
+    if slice.len() == len {
+        mle_eval_par(slice, point)
+    } else if slice.is_empty() {
+        F192::ZERO
+    } else {
+        let mut padded = vec![F64::ZERO; len];
+        padded[..slice.len()].copy_from_slice(slice);
+        mle_eval_par(&padded, point)
+    }
+}
+
+fn point_claims(rng: &mut SplitMix64, stack: &[F64], log_n: usize, lanes: usize, ring: (usize, usize)) -> Vec<StackClaim> {
     let lane_vars = log_n - 6;
     let (lane_block, n) = (1usize << lane_vars, 1usize << log_n);
     let (used, last) = (lanes * lane_block, (lanes - 1) * lane_block);
     let separated = rng.elements(10);
     let shared = rng.elements(lane_vars);
-    let mut shapes: Vec<(usize, usize, Option<Vec<F128>>)> = vec![
+    let mut shapes: Vec<(usize, usize, Option<Vec<F192>>)> = vec![
         (1024, 10, Some(separated.clone())),
         (6144, 10, Some(separated)),
         (last, lane_vars, Some(shared.clone())),
@@ -291,7 +298,7 @@ fn point_claims(rng: &mut SplitMix64, log_n: usize, lanes: usize, ring: (usize, 
         let vars = lane_vars - (rng.next() % 4) as usize;
         let offset = (rng.next() as usize % (n >> vars)) << vars;
         let point = (k % 6 == 5).then(|| {
-            let mut point = vec![F128::ZERO; vars];
+            let mut point = vec![F192::ZERO; vars];
             point[0] = rng.elements(1)[0];
             point
         });
@@ -302,9 +309,14 @@ fn point_claims(rng: &mut SplitMix64, log_n: usize, lanes: usize, ring: (usize, 
     shapes
         .into_iter()
         .filter(|&(offset, vars, _)| offset + (1 << vars) <= n)
-        .map(|(offset, vars, point)| StackClaim {
-            offset,
-            low_point: point.unwrap_or_else(|| rng.elements(vars)),
+        .map(|(offset, vars, point)| {
+            let low_point = point.unwrap_or_else(|| rng.elements(vars));
+            let value = eval_slice(stack, offset, &low_point);
+            StackClaim::Point {
+                offset,
+                low_point,
+                value,
+            }
         })
         .collect()
 }
@@ -332,15 +344,26 @@ fn open_case(directory: &Path, case: (usize, usize, usize, (usize, usize, usize)
     let iv: [u64; 4] = std::array::from_fn(|_| rng.next());
     let public_input: [u64; 4] = std::array::from_fn(|_| rng.next());
     let stack = stack_words(stack_seed, lanes << (log_n - 6));
-    let claims = point_claims(&mut rng, log_n, lanes, (ring_offset, ring_vars));
+    let claims = point_claims(&mut rng, &stack, log_n, lanes, (ring_offset, ring_vars));
+    let ring_points: Vec<Vec<F192>> = (0..ring_count).map(|_| rng.elements(ring_vars)).collect();
     let ring = RingSwitchOpen {
         offset: ring_offset,
-        points: (0..ring_count).map(|_| rng.elements(ring_vars)).collect(),
+        claims: ring_points
+            .iter()
+            .map(|p| RingSwitchClaim {
+                suffix_point: p.clone(),
+                s_hat_v: None,
+            })
+            .collect(),
     };
 
+    let cfg = verifier::derive_config(log_n, log_inv_rate).expect("whir config");
     let mut state = ProverState::new(iv, public_input);
-    let committed = commit(&mut state, &stack, log_n, log_inv_rate);
-    open(&mut state, committed, stack, &claims, &ring);
+    let (commitment, prover_data) = whir_commit(&stack, log_n, log_inv_rate);
+    state.add_root(&commitment.root);
+    let ood = ood_sample(&mut state, &stack, log_n);
+    let all_claims = [claims.as_slice(), &[ood]].concat();
+    open_batch_mixed_whir_stacked(&mut state, log_n, stack, prover_data, &cfg, &all_claims, &ring);
     let wire = state.into_proof();
 
     let mut out = Out(Vec::new());
@@ -353,19 +376,24 @@ fn open_case(directory: &Path, case: (usize, usize, usize, (usize, usize, usize)
     }
     out.word(claims.len() as u64);
     for claim in &claims {
-        out.word(claim.offset as u64);
-        out.word(claim.low_point.len() as u64);
-        out.elements(&claim.low_point);
+        let StackClaim::Point {
+            offset,
+            low_point,
+            value,
+        } = claim;
+        out.word(*offset as u64);
+        out.word(low_point.len() as u64);
+        out.elements(low_point);
+        out.elements(&[*value]);
     }
-    for word in [ring.offset, ring.points.len(), ring_vars] {
+    for word in [ring.offset, ring_points.len(), ring_vars] {
         out.word(word as u64);
     }
-    for point in &ring.points {
+    for point in &ring_points {
         out.elements(point);
     }
-    // `commit` sends the root first, as its two scalars, the digest's four words.
     assert!(wire.len() >= 32);
-    out.bytes(&wire[..32]);
+    out.bytes(&commitment.root);
     out.word(wire.len() as u64);
     out.bytes(&wire);
     out.write(directory, &format!("open_{log_n}_{log_inv_rate}.bin"));

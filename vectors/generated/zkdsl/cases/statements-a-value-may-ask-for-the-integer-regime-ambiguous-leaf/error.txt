@@ -1,1 +1,1 @@
-line 3: const(...) reads its operators as integer arithmetic, but it cannot reinterpret `Var("n")`, which is the integer 5 and the value 0x0:0x1: two different numbers. Bind it in one regime and name that one
+line 3: const(...) reads its operators as integer arithmetic, but it cannot reinterpret `Var("n")`, which is the integer 5 and the value 0x0:0x0:0x1: two different numbers. Bind it in one regime and name that one

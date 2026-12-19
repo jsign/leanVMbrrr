@@ -1,0 +1,4 @@
+A = [,]
+
+def main():
+    return

@@ -1,0 +1,1 @@
+line 3: keccak_row's flags write a 2-cell out, got 3 cells

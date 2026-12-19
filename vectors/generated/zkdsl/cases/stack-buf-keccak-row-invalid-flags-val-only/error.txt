@@ -1,0 +1,1 @@
+line 3: keccak_row's flags KeccakFlags { in_odd: false, out_odd: false, val: true, state: false, two: false, place: None } combine as no bytecode word may (`verifier::keccak_flags_are_valid`)

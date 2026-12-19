@@ -6,8 +6,8 @@
 //! the helpers and constants it needs. `determinism.rs` and `py_source.rs`'s `all_py_programs` only
 //! read `tests/programs/`, whose programs `zkdsl.rs` compiles on its own, so they add no case.
 
-use stable_primitives::field::F128;
-use stable_primitives::hash::{STATE_LANES, keccak_f};
+use fiat_shamir_prover::FiatShamirState;
+use primitives::field::F192;
 
 /// The entry point a case goes through.
 pub enum Kind {
@@ -78,10 +78,10 @@ fn vm(run: &str, source: &str) -> Case {
     }
 }
 
-/// `tests/suite/common/mod.rs`'s `f128_literal`, where `lean_vm_core::cpu::to_scalar(&x)` is
-/// `E::new(x.c0, x.c1)`.
-fn f128_literal(x: F128) -> String {
-    zkdsl_compiler::f128_literal(verifier::E::new(x.c0, x.c1))
+/// `tests/suite/common/mod.rs`'s `word_literal`, where `lean_vm_core::cpu::to_scalar(&x)` is
+/// `E::new(x.c0, x.c1, x.c2)`.
+fn word_literal(x: F192) -> String {
+    zkdsl_compiler::word_literal(verifier::E::new(x.c0, x.c1, x.c2))
 }
 
 pub fn all() -> Vec<Case> {
@@ -1024,9 +1024,9 @@ fn miscompiles(cases: &mut Vec<Case>) {
             "its StackBuf destination has 1",
         ),
         (
-            "cap-and-pad-tail",
-            "def main():\n    s = StackBuf(13)\n    keccak([0, 0], [0, 0], s)\n    t = StackBuf(4)\n    o = StackBuf(13)\n    keccak([0, 0], [0, 0], o, tail=t, cap=s, pad_tail=1)\n    return\n",
-            "takes no len= or pad_tail=",
+            "state-and-len",
+            "def main():\n    s = StackBuf(13)\n    keccak_cells([0, 0], s, final=0)\n    t = StackBuf(4)\n    o = StackBuf(13)\n    keccak([0, 0], [0, 0], o, tail=t, state=s, len=64)\n    return\n",
+            "takes no len=",
         ),
     ] {
         cases.push(parse(&format!("{name}-{tag}"), src, Expect::CompileError(want)));
@@ -1063,6 +1063,33 @@ fn miscompiles(cases: &mut Vec<Case>) {
         "def main():\n    x = 1\n    if x == 1:\n        return\n    assert x == 2\n    return\n",
         Expect::CompileError("`return` in `main` is allowed only as its last statement"),
     ));
+    // miscompiles.rs, parameter_of_main_is_rejected
+    cases.push(parse(
+        "miscompiles-parameter-of-main-is-rejected",
+        "def main(x):\n    assert x == 5\n    return\n",
+        Expect::CompileError("`main` takes no parameters"),
+    ));
+    // miscompiles.rs, empty_constant_array_element_is_rejected
+    for (tag, list) in [("mid", "[1, , 3]"), ("lead", "[, 1]"), ("double-trail", "[1, 3,,]"), ("only-comma", "[,]")] {
+        cases.push(parse(
+            &format!("miscompiles-empty-constant-array-{tag}"),
+            &format!("A = {list}\n\ndef main():\n    return\n"),
+            Expect::ParseError("empty element"),
+        ));
+    }
+    cases.push(replacements(
+        "miscompiles-empty-constant-array-placeholder",
+        "Z = [1, Z1_PLACEHOLDER, 3]\n\ndef main():\n    return\n",
+        &[("Z1_PLACEHOLDER", "")],
+        Expect::ParseError("empty element"),
+    ));
+    for (tag, list) in [("empty", "[]"), ("spaces", "[ ]"), ("trailing-comma", "[1, 3,]")] {
+        cases.push(parse(
+            &format!("miscompiles-constant-array-ok-{tag}"),
+            &format!("A = {list}\n\ndef main():\n    return\n"),
+            Expect::Ok,
+        ));
+    }
     // miscompiles.rs, zero_power_evaluates_its_base
     cases.push(parse(
         "miscompiles-zero-power-evaluates-its-base",
@@ -1766,10 +1793,10 @@ def probe(v):
 }
 
 /// `stack_buf.rs`'s `hash_cells`, lines 19 to 25.
-fn hash_cells(bytes: &[u8]) -> [F128; 2] {
-    let d = stable_primitives::hash::hash(bytes);
+fn hash_cells(bytes: &[u8]) -> [F192; 2] {
+    let d = primitives::hash::hash(bytes);
     let word = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
-    [F128::new(word(0), word(8)), F128::new(word(16), word(24))]
+    [F192::new(word(0), word(8), 0), F192::new(word(16), word(24), 0)]
 }
 
 /// `stack_buf.rs`'s `scalar_cells`, lines 27 to 33.
@@ -1837,8 +1864,8 @@ def main():
     let bytes = scalar_cells(1..=9);
     let two = hash_cells(&bytes[..136]);
     let src = src
-        .replace("TWO_0", &f128_literal(two[0]))
-        .replace("TWO_1", &f128_literal(two[1]));
+        .replace("TWO_0", &word_literal(two[0]))
+        .replace("TWO_1", &word_literal(two[1]));
     cases.push(parse("stack-buf-keccak-full-final-block", &src, Expect::Ok));
     // stack_buf.rs, keccak_pad_inside_a_word
     cases.push(parse(
@@ -1877,8 +1904,8 @@ def main():
 ";
     let heap = hash_cells(&scalar_cells(1..=16));
     let src = src
-        .replace("HEAP_0", &f128_literal(heap[0]))
-        .replace("HEAP_1", &f128_literal(heap[1]));
+        .replace("HEAP_0", &word_literal(heap[0]))
+        .replace("HEAP_1", &word_literal(heap[1]));
     cases.push(parse("stack-buf-keccak-cells-hashes-the-run", &src, Expect::Ok));
     // stack_buf.rs, keccak_cells_of_a_comprehension
     cases.push(parse(
@@ -1971,29 +1998,6 @@ fn stack_buf_keccak_options(cases: &mut Vec<Case>) {
         "def main():\n    out = StackBuf(2)\n    keccak([1, 2], [3, 4], out, len=40)\n    return\n",
         Expect::CompileError("keccak len= 40 ends before message cell 3, which is not a literal 0"),
     ));
-    // stack_buf.rs, keccak_pad_tail_in_place
-    cases.push(parse(
-        "stack-buf-keccak-pad-tail-in-place",
-        "\
-def main():
-    kids = StackBuf(5)
-    kids[0] = 4
-    kids[1] = 5
-    out = StackBuf(2)
-    keccak([1, 2], [3, kids[0]], out, tail=kids[1:5], len=80, pad_tail=1)
-    p = 1
-    p[1] = out[0]
-    p[GEN] = out[1]
-    return
-",
-        Expect::Ok,
-    ));
-    // stack_buf.rs, keccak_pad_tail_of_a_list_is_rejected
-    cases.push(parse(
-        "stack-buf-keccak-pad-tail-of-a-list-is-rejected",
-        "def main():\n    out = StackBuf(2)\n    keccak([1, 2], [3, 4], out, tail=[5, 0, 0, 0], len=80, pad_tail=1)\n    return\n",
-        Expect::CompileError("keccak pad_tail=1 needs tail= a StackBuf slice"),
-    ));
     // stack_buf.rs, keccak_cells_non_final_len_is_rejected
     cases.push(parse(
         "stack-buf-keccak-cells-non-final-len-is-rejected",
@@ -2004,7 +2008,115 @@ def main():
     cases.push(parse(
         "stack-buf-keccak-short-state-is-rejected",
         "def main():\n    st = [1, 2]\n    out = StackBuf(2)\n    keccak_cells([1, 2], out, state=st)\n    return\n",
-        Expect::CompileError("keccak_cells state= must be the 13-cell run a previous keccak wrote"),
+        Expect::CompileError("a keccak state is a 13-cell run, or a pointer to one"),
+    ));
+    // stack_buf.rs, keccak_row_continues_a_state
+    cases.push(parse(
+        "stack-buf-keccak-row-continues-a-state",
+        "\
+def main():
+    st = StackBuf(13)
+    keccak_row([1, 2, 3, 4, 5, 6, 7, 8, 9], st, state=1, out_odd=1)
+    m = StackBuf(9)
+    for k in unroll(0, 9):
+        m[k] = st[k] + const(k + 10)
+    out = StackBuf(2)
+    keccak_row([m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]], out, cap=st[9:13], odd=1, two=1)
+    p = 1
+    p[1] = out[0]
+    p[GEN] = out[1]
+    return
+",
+        Expect::Ok,
+    ));
+    // stack_buf.rs, keccak_row_invalid_flags_are_rejected
+    for (tag, flags) in [
+        ("val-only", "val=1"),
+        ("state-place", "state=1, place=0"),
+        ("state-two", "state=1, two=1"),
+        ("odd-val", "odd=1, val=1, state=1"),
+        ("out-odd-two", "out_odd=1, two=1"),
+    ] {
+        cases.push(parse(
+            &format!("stack-buf-keccak-row-invalid-flags-{tag}"),
+            &format!("def main():\n    out = StackBuf(13)\n    keccak_row([0, 0, 0, 0, 0, 0, 0, 0, 0], out, {flags})\n    return\n"),
+            Expect::CompileError("combine as no bytecode word may"),
+        ));
+    }
+    // stack_buf.rs, keccak_row_place_14_writes_three_cells
+    let place14 = |out: &str, x0: &str| {
+        format!("def main():\n    s = StackBuf(4)\n    out = StackBuf(3)\n    keccak_row([0, 0, 0, 0, 0, 0, 0, 0, 0], {out}, x0={x0}, x1=[1, 0], val=1, place=14)\n    return\n")
+    };
+    cases.push(parse("stack-buf-keccak-row-place-14-ok", &place14("out", "s[0:2]"), Expect::Ok));
+    cases.push(parse(
+        "stack-buf-keccak-row-place-14-short-out",
+        &place14("out[0:2]", "s[0:2]"),
+        Expect::CompileError("write a 3-cell out, got 2 cells"),
+    ));
+    cases.push(parse(
+        "stack-buf-keccak-row-place-14-overlap",
+        &place14("s[0:3]", "s[2:4]"),
+        Expect::CompileError("a keccak writes a cell it reads"),
+    ));
+    // stack_buf.rs, keccak_row_reads_that_must_be_zero
+    let reads_zero = |cell3: &str, cell4: &str| {
+        format!("def main():\n    s = StackBuf(2)\n    z = StackBuf(4)\n    z[0] = 0\n    z[1] = 5\n    out = StackBuf(2)\n    keccak_row([1, 2, 3, {cell3}, {cell4}, z[1], z[2], z[3], 0], out, x0=s, val=1, place=0)\n    return\n")
+    };
+    cases.push(parse("stack-buf-keccak-row-reads-zero-ok-0", &reads_zero("0", "z[0]"), Expect::Ok));
+    cases.push(parse("stack-buf-keccak-row-reads-zero-ok-1", &reads_zero("z[0]", "0"), Expect::Ok));
+    for (tag, c3, c4, msg) in [
+        ("s0", "s[0]", "0", "reads message cell 3 as value bytes"),
+        ("z1", "0", "z[1]", "reads message cell 4 as value bytes"),
+        ("one", "1", "0", "reads message cell 3 as value bytes"),
+    ] {
+        cases.push(parse(
+            &format!("stack-buf-keccak-row-reads-zero-bad-{tag}"),
+            &reads_zero(c3, c4),
+            Expect::CompileError(msg),
+        ));
+    }
+    for (tag, slot) in [("x0", "x0=s"), ("x1", "x1=[0, 0]")] {
+        cases.push(parse(
+            &format!("stack-buf-keccak-row-slot-without-val-{tag}"),
+            &format!("def main():\n    s = StackBuf(2)\n    out = StackBuf(2)\n    keccak_row([0, 0, 0, 0, 0, 0, 0, 0, 0], out, {slot}, two=1)\n    return\n"),
+            Expect::CompileError("is read only under val=1"),
+        ));
+    }
+    // stack_buf.rs, keccak_row_out_longer_than_written_is_rejected
+    cases.push(parse(
+        "stack-buf-keccak-row-out-longer-than-written",
+        "def main():\n    out = StackBuf(3)\n    keccak_row([0, 0, 0, 0, 0, 0, 0, 0, 0], out, two=1)\n    return\n",
+        Expect::CompileError("keccak_row's flags write a 2-cell out, got 3 cells"),
+    ));
+    // stack_buf.rs, keccak_out_over_its_reads_is_rejected
+    for (tag, src) in [
+        ("state", "def main():\n    s = StackBuf(13)\n    keccak_cells([0, 0], s, final=0)\n    keccak([0, 0], [0, 0], s, state=s)\n    return\n"),
+        ("cap", "def main():\n    t = StackBuf(13)\n    keccak_row([0, 0, 0, 0, 0, 0, 0, 0, 0], t, cap=t[9:13], state=1)\n    return\n"),
+        ("x1", "def main():\n    t = StackBuf(3)\n    keccak_row([0, 0, 0, 0, 0, 0, 0, 0, 0], t[0:2], x1=t[1:3], val=1, two=1)\n    return\n"),
+    ] {
+        cases.push(parse(
+            &format!("stack-buf-keccak-out-over-reads-{tag}"),
+            src,
+            Expect::CompileError("a keccak writes a cell it reads"),
+        ));
+    }
+    // statements.rs, a_literal_reaches_the_top_limb
+    let top_limb_src = "\
+Y2 = 340282366920938463463374607431768211456
+
+def main():
+    y = 18446744073709551616
+    assert Y2 == y * y
+    p = GEN ** 0
+    p[1] = Y2
+    p[GEN] = 6277101735386680763835789423207666416102355444464034512895
+    return
+";
+    cases.push(parse("statements-a-literal-reaches-the-top-limb", top_limb_src, Expect::Ok));
+    cases.push(parse(
+        "statements-a-literal-past-192-bits",
+        &top_limb_src.replace("512895", "512896"),
+        Expect::ParseError("spells no word"),
     ));
 }
 
@@ -3164,61 +3276,79 @@ def main():
     }
 }
 
-/// `transcript_helpers.rs`'s `SRC`, lines 12 to 41. `vm.rs`'s copy is the same text.
+/// `transcript_helpers.rs`'s `SRC`. `vm.rs`'s copy is the same text.
 const TRANSCRIPT_SRC: &str = r#"
 from snark_lib import *
 
 Y = 18446744073709551616
+Y2 = 340282366920938463463374607431768211456
 
 @inline
-def challenge_from_state(state):
-    return state[0]
+def challenge(c0, c1):
+    return c0 + Y2 * c1
 
 @inline
 def fs_pack(rate, k: Const, x, tag):
-    rate[2 * k] = x
-    rate[2 * k + 1] = Y * tag
+    limbs = StackBuf(3)
+    hint_limbs(limbs, x)
+    assert_in_k(limbs[0], limbs[1])
+    assert_in_k(limbs[2], tag)
+    rate[2 * k] = limbs[0] + Y * limbs[1]
+    rate[2 * k + 1] = limbs[2] + Y * tag
+    assert x == rate[2 * k] + Y2 * limbs[2]
     return
 
 def main():
-    seed = [CAP_0, CAP_1, CAP_2, CAP_3, CAP_4]
+    seed = StackBuf(13)
+    keccak_cells([SEED_0, SEED_1, 0, 0], seed, final=0)
     rate = StackBuf(2)
     fs_pack(rate, 0, X_LIT, 1)
     sp = StackBuf(13)
-    keccak(rate[0:2], [0, 0], sp, cap=seed)
-    first = challenge_from_state(sp)
+    keccak(rate[0:2], [0, 0], sp, state=seed)
+    first = challenge(sp[0], sp[1])
     nxt = StackBuf(13)
-    keccak([0, 0], [0, 0], nxt, cap=sp)
-    second = challenge_from_state(nxt)
+    keccak([0, 0], [0, 0], nxt, state=sp)
+    second = challenge(nxt[0], nxt[1])
     p = GEN ** 0
     p[1] = first
     p[GEN] = second
     return
 "#;
 
-/// `transcript_helpers.rs`'s `guest_transcript_step_matches_the_native_duplex`, lines 192 to
-/// 203: `SRC` with the capacity cells of a fixed state and the scalar `[5, 6]` filled in.
+fn transcript_source_for(src: &str) -> String {
+    let seed: [u64; 4] = std::array::from_fn(|i| 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(i as u64 + 1));
+    let x = F192::new(5, 6, 7);
+    let mut fs = FiatShamirState::new(seed, [0; 4]);
+    fs.observe(x);
+    let _ = (fs.sample(), fs.sample());
+    src.replace("X_LIT", &word_literal(x))
+        .replace("SEED_0", &word_literal(F192::new(seed[0], seed[1], 0)))
+        .replace("SEED_1", &word_literal(F192::new(seed[2], seed[3], 0)))
+}
+
 fn transcript_source() -> String {
-    let mut state: [u64; STATE_LANES] = std::array::from_fn(|i| 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(i as u64 + 1));
-    keccak_f(&mut state);
-    let cap: [F128; 5] = std::array::from_fn(|c| match c {
-        0 => F128::new(state[16], 0),
-        _ => F128::new(state[15 + 2 * c], state[16 + 2 * c]),
-    });
-    let mut src = TRANSCRIPT_SRC.replace("X_LIT", &f128_literal(F128::new(5, 6)));
-    for (c, x) in cap.into_iter().enumerate() {
-        src = src.replace(&format!("CAP_{c}"), &f128_literal(x));
-    }
-    src
+    transcript_source_for(TRANSCRIPT_SRC)
 }
 
 fn transcript_helpers(cases: &mut Vec<Case>) {
-    // transcript_helpers.rs, guest_transcript_step_matches_the_native_duplex
+    // transcript_helpers.rs, guest_transcript_step_matches_the_prover_transcript
     cases.push(parse(
-        "transcript-helpers-guest-transcript-step-matches-the-native-duplex",
+        "transcript-helpers-guest-transcript-step-matches-the-prover-transcript",
         &transcript_source(),
         Expect::Ok,
     ));
+    for (tag, state) in [("slice", "sp[0:13]"), ("ptr", "sp")] {
+        let heap = TRANSCRIPT_SRC
+            .replace("    sp = StackBuf(13)\n", "    sp = HeapBuf(13)\n")
+            .replace("[0, 0], sp, state=seed)", "[0, 0], sp[0:13], state=seed)")
+            .replace("challenge(sp[0], sp[1])", "challenge(sp[1], sp[GEN])")
+            .replace("state=sp)", &format!("state={state})"));
+        cases.push(parse(
+            &format!("transcript-helpers-duplex-step-through-the-heap-{tag}"),
+            &transcript_source_for(&heap),
+            Expect::Ok,
+        ));
+    }
 }
 
 fn vm_proofs(cases: &mut Vec<Case>) {
@@ -3352,9 +3482,9 @@ fn vm_bit_hints(cases: &mut Vec<Case>) {
     let runtime = digits("GEN ** 4").replace("def main():\n", "def main():\n    s = GEN ** 4\n");
     let runtime = runtime.replace("4, 4, GEN ** 4)", "4, 4, s)");
     cases.push(vm("decompose-digits-exponent-runtime-start", &runtime));
-    let limbs = "def main():\n    l = StackBuf(2)\n    v = 18446744073709551616 * 7 + 5\n    \
-                 hint_f128_limbs(l, v)\n    assert l[0] == 5\n    assert l[1] == 7\n    return\n";
-    cases.push(vm("f128-limbs", limbs));
+    let limbs = "def main():\n    l = StackBuf(3)\n    v = 340282366920938463463374607431768211456 * 9 + 18446744073709551616 * 7 + 5\n    \
+                 hint_limbs(l, v)\n    assert l[0] == 5\n    assert l[1] == 7\n    assert l[2] == 9\n    return\n";
+    cases.push(vm("field-limbs", limbs));
 }
 
 fn vm_statements(cases: &mut Vec<Case>) {

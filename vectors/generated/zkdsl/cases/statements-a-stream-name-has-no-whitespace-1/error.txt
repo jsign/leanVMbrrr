@@ -1,1 +1,1 @@
-line 3: hint_witness's stream name  "" must be non-empty, with no whitespace
+line 3: the stream name  "" must be non-empty, with no whitespace

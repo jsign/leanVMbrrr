@@ -7,16 +7,17 @@ name = "aggregation"
 version = "0.1.0"
 dependencies = [
  "claims",
+ "dispatch",
  "fiat_shamir_prover",
  "isa",
  "keccak256",
  "lean_da",
  "lean_sphincs",
+ "lean_vm_core",
  "lean_xmss",
+ "pcs",
+ "primitives",
  "rand",
- "stable_lean_vm_core",
- "stable_pcs",
- "stable_primitives",
  "tracing",
  "verifier",
  "zkdsl_compiler",
@@ -37,19 +38,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "experimental_parallel"
+name = "dispatch"
 version = "0.1.0"
 dependencies = [
- "libc",
-]
-
-[[package]]
-name = "experimental_primitives"
-version = "0.1.0"
-dependencies = [
- "experimental_parallel",
- "fiat_shamir_prover",
- "keccak256",
+ "isa",
+ "lean_vm_core",
+ "verifier",
 ]
 
 [[package]]
@@ -57,6 +51,8 @@ name = "fiat_shamir_prover"
 version = "0.1.0"
 dependencies = [
  "keccak256",
+ "parallel",
+ "primitives",
  "verifier",
 ]
 
@@ -84,12 +80,24 @@ name = "keccak256"
 version = "0.1.0"
 
 [[package]]
+name = "keccak_gkr"
+version = "0.1.0"
+dependencies = [
+ "fiat_shamir_prover",
+ "parallel",
+ "pcs",
+ "primitives",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
 name = "lean_da"
 version = "0.1.0"
 dependencies = [
  "keccak256",
- "stable_pcs",
- "stable_primitives",
+ "pcs",
+ "primitives",
  "tracing",
  "verifier",
 ]
@@ -99,6 +107,20 @@ name = "lean_sphincs"
 version = "0.1.0"
 dependencies = [
  "keccak256",
+]
+
+[[package]]
+name = "lean_vm_core"
+version = "0.1.0"
+dependencies = [
+ "fiat_shamir_prover",
+ "isa",
+ "keccak_gkr",
+ "parallel",
+ "pcs",
+ "primitives",
+ "tracing",
+ "verifier",
 ]
 
 [[package]]
@@ -125,22 +147,41 @@ name = "oracle"
 version = "0.0.0"
 dependencies = [
  "aggregation",
- "experimental_primitives",
+ "claims",
+ "dispatch",
  "fiat_shamir_prover",
  "isa",
  "keccak256",
+ "keccak_gkr",
  "lean_da",
  "lean_sphincs",
+ "lean_vm_core",
  "lean_xmss",
+ "parallel",
+ "pcs",
+ "primitives",
  "rand",
- "stable_keccak_gkr",
- "stable_lean_vm_core",
- "stable_parallel",
- "stable_pcs",
- "stable_primitives",
  "tracing",
  "verifier",
  "zkdsl_compiler",
+]
+
+[[package]]
+name = "parallel"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "pcs"
+version = "0.1.0"
+dependencies = [
+ "fiat_shamir_prover",
+ "parallel",
+ "primitives",
+ "tracing",
+ "verifier",
 ]
 
 [[package]]
@@ -156,6 +197,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
 dependencies = [
  "zerocopy",
+]
+
+[[package]]
+name = "primitives"
+version = "0.1.0"
+dependencies = [
+ "keccak256",
+ "parallel",
+ "verifier",
 ]
 
 [[package]]
@@ -209,56 +259,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
 dependencies = [
  "getrandom",
-]
-
-[[package]]
-name = "stable_keccak_gkr"
-version = "0.1.0"
-dependencies = [
- "fiat_shamir_prover",
- "stable_parallel",
- "stable_pcs",
- "stable_primitives",
- "tracing",
- "verifier",
-]
-
-[[package]]
-name = "stable_lean_vm_core"
-version = "0.1.0"
-dependencies = [
- "isa",
- "stable_keccak_gkr",
- "stable_parallel",
- "stable_pcs",
- "stable_primitives",
- "tracing",
- "verifier",
-]
-
-[[package]]
-name = "stable_parallel"
-version = "0.1.0"
-
-[[package]]
-name = "stable_pcs"
-version = "0.1.0"
-dependencies = [
- "fiat_shamir_prover",
- "stable_parallel",
- "stable_primitives",
- "tracing",
- "verifier",
-]
-
-[[package]]
-name = "stable_primitives"
-version = "0.1.0"
-dependencies = [
- "fiat_shamir_prover",
- "keccak256",
- "stable_parallel",
- "verifier",
 ]
 
 [[package]]

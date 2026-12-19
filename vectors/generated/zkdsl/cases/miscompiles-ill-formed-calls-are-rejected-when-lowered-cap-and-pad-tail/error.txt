@@ -1,1 +1,0 @@
-line 6: keccak cap= is an overwrite duplex step: it takes no len= or pad_tail=

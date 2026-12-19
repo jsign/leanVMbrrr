@@ -1,0 +1,1 @@
+line 4: a keccak writes a cell it reads: its out overlaps its message, state, cap or a value slot

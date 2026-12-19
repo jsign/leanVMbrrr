@@ -114,7 +114,7 @@ fn run(case: &zkdsl_cases::Case) -> Outcome {
     let parsed = match case.kind {
         zkdsl_cases::Kind::ParseConst => {
             return match zkdsl_compiler::parse_const(&case.source) {
-                Ok(value) => Outcome::Ok(None, zkdsl_compiler::f128_literal(value)),
+                Ok(value) => Outcome::Ok(None, zkdsl_compiler::word_literal(value)),
                 Err(error) => Outcome::ParseError(error),
             };
         }

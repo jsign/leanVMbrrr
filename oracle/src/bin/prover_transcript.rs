@@ -2,7 +2,7 @@
 //!
 //!     cargo run --release --bin prover_transcript -- <output directory>
 //!
-//! Every number is little-endian. An `E` is its two limbs, `c0` then `c1`.
+//! Every number is little-endian. An `E` is its three limbs, `c0`, `c1`, then `c2`.
 //!
 //! `script.bin`: the seed, the IV then the public input, 32 bytes each, then operations until the
 //! end of the file, each a tag byte and its payload:
@@ -13,16 +13,15 @@
 //! - `4` add_round_poly: the coefficient count, one byte, whether the eq weight was factored out,
 //!   one byte, then the coefficients.
 //! - `5` add_root: the 32 bytes of the root.
-//! - `6` grind_sample: the bits, one byte, a mask, one byte, then the `E` drawn. A challenge is
-//!   usable when `c0 & mask == 0`.
 //!
-//! `stream.bin`: the scalar stream of the proof the run leaves, an `E` each.
+//! `stream.bin`: the proof bytes the run leaves (no Merkle openings: scalars of 24 bytes and
+//! roots of 32 bytes).
 
 use std::fs;
 use std::path::Path;
 
-use fiat_shamir_prover::{ProverState, Sequential};
-use verifier::E;
+use fiat_shamir_prover::ProverState;
+use primitives::field::F192;
 
 struct SplitMix64(u64);
 
@@ -35,14 +34,15 @@ impl SplitMix64 {
         z ^ (z >> 31)
     }
 
-    fn element(&mut self) -> E {
-        E::new(self.next(), self.next())
+    fn element(&mut self) -> F192 {
+        F192::new(self.next(), self.next(), self.next())
     }
 }
 
-fn put_e(out: &mut Vec<u8>, value: E) {
+fn put_e(out: &mut Vec<u8>, value: F192) {
     out.extend(value.c0.to_le_bytes());
     out.extend(value.c1.to_le_bytes());
+    out.extend(value.c2.to_le_bytes());
 }
 
 /// The grind sizes: mostly short searches, and a few long enough to run on the pool.
@@ -68,12 +68,12 @@ fn main() {
     let iv: [u64; 4] = std::array::from_fn(|_| rng.next());
     let public_input: [u64; 4] = std::array::from_fn(|_| rng.next());
     let mut out: Vec<u8> = iv.iter().chain(&public_input).flat_map(|word| word.to_le_bytes()).collect();
-    let mut state = ProverState::<E, Sequential>::new(iv, public_input);
+    let mut state = ProverState::new(iv, public_input);
 
     // A grind is followed by a challenge, so the operation after one that may grind is a sample.
     let mut after_grind = false;
     for step in 0..1200u32 {
-        let choice = if after_grind { 2 } else { 1 + rng.next() % 6 };
+        let choice = if after_grind { 2 } else { 1 + rng.next() % 5 };
         after_grind = false;
         out.push(choice as u8);
         match choice {
@@ -90,39 +90,27 @@ fn main() {
                 after_grind = true;
             }
             4 => {
-                // Up to 20 coefficients: a round of degree above 8 grinds.
                 let count = 2 + (rng.next() % 19) as usize;
                 let eq = rng.next() % 2 == 1;
-                let coefficients: Vec<E> = (0..count).map(|_| rng.element()).collect();
+                let coefficients: Vec<F192> = (0..count).map(|_| rng.element()).collect();
                 state.add_round_poly(&coefficients, eq);
                 out.push(count as u8);
                 out.push(u8::from(eq));
                 for &coefficient in &coefficients {
                     put_e(&mut out, coefficient);
                 }
-                after_grind = true;
             }
-            5 => {
+            _ => {
                 let root: [u8; 32] = std::array::from_fn(|_| rng.next() as u8);
                 state.add_root(&root);
                 out.extend(root);
-            }
-            _ => {
-                let bits = 1 + (rng.next() % 10) as u8;
-                let mask = [0u8, 1, 3, 7][(rng.next() % 4) as usize];
-                let challenge = state.grind_sample(u32::from(bits), |c: E| c.c0 & u64::from(mask) == 0);
-                out.push(bits);
-                out.push(mask);
-                put_e(&mut out, challenge);
             }
         }
     }
     out.push(2);
     put_e(&mut out, state.sample());
 
-    // Only scalars were written (no Merkle openings), so the raw proof is the stream bytes.
     let stream = state.into_proof();
-    assert_eq!(stream.len() % 16, 0);
     for (name, bytes) in [("script.bin", &out), ("stream.bin", &stream)] {
         fs::write(directory.join(name), bytes).expect("write the vector");
         println!("{} ({} bytes)", directory.join(name).display(), bytes.len());
