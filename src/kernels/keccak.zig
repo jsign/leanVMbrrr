@@ -41,10 +41,25 @@ comptime {
 inline fn rotate_left(comptime Lane: type, lane: Lane, comptime count: u6) Lane {
     if (count == 0) return lane;
     if (Lane == u64) return std.math.rotl(u64, lane, count);
-    // AVX2 has no 64-bit rotate, so a rotation is a pair of shifts.
-    const left: u6 = count;
+    // AVX2 has no 64-bit rotate, so a rotation is a pair of shifts; shift by 1 uses vpaddq.
+    const left_shifted = if (count == 1) lane +% lane else lane << @splat(count);
     const right: u6 = @intCast(64 - @as(u32, count));
-    return (lane << @splat(left)) | (lane >> @splat(right));
+    return left_shifted | (lane >> @splat(right));
+}
+
+/// The 4x4 transpose of 64-bit words across four YMM registers: word `j` of `r[i]` becomes word
+/// `i` of `result[j]`. Self-inverse.
+pub inline fn transpose4(r: [4]Lanes4) [4]Lanes4 {
+    const a0 = @shuffle(u64, r[0], r[1], [4]i32{ 0, -1, 2, -3 });
+    const a1 = @shuffle(u64, r[0], r[1], [4]i32{ 1, -2, 3, -4 });
+    const a2 = @shuffle(u64, r[2], r[3], [4]i32{ 0, -1, 2, -3 });
+    const a3 = @shuffle(u64, r[2], r[3], [4]i32{ 1, -2, 3, -4 });
+    return .{
+        @shuffle(u64, a0, a2, [4]i32{ 0, 1, -1, -2 }),
+        @shuffle(u64, a1, a3, [4]i32{ 0, 1, -1, -2 }),
+        @shuffle(u64, a0, a2, [4]i32{ 2, 3, -3, -4 }),
+        @shuffle(u64, a1, a3, [4]i32{ 2, 3, -3, -4 }),
+    };
 }
 
 inline fn broadcast(comptime Lane: type, word: u64) Lane {
@@ -52,12 +67,13 @@ inline fn broadcast(comptime Lane: type, word: u64) Lane {
     return @splat(word);
 }
 
-/// One round from `a` into `out`. `c` holds the column parities of `a` on entry and those of
-/// `out` on exit.
+/// One round from `a` into the first `rows` rows of `out`. `c` holds the column parities of `a`
+/// on entry and, for a whole round, those of `out` on exit.
 ///
 /// Upstream: `round`.
-inline fn round(
+inline fn round_rows(
     comptime Lane: type,
+    comptime rows: u32,
     a: *const [state_lanes]Lane,
     out: *[state_lanes]Lane,
     c: *[5]Lane,
@@ -65,7 +81,7 @@ inline fn round(
 ) void {
     var d: [5]Lane = undefined;
     inline for (0..5) |x| d[x] = c[(x + 4) % 5] ^ rotate_left(Lane, c[(x + 1) % 5], 1);
-    inline for (0..5) |y| {
+    inline for (0..rows) |y| {
         // Row `y` of the output takes the lanes pi sends there, each rotated by its rho.
         var b: [5]Lane = undefined;
         inline for (0..5) |x| {
@@ -88,13 +104,40 @@ inline fn round(
 pub inline fn permute(comptime Lane: type, a: *[state_lanes]Lane) void {
     var c: [5]Lane = undefined;
     inline for (0..5) |x| c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
-    var e: [state_lanes]Lane = a.*;
+    var e: [state_lanes]Lane = undefined;
     var index: u32 = 0;
     while (index < reference.rounds) : (index += 2) {
-        round(Lane, a, &e, &c, reference.round_constants[index]);
-        round(Lane, &e, a, &c, reference.round_constants[index + 1]);
+        round_rows(Lane, 5, a, &e, &c, reference.round_constants[index]);
+        round_rows(Lane, 5, &e, a, &c, reference.round_constants[index + 1]);
     }
     assert(index == reference.rounds);
+}
+
+/// `permute` where only the first row of the result is read: the last round computes row 0
+/// alone. Upstream: `permute_first_row`.
+pub inline fn permute_first_row(comptime Lane: type, a: *[state_lanes]Lane) void {
+    var c: [5]Lane = undefined;
+    inline for (0..5) |x| c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
+    var e: [state_lanes]Lane = undefined;
+    var index: u32 = 0;
+    while (index < reference.rounds - 2) : (index += 2) {
+        round_rows(Lane, 5, a, &e, &c, reference.round_constants[index]);
+        round_rows(Lane, 5, &e, a, &c, reference.round_constants[index + 1]);
+    }
+    round_rows(Lane, 5, a, &e, &c, reference.round_constants[reference.rounds - 2]);
+    round_rows(Lane, 1, &e, a, &c, reference.round_constants[reference.rounds - 1]);
+}
+
+/// Out-of-line 4-way full permutation, keeping caller registers free across blocks.
+pub noinline fn permute_lanes4(a: *[state_lanes]Lanes4) void {
+    @setRuntimeSafety(false);
+    permute(Lanes4, a);
+}
+
+/// Out-of-line 4-way first-row permutation, for the final block of batched Keccak-256.
+pub noinline fn permute_lanes4_first_row(a: *[state_lanes]Lanes4) void {
+    @setRuntimeSafety(false);
+    permute_first_row(Lanes4, a);
 }
 
 /// Keccak-f[1600] of one state, in the form the multi-way permutation takes.
@@ -110,15 +153,31 @@ pub fn keccak_f_4(states: *[states_at_once]State) void {
         for (states) |*state| reference.keccak_f(state);
         return;
     }
-    // Register `i` holds lane `i` of every state.
+    @setRuntimeSafety(false);
+    // Register `i` holds lane `i` of every state, transposed in 4x4 YMM blocks.
     var lanes: [state_lanes]Lanes4 = undefined;
-    inline for (0..state_lanes) |i| {
-        lanes[i] = .{ states[0][i], states[1][i], states[2][i], states[3][i] };
+    inline for (0..6) |g| {
+        const rows = [4]Lanes4{
+            states[0][4 * g ..][0..4].*,
+            states[1][4 * g ..][0..4].*,
+            states[2][4 * g ..][0..4].*,
+            states[3][4 * g ..][0..4].*,
+        };
+        const cols = transpose4(rows);
+        inline for (0..4) |k| lanes[4 * g + k] = cols[k];
     }
+    lanes[24] = .{ states[0][24], states[1][24], states[2][24], states[3][24] };
     permute(Lanes4, &lanes);
-    inline for (0..state_lanes) |i| {
-        inline for (0..states_at_once) |way| states[way][i] = lanes[i][way];
+    inline for (0..6) |g| {
+        const rows = transpose4(.{
+            lanes[4 * g],
+            lanes[4 * g + 1],
+            lanes[4 * g + 2],
+            lanes[4 * g + 3],
+        });
+        inline for (0..4) |l| states[l][4 * g ..][0..4].* = rows[l];
     }
+    inline for (0..states_at_once) |l| states[l][24] = lanes[24][l];
 }
 
 /// Keccak-f[1600] of every state in place, four at a time, and the remainder one at a time.

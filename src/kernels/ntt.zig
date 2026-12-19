@@ -18,6 +18,7 @@
 //! `radix8_schedule`, `radix8_butterflies`, `avx2::fused_lanes`, `avx2::butterfly_regs`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const stdx = @import("../stdx.zig");
 const reference = @import("../field.zig");
 const instructions = @import("instructions.zig");
@@ -69,11 +70,12 @@ const radix8_schedule = [12]Step{
     .{ .top = 6, .bottom = 7, .twiddle = 6 },
 };
 
-/// The lanes a register kernel keeps in flight of every row: two vectors of four. One vector's
-/// butterflies form a dependent chain, so a second covers its latency.
-///
-/// Upstream: `avx2::LANE_VECTORS`.
-const lane_vectors = 2;
+/// Four-lane vectors of every row a register kernel keeps in flight. With 128-bit PCLMULQDQ
+/// only, keeping one vector per row leaves eight YMM registers free for the radix-8 reduction
+/// temps and avoids stack spills inside the twelve butterflies. Upstream: `avx2::LANE_VECTORS`.
+const has_vpclmulqdq = builtin.cpu.arch == .x86_64 and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .vpclmulqdq);
+const lane_vectors = if (has_vpclmulqdq) 2 else 1;
 const chunk_lanes = 4 * lane_vectors;
 const RowVectors = [radix8_slabs][lane_vectors]V4;
 
@@ -201,6 +203,7 @@ pub fn fused_radix8_rows(
 ///
 /// Upstream: `radix8_schedule` over `avx2::butterfly_regs`.
 inline fn radix8_registers(
+    comptime any_zero: bool,
     v: *RowVectors,
     twiddles: *const [radix8_twiddles]V2,
     zero: *const [radix8_twiddles]bool,
@@ -209,19 +212,23 @@ inline fn radix8_registers(
         inline for (0..lane_vectors) |k| {
             const u = v[step.top][k];
             const w = v[step.bottom][k];
-            const u_new = if (zero[step.twiddle]) u else multiply_xor(u, w, twiddles[step.twiddle]);
+            const u_new = if (any_zero and zero[step.twiddle])
+                u
+            else
+                multiply_xor(u, w, twiddles[step.twiddle]);
             v[step.top][k] = u_new;
             v[step.bottom][k] = w ^ u_new;
         }
     }
 }
 
-/// The radix-8 butterflies of one row group, eight lanes of every row at a time. A vector is
-/// loaded and stored once, however many butterflies it goes through. The lanes past the rows'
-/// end load as zeros and are not stored.
+/// The radix-8 butterflies of one row group, `chunk_lanes` lanes of every row at a time. A
+/// vector is loaded and stored once, however many butterflies it goes through. The lanes past
+/// the rows' end load as zeros and are not stored.
 ///
 /// Upstream: `avx2::fused_lanes`.
 inline fn fused_lanes(
+    comptime any_zero: bool,
     rows: *const [radix8_slabs][*]u64,
     lane_count: u64,
     twiddles: *const [radix8_twiddles]V2,
@@ -235,7 +242,7 @@ inline fn fused_lanes(
         inline for (0..radix8_slabs) |i| {
             inline for (0..lane_vectors) |k| v[i][k] = rows[i][lane + 4 * k ..][0..4].*;
         }
-        radix8_registers(&v, twiddles, zero);
+        radix8_registers(any_zero, &v, twiddles, zero);
         inline for (0..radix8_slabs) |i| {
             inline for (0..lane_vectors) |k| rows[i][lane + 4 * k ..][0..4].* = v[i][k];
         }
@@ -248,7 +255,7 @@ inline fn fused_lanes(
     inline for (0..radix8_slabs) |i| {
         inline for (0..lane_vectors) |k| v[i][k] = padded[i][4 * k ..][0..4].*;
     }
-    radix8_registers(&v, twiddles, zero);
+    radix8_registers(any_zero, &v, twiddles, zero);
     inline for (0..radix8_slabs) |i| {
         inline for (0..lane_vectors) |k| padded[i][4 * k ..][0..4].* = v[i][k];
     }
@@ -269,14 +276,28 @@ pub fn fused_radix8_registers(
     if (tier == .portable) return fused_radix8_scalar(block, twiddles, shape);
     var twiddle_vectors: [radix8_twiddles]V2 = undefined;
     var zero: [radix8_twiddles]bool = undefined;
+    var any_zero = false;
     inline for (0..radix8_twiddles) |k| {
         twiddle_vectors[k] = .{ twiddles[k], 0 };
         zero[k] = twiddles[k] == 0;
+        if (twiddles[k] == 0) any_zero = true;
     }
-    for (0..shape.slab_rows) |row| {
-        var group: [radix8_slabs][*]u64 = undefined;
-        inline for (0..radix8_slabs) |slab| group[slab] = block[slab * stride + row * lanes ..].ptr;
-        fused_lanes(&group, lanes, &twiddle_vectors, &zero);
+    if (any_zero) {
+        for (0..shape.slab_rows) |row| {
+            var group: [radix8_slabs][*]u64 = undefined;
+            inline for (0..radix8_slabs) |slab| {
+                group[slab] = block[slab * stride + row * lanes ..].ptr;
+            }
+            fused_lanes(true, &group, lanes, &twiddle_vectors, &zero);
+        }
+    } else {
+        for (0..shape.slab_rows) |row| {
+            var group: [radix8_slabs][*]u64 = undefined;
+            inline for (0..radix8_slabs) |slab| {
+                group[slab] = block[slab * stride + row * lanes ..].ptr;
+            }
+            fused_lanes(false, &group, lanes, &twiddle_vectors, &zero);
+        }
     }
 }
 

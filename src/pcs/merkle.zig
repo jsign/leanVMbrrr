@@ -83,32 +83,20 @@ pub const LeafHasher = struct {
     pub fn hash_rows(hasher: *const LeafHasher, rows: []const u64, out: []Digest) void {
         const bytes = std.mem.sliceAsBytes(rows);
         assert(bytes.len == out.len * hasher.row_bytes);
-        assert(hasher.image_bytes <= tile_bytes);
-        if (hasher.image_bytes == hasher.row_bytes) {
-            return kernels_hash.hash_many_from_state(bytes, hasher.row_bytes, &hasher.state, out);
-        }
-        const image = hasher.image_bytes;
-        const zeros = image - hasher.row_bytes;
-        // Whole groups of four leaves a tile.
-        const per_tile = @max(tile_bytes / image / 4 * 4, 1);
-        var tile: [tile_bytes]u8 align(64) = @splat(0);
-        var start: u64 = 0;
-        while (start < out.len) : (start += per_tile) {
-            const count = @min(per_tile, out.len - start);
-            for (0..count) |i| {
-                const slot = tile[i * image ..][0..image];
-                const row = bytes[@intCast((start + i) * hasher.row_bytes)..][0..hasher.row_bytes];
-                @memcpy(slot[zeros..], row);
-            }
-            const leaves = out[@intCast(start)..][0..@intCast(count)];
-            const images = tile[0 .. count * image];
-            kernels_hash.hash_many_from_state(images, image, &hasher.state, leaves);
-        }
+        assert(hasher.image_bytes >= hasher.row_bytes);
+        const zeros = hasher.image_bytes - hasher.row_bytes;
+        assert(zeros < hash.rate_bytes);
+        assert(zeros % 8 == 0);
+        kernels_hash.hash_many_padded(.{
+            .data = bytes,
+            .row_bytes = hasher.row_bytes,
+            .zero_prefix_bytes = zeros,
+            .state = &hasher.state,
+            .target = out,
+        });
     }
 };
 
-/// The staging tile of `LeafHasher`. Upstream: `STAGE_TILE_BYTES`.
-const tile_bytes = 16 << 10;
 /// Levels below which a large tree keeps nothing: a group of `2^cut` leaves is hashed again from
 /// its rows when opened. Upstream: `CUT`.
 pub const cut_levels = 4;
@@ -119,7 +107,6 @@ const cut_leaves_min = 1 << 12;
 const scratch_leaves = 256;
 
 comptime {
-    assert(leaf_bytes_max <= tile_bytes);
     assert(scratch_leaves >= 1 << cut_levels);
 }
 

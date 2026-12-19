@@ -57,9 +57,12 @@ const radix4_schedule = [_]Step{
     .{ .top = 0, .bottom = 1, .twiddle = 1 }, .{ .top = 2, .bottom = 3, .twiddle = 2 },
 };
 
-/// Four-lane vectors of every row a register sweep keeps in flight: one vector's butterflies
-/// are a dependent chain, and a second covers its latency. Upstream: `avx2::LANE_VECTORS`.
-const lane_vectors = 2;
+/// Four-lane vectors of every row a register sweep keeps in flight. With 128-bit PCLMULQDQ
+/// only, keeping one vector per row leaves eight YMM registers free for the radix-8 reduction
+/// temps and avoids stack spills inside the twelve butterflies. Upstream: `avx2::LANE_VECTORS`.
+const has_vpclmulqdq = builtin.cpu.arch == .x86_64 and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .vpclmulqdq);
+const lane_vectors = if (has_vpclmulqdq) 2 else 1;
 const chunk_lanes = 4 * lane_vectors;
 
 comptime {
@@ -89,6 +92,7 @@ fn RowVectors(comptime rows: u32) type {
 inline fn butterflies(
     comptime rows: u32,
     comptime schedule: []const Step,
+    comptime any_zero: bool,
     v: *RowVectors(rows),
     twiddles: *const [rows - 1]V2,
     zero: *const [rows - 1]bool,
@@ -97,7 +101,10 @@ inline fn butterflies(
         inline for (0..lane_vectors) |k| {
             const u = v[step.top][k];
             const w = v[step.bottom][k];
-            const u_new = if (zero[step.twiddle]) u else multiply_xor(u, w, twiddles[step.twiddle]);
+            const u_new = if (any_zero and zero[step.twiddle])
+                u
+            else
+                multiply_xor(u, w, twiddles[step.twiddle]);
             v[step.top][k] = u_new;
             v[step.bottom][k] = w ^ u_new;
         }
@@ -110,6 +117,7 @@ inline fn butterflies(
 inline fn fused_lanes(
     comptime rows_count: u32,
     comptime schedule: []const Step,
+    comptime any_zero: bool,
     rows: *const [rows_count][*]u64,
     sources: *const [rows_count][*]const u64,
     lane_count_words: u64,
@@ -124,7 +132,7 @@ inline fn fused_lanes(
         inline for (0..rows_count) |i| {
             inline for (0..lane_vectors) |k| v[i][k] = sources[i][lane + 4 * k ..][0..4].*;
         }
-        butterflies(rows_count, schedule, &v, twiddles, zero);
+        butterflies(rows_count, schedule, any_zero, &v, twiddles, zero);
         inline for (0..rows_count) |i| {
             inline for (0..lane_vectors) |k| rows[i][lane + 4 * k ..][0..4].* = v[i][k];
         }
@@ -137,11 +145,44 @@ inline fn fused_lanes(
     inline for (0..rows_count) |i| {
         inline for (0..lane_vectors) |k| v[i][k] = padded[i][4 * k ..][0..4].*;
     }
-    butterflies(rows_count, schedule, &v, twiddles, zero);
+    butterflies(rows_count, schedule, any_zero, &v, twiddles, zero);
     inline for (0..rows_count) |i| {
         inline for (0..lane_vectors) |k| padded[i][4 * k ..][0..4].* = v[i][k];
     }
     for (&padded, rows) |*words, row| @memcpy(row[lane..][0..tail], words[0..tail]);
+}
+
+/// Runs `fused_lanes` over every row group of `sweep`, specialized on whether any twiddle is
+/// zero so non-zero blocks have no branches inside their butterflies.
+noinline fn fused_sweep_rows(
+    comptime rows_count: u32,
+    comptime schedule: []const Step,
+    comptime any_zero: bool,
+    sweep: *const Sweep,
+    twiddle_vectors: *const [rows_count - 1]V2,
+    zero: *const [rows_count - 1]bool,
+) void {
+    const lanes: usize = sweep.shape.lanes;
+    const stride = @as(usize, sweep.shape.slab_rows) * lanes;
+    const source = sweep.source orelse sweep.block;
+    for (0..sweep.shape.slab_rows) |row| {
+        var group: [rows_count][*]u64 = undefined;
+        var from: [rows_count][*]const u64 = undefined;
+        inline for (0..rows_count) |slab| {
+            group[slab] = sweep.block[slab * stride + row * lanes ..].ptr;
+            from[slab] = source[slab * stride + row * lanes ..].ptr;
+        }
+        fused_lanes(
+            rows_count,
+            schedule,
+            any_zero,
+            &group,
+            &from,
+            lanes,
+            twiddle_vectors,
+            zero,
+        );
+    }
 }
 
 /// A fused sweep over the row groups of a block, each held in registers.
@@ -158,19 +199,16 @@ fn fused_sweep(
     if (sweep.source) |source| assert(source.len == sweep.block.len);
     var twiddle_vectors: [rows_count - 1]V2 = undefined;
     var zero: [rows_count - 1]bool = undefined;
+    var any_zero = false;
     inline for (0..rows_count - 1) |k| {
         twiddle_vectors[k] = .{ twiddles[k], 0 };
         zero[k] = twiddles[k] == 0;
+        if (twiddles[k] == 0) any_zero = true;
     }
-    const source = sweep.source orelse sweep.block;
-    for (0..sweep.shape.slab_rows) |row| {
-        var group: [rows_count][*]u64 = undefined;
-        var from: [rows_count][*]const u64 = undefined;
-        inline for (0..rows_count) |slab| {
-            group[slab] = sweep.block[slab * stride + row * lanes ..].ptr;
-            from[slab] = source[slab * stride + row * lanes ..].ptr;
-        }
-        fused_lanes(rows_count, schedule, &group, &from, lanes, &twiddle_vectors, &zero);
+    if (any_zero) {
+        fused_sweep_rows(rows_count, schedule, true, sweep, &twiddle_vectors, &zero);
+    } else {
+        fused_sweep_rows(rows_count, schedule, false, sweep, &twiddle_vectors, &zero);
     }
 }
 
@@ -241,28 +279,45 @@ pub fn transpose_butterfly_scalar(top: []u64, bottom: []u64, twiddle: u64) void 
     }
 }
 
-/// Eight lines of eight words, line `k` read from `lines[k]` or zero where bit `k` of `zeros`
-/// is set, transposed: word `k` of output row `s` is word `s` of line `k`.
-/// Upstream: `fill_tile`.
-pub fn transpose_tile(out: *[64]u64, lines: *const [8][*]const u64, zeros: u8) void {
-    if (tier == .portable) return transpose_tile_scalar(out, lines, zeros);
-    @setRuntimeSafety(false);
-    const zero: V4 = @splat(0);
-    var r: [8][2]V4 = undefined;
-    inline for (0..8) |k| {
-        if ((zeros >> k) & 1 == 1) {
-            r[k] = .{ zero, zero };
-        } else {
-            r[k] = .{ lines[k][0..4].*, lines[k][4..8].* };
+/// Eight lines of eight words, line `k` read from `bases[k] + offset` or zero where bit `k`
+/// of `zeros` is set, transposed as four 4x4 YMM quadrants so only four YMM registers are live
+/// at once. Word `k` of output row `s` is word `s` of line `k`. Upstream: `fill_tile`.
+pub inline fn transpose_tile_quad(
+    comptime has_zeros: bool,
+    out: *[64]u64,
+    bases: *const [8][*]const u64,
+    offset: u64,
+    zeros: u8,
+) void {
+    if (tier == .portable) {
+        var lines: [8][*]const u64 = undefined;
+        for (&lines, bases, 0..) |*line, base, k| {
+            line.* = if (has_zeros and (zeros >> @intCast(k)) & 1 == 1)
+                base
+            else
+                base + @as(usize, @intCast(offset));
         }
+        return transpose_tile_scalar(out, &lines, if (has_zeros) zeros else 0);
     }
+    @setRuntimeSafety(false);
+    const off: usize = @intCast(offset);
+    const zero: V4 = @splat(0);
     // Residue `s` is word `s` of every line: lines 0..4 in its first half, 4..8 in its second.
-    inline for (0..2) |h| {
-        inline for (0..2) |q| {
-            const a0 = @shuffle(u64, r[4 * q][h], r[4 * q + 1][h], [4]i32{ 0, -1, 2, -3 });
-            const a1 = @shuffle(u64, r[4 * q][h], r[4 * q + 1][h], [4]i32{ 1, -2, 3, -4 });
-            const a2 = @shuffle(u64, r[4 * q + 2][h], r[4 * q + 3][h], [4]i32{ 0, -1, 2, -3 });
-            const a3 = @shuffle(u64, r[4 * q + 2][h], r[4 * q + 3][h], [4]i32{ 1, -2, 3, -4 });
+    inline for (0..2) |q| {
+        inline for (0..2) |h| {
+            var t: [4]V4 = undefined;
+            inline for (0..4) |k| {
+                const line = 4 * q + k;
+                if (has_zeros and (zeros >> line) & 1 == 1) {
+                    t[k] = zero;
+                } else {
+                    t[k] = bases[line][off + 4 * h ..][0..4].*;
+                }
+            }
+            const a0 = @shuffle(u64, t[0], t[1], [4]i32{ 0, -1, 2, -3 });
+            const a1 = @shuffle(u64, t[0], t[1], [4]i32{ 1, -2, 3, -4 });
+            const a2 = @shuffle(u64, t[2], t[3], [4]i32{ 0, -1, 2, -3 });
+            const a3 = @shuffle(u64, t[2], t[3], [4]i32{ 1, -2, 3, -4 });
             const columns = [4]V4{
                 @shuffle(u64, a0, a2, [4]i32{ 0, 1, -1, -2 }),
                 @shuffle(u64, a1, a3, [4]i32{ 0, 1, -1, -2 }),
@@ -271,6 +326,17 @@ pub fn transpose_tile(out: *[64]u64, lines: *const [8][*]const u64, zeros: u8) v
             };
             inline for (0..4) |i| out[(4 * h + i) * 8 + 4 * q ..][0..4].* = columns[i];
         }
+    }
+}
+
+/// Eight lines of eight words, line `k` read from `lines[k]` or zero where bit `k` of `zeros`
+/// is set, transposed: word `k` of output row `s` is word `s` of line `k`.
+/// Upstream: `fill_tile`.
+pub fn transpose_tile(out: *[64]u64, lines: *const [8][*]const u64, zeros: u8) void {
+    if (zeros == 0) {
+        transpose_tile_quad(false, out, lines, 0, 0);
+    } else {
+        transpose_tile_quad(true, out, lines, 0, zeros);
     }
 }
 

@@ -125,9 +125,10 @@ pub const Gathered = struct {
     /// Words of a row of the group, and of the group.
     width: u32,
     group_words: u64,
-    /// Residues one step of a task takes, and the words of its stage.
+    /// Residues one step of a task takes, and the words of its stage and scratch buffers.
     batch: u32,
     stage_words: u64,
+    scratch_words: u64,
     /// How a finished group drains: in pieces of `piece` words, `piece_stride` apart.
     piece: u32,
     piece_stride: u32,
@@ -145,8 +146,10 @@ pub const Gathered = struct {
         assert(g >= 1);
         const log_step = plan.log_d - layer - g;
         const block_rows = @as(u64, 1) << @intCast(plan.log_d - layer);
+        const blocks = window.rows() / block_rows;
         const staged = source == .lanes;
         const gathers = source == .rows or source == .in_place;
+        const uses_stage = staged or gathers;
         const width: u32 = if (staged) 8 * batch else window.lanes;
         const group_words = @as(u64, width) << @intCast(g);
         const streams = window.streams_lines();
@@ -162,13 +165,14 @@ pub const Gathered = struct {
             .layer = layer,
             .g = g,
             .first_block = window.first_row / block_rows,
-            .blocks = window.rows() / block_rows,
+            .blocks = blocks,
             .block_rows = block_rows,
             .step = @as(u64, 1) << @intCast(log_step),
             .width = width,
             .group_words = group_words,
             .batch = if (staged) batch else 1,
-            .stage_words = if (staged or gathers) group_words else 0,
+            .stage_words = if (uses_stage) group_words else 0,
+            .scratch_words = if (!uses_stage or blocks > 1) group_words else 0,
             .piece = piece,
             .piece_stride = if (staged) window.lanes else piece,
             .stream = streams,
@@ -182,39 +186,47 @@ pub const Gathered = struct {
     /// Sweep the buffer once, one task per range of residues. Upstream: `run`.
     pub fn run(pass: *const Gathered) void {
         assert(pass.step % pass.batch == 0);
-        assert(pass.stage_words + pass.group_words <= pass.encoder.scratch_words);
+        assert(pass.stage_words + pass.scratch_words <= pass.encoder.scratch_words);
         pass.encoder.pool.for_each_range(pass.step / pass.batch, pass, run_range);
     }
 
     fn run_range(pass: *const Gathered, worker: u32, range: Pool.Range) void {
-        const words = pass.stage_words + pass.group_words;
+        const words = pass.stage_words + pass.scratch_words;
         const all = pass.encoder.worker_scratch(worker, words);
         const stage = all[0..@intCast(pass.stage_words)];
         const scratch = all[@intCast(pass.stage_words)..];
         assert(range.start <= range.end);
         assert(range.end * pass.batch <= pass.step);
-        for (range.start..range.end) |t| {
-            if (pass.source == .lanes) {
-                pass.residues_staged(stage, scratch, t * pass.batch);
-            } else {
-                pass.residue(stage, scratch, t);
-            }
+        if (pass.source == .lanes) {
+            pass.range_staged(stage, scratch, range);
+        } else {
+            for (range.start..range.end) |t| pass.residue(stage, scratch, t);
         }
         if (pass.stream) kernels.stream_fence();
     }
 
-    /// A batch of residues from `r`, one octet of the lane-major message's lanes at a time.
-    fn residues_staged(pass: *const Gathered, stage: []u64, scratch: []u64, r: u64) void {
+    /// One octet of lanes across the task's residues at a time, keeping eight sequential streams
+    /// active instead of one per lane. The last block transforms `stage` in place.
+    fn range_staged(pass: *const Gathered, stage: []u64, scratch: []u64, range: Pool.Range) void {
         const lanes = pass.window.lanes;
         assert(lanes % 8 == 0);
         assert(stage.len == pass.group_words);
         for (0..lanes / 8) |octet| {
-            pass.stage.fill(stage, r, @intCast(octet));
-            var block = pass.first_block + pass.blocks;
-            while (block > pass.first_block) {
-                block -= 1;
-                const at = pass.window.row(pass.block_rows, block, r) + 8 * octet;
-                pass.group(scratch, .{ .block = block, .r = r, .from = stage, .at = at });
+            for (range.start..range.end) |t| {
+                const r = t * pass.batch;
+                pass.stage.fill(stage, r, @intCast(octet));
+                var block = pass.first_block + pass.blocks;
+                while (block > pass.first_block) {
+                    block -= 1;
+                    const at = pass.window.row(pass.block_rows, block, r) + 8 * octet;
+                    if (block == pass.first_block) {
+                        const place: Group = .{ .block = block, .from = null, .at = at };
+                        pass.transform_and_drain(stage, place);
+                    } else {
+                        const place: Group = .{ .block = block, .from = stage, .at = at };
+                        pass.transform_and_drain(scratch, place);
+                    }
+                }
             }
         }
     }
@@ -231,13 +243,28 @@ pub const Gathered = struct {
         if (message) |words| {
             const first = pass.window.row(pass.block_rows, pass.first_block, r);
             pass.gather(stage, words[@intCast(first)..]);
-        }
-        var block = pass.first_block + pass.blocks;
-        while (block > pass.first_block) {
-            block -= 1;
-            const at = pass.window.row(pass.block_rows, block, r);
-            const from: ?[]const u64 = if (message != null) stage else null;
-            pass.group(scratch, .{ .block = block, .r = r, .from = from, .at = at });
+            var block = pass.first_block + pass.blocks;
+            while (block > pass.first_block) {
+                block -= 1;
+                const at = pass.window.row(pass.block_rows, block, r);
+                if (block == pass.first_block) {
+                    pass.transform_and_drain(stage, .{ .block = block, .from = null, .at = at });
+                } else {
+                    pass.transform_and_drain(scratch, .{
+                        .block = block,
+                        .from = stage,
+                        .at = at,
+                    });
+                }
+            }
+        } else {
+            var block = pass.first_block + pass.blocks;
+            while (block > pass.first_block) {
+                block -= 1;
+                const at = pass.window.row(pass.block_rows, block, r);
+                pass.gather(scratch, pass.window.words[@intCast(at)..]);
+                pass.transform_and_drain(scratch, .{ .block = block, .from = null, .at = at });
+            }
         }
     }
 
@@ -252,18 +279,14 @@ pub const Gathered = struct {
         }
     }
 
-    const Group = struct { block: u64, r: u64, from: ?[]const u64, at: u64 };
+    const Group = struct { block: u64, from: ?[]const u64, at: u64 };
 
-    /// Transform residue `r`'s group as block `block` of the pass's layer, and send it back to
-    /// word `at` on. Upstream: `group`.
-    fn group(pass: *const Gathered, scratch_all: []u64, place: Group) void {
-        assert(scratch_all.len >= pass.group_words);
+    /// Transform a group as block `block` of the pass's layer (in place in `target`, or copying
+    /// from `from`), and send it back to word `at` on. Upstream: `transform_and_drain`.
+    fn transform_and_drain(pass: *const Gathered, target: []u64, place: Group) void {
+        assert(target.len >= pass.group_words);
         assert(place.block - pass.first_block < pass.blocks);
-        const scratch = scratch_all[0..@intCast(pass.group_words)];
-        if (place.from == null) {
-            const first = pass.window.row(pass.block_rows, place.block, place.r);
-            pass.gather(scratch, pass.window.words[@intCast(first)..]);
-        }
+        const buf = target[0..@intCast(pass.group_words)];
         const layers: Layers = .{
             .log_d = pass.layer + pass.g,
             .lanes = pass.width,
@@ -271,11 +294,11 @@ pub const Gathered = struct {
             .outer_log = pass.layer,
             .sub_index = place.block,
         };
-        run_layers(pass.encoder.twiddles, scratch, place.from, &layers, null);
+        run_layers(pass.encoder.twiddles, buf, place.from, &layers, null);
         const stride = pass.step * pass.window.lanes;
         const pieces = pass.width / pass.piece;
         for (0..@as(u64, 1) << @intCast(pass.g)) |i| {
-            const row = scratch[@intCast(i * pass.width)..][0..pass.width];
+            const row = buf[@intCast(i * pass.width)..][0..pass.width];
             for (0..pieces) |k| {
                 const at: usize = @intCast(place.at + i * stride + k * pass.piece_stride);
                 const piece = row[k * pass.piece ..][0..pass.piece];
@@ -317,25 +340,38 @@ pub const Stage = struct {
     pub fn fill(stage: *const Stage, target: []u64, t0: u64, octet: u32) void {
         assert(target.len % 64 == 0);
         assert(t0 % batch == 0);
+        const rows = target.len / 64;
+        if (rows == 0) return;
+        const step = @as(u64, 1) << @intCast(stage.log_step);
+        assert(t0 + (rows - 1) * step + batch <= stage.message_rows);
         const pad = stage.row_words - stage.lanes.count;
         var zeros: u8 = 0;
-        var blocks: [8]u64 = undefined;
+        var bases: [8][*]const u64 = undefined;
+        const words = stage.lanes.words;
         for (0..8) |k| {
             const lane = 8 * octet + k;
             if (lane < pad) {
                 zeros |= @as(u8, 1) << @intCast(k);
-                blocks[k] = 0;
+                bases[k] = words.ptr;
             } else {
-                blocks[k] = (stage.row_words - 1 - lane) * stage.message_rows;
+                const block = (stage.row_words - 1 - lane) * stage.message_rows;
+                bases[k] = words[@intCast(block + t0)..].ptr;
             }
         }
-        const words = stage.lanes.words;
-        for (0..target.len / 64) |i| {
-            var lines: [8][*]const u64 = undefined;
-            const row = t0 + (@as(u64, i) << @intCast(stage.log_step));
-            assert(row + batch <= stage.message_rows);
-            for (&lines, blocks) |*line, b| line.* = words[@intCast(b + row)..].ptr;
-            kernels.transpose_tile(target[i * 64 ..][0..64], &lines, zeros);
+        if (zeros == 0) {
+            for (0..rows) |i| {
+                kernels.transpose_tile_quad(false, target[i * 64 ..][0..64], &bases, i * step, 0);
+            }
+        } else {
+            for (0..rows) |i| {
+                kernels.transpose_tile_quad(
+                    true,
+                    target[i * 64 ..][0..64],
+                    &bases,
+                    i * step,
+                    zeros,
+                );
+            }
         }
     }
 };
