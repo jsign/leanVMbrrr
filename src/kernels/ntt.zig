@@ -270,6 +270,7 @@ pub fn fused_radix8_registers(
     twiddles: *const [radix8_twiddles]u64,
     shape: BlockShape,
 ) void {
+    @setEvalBranchQuota(10_000);
     const lanes: usize = shape.lanes;
     const stride = shape.slab_rows * lanes;
     assert(block.len == radix8_slabs * stride);

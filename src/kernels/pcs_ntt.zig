@@ -162,6 +162,7 @@ noinline fn fused_sweep_rows(
     twiddle_vectors: *const [rows_count - 1]V2,
     zero: *const [rows_count - 1]bool,
 ) void {
+    @setEvalBranchQuota(10_000);
     const lanes: usize = sweep.shape.lanes;
     const stride = @as(usize, sweep.shape.slab_rows) * lanes;
     const source = sweep.source orelse sweep.block;
