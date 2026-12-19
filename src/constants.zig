@@ -3,7 +3,7 @@
 //! A proof announces its sizes, and every one of them is checked against a limit here before it
 //! sizes anything. The limits also bound the verifier's memory: see `verifier.Memory`.
 //!
-//! Upstream: `crates/verifier/src/layout.rs`, `whir.rs`, `wire.rs`, `bus.rs` and `lib.rs`.
+//! Upstream: `crates/verifier/src/layout.rs`, `whir.rs`, `bus.rs` and `lib.rs`.
 
 const std = @import("std");
 const stdx = @import("stdx.zig");
@@ -27,6 +27,10 @@ pub const k_bits = 64; // Upstream: K_BITS.
 pub const keccak_depth = 12; // Upstream: KECCAK_DEPTH.
 /// The reduction is sized for at least one block of 512 steps.
 pub const keccak_steps_log_min = 9; // Upstream: KECCAK_MIN_STEPS_LOG.
+/// Variables of the word index the KECCAK table's claims are batched by.
+pub const keccak_word_bits = 7; // Upstream: KECCAK_WORD_BITS.
+/// Index where KECCAK input words begin in the word-batching `eq` table.
+pub const keccak_input_base = 48; // Upstream: KECCAK_INPUT_BASE.
 
 /// Every size a proof announces or commits is at most `2^30`: a table's rows, the memory, the
 /// bytecode and the stack.
@@ -59,12 +63,6 @@ pub const residual_log_max = 5; // Upstream: RESIDUAL_MAX_LOG.
 /// Before each level's query message: its positions and, below the final level, the next
 /// level's lambda.
 pub const query_grinding_bits: u32 = 17; // Upstream: QUERY_GRINDING_BITS.
-/// Before each fold round's `(alpha, beta)`.
-pub const fold_grinding_bits: u32 = 7; // Upstream: FOLD_GRINDING_BITS.
-/// Before level 0's batching challenges: the stacked opening's map challenges and lambda.
-pub const batch_grinding_bits: u32 = 13; // Upstream: BATCH_GRINDING_BITS.
-/// Before every commitment's OOD point.
-pub const ood_grinding_bits: u32 = 15; // Upstream: OOD_GRINDING_BITS.
 
 /// The most phases a proof, queries a phase, leaf words and tree height may have: at least the
 /// protocol's own, and few enough that hostile bytes unprune to a bounded size.
@@ -104,22 +102,19 @@ comptime {
     assert(folding_factor_subsequent <= folding_factor_initial);
     assert(rs_domain_reduction_factor_initial <= folding_factor_initial);
     assert(rs_domain_reduction_factor_subsequent <= folding_factor_subsequent);
-    assert(residual_log_max < folding_factor_initial + folding_factor_subsequent);
+    assert(residual_log_max <= folding_factor_initial);
     assert(whir_levels_max == 6);
 
     // What the protocol opens fits `ReadStorage`: a phase per level, level 0's leaf of one word
-    // a lane and a deeper level's of two, and level 0's tree, the tallest.
+    // a lane and a deeper level's of three (one `E` per lane), and level 0's tree, the tallest.
     assert(whir_levels_max <= phases_max);
     assert(1 << folding_factor_initial <= leaf_words_max);
-    assert(2 << folding_factor_subsequent <= leaf_words_max);
+    assert(3 << folding_factor_subsequent <= leaf_words_max);
     assert(whir_message_log_max + log_inv_rate_max <= height_max);
     assert(height_max <= 32);
 
     // A grind checks the low bits of one lane.
     assert(query_grinding_bits < 64);
-    assert(fold_grinding_bits < 64);
-    assert(batch_grinding_bits < 64);
-    assert(ood_grinding_bits < 64);
 
     assert(bus_slots == 16);
     assert(k_bits == @bitSizeOf(u64));

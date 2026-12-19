@@ -1,14 +1,15 @@
 //! Products and squares in K and E on PCLMULQDQ, with their scalar twins.
 //!
-//! A K product is one carry-less product and a reduction. An E product is Karatsuba: three
-//! carry-less products, the fold by y^2 = x*y + 1, and one reduction of both coefficients in one
-//! register. Both folds are linear, so a sum of products accumulates unreduced and reduces once.
+//! A K product is one carry-less product and a reduction. An E product is Karatsuba over
+//! K[y]/(y^3 + y + 1): six carry-less products, the fold by y^3 = y + 1 and y^4 = y^2 + y, and
+//! base reduction of the three coefficients. Both folds are linear, so a sum of products
+//! accumulates unreduced and reduces once.
 //!
 //! K elements travel as their words, `[]u64`, and E elements as `[]E`.
 //!
-//! Upstream: `crates/experimental_prover/primitives/src/field/gf2_64.rs` (`x86_64::mul`,
-//! `x86_64::clmul`, `x86_64::spread`, `reduce`) and `gf2_64x2.rs` (`x86_64::karatsuba`, `fold`,
-//! `times_x`, `reduce`, `reduce_lanes256`, `reduce_halves256`, `F128Unreduced`).
+//! Upstream: `crates/prover/primitives/src/field/gf2_64.rs` (`x86_64::mul`, `x86_64::clmul`,
+//! `x86_64::spread`, `reduce`) and `gf2_64x3.rs` (`x86_64::karatsuba`, `fold`, `reduce`,
+//! `reduce_lanes256`, `reduce_halves256`, `F192Unreduced`).
 
 const std = @import("std");
 const stdx = @import("../stdx.zig");
@@ -105,40 +106,49 @@ pub inline fn square_k_one(a: u64, comptime method: SquareMethod) u64 {
     }
 }
 
-/// `x * p` for a 128-bit polynomial of degree at most 126: a one-bit shift across the qwords.
+/// The Karatsuba product of two E elements, folded by y^3 = y + 1 and y^4 = y^2 + y and not
+/// reduced: the three 128-bit coefficients of y^0, y^1 and y^2.
 ///
-/// Upstream: `gf2_64x2::x86_64::times_x`.
-inline fn times_x(p: V2) V2 {
-    const carry = p >> @splat(63);
-    // The carry of the low qword moves up, as one byte shift of the register.
-    const zero: V2 = @splat(0);
-    return (p << @splat(1)) | @shuffle(u64, carry, zero, [2]i32{ -1, 0 });
+/// Upstream: `gf2_64x3::x86_64::karatsuba` and `fold`.
+pub inline fn product_e_unreduced(a: E, b: E) [3]V2 {
+    const a01: V2 = .{ a.c0, a.c1 };
+    const b01: V2 = .{ b.c0, b.c1 };
+    const a2: V2 = .{ a.c2, a.c2 };
+    const b2: V2 = .{ b.c2, b.c2 };
+    const a_s: V2 = .{ a.c0 ^ a.c1, 0 };
+    const b_s: V2 = .{ b.c0 ^ b.c1, 0 };
+    const a_t = a01 ^ a2;
+    const b_t = b01 ^ b2;
+    const p0 = carryless_multiply(a01, b01, 0x00);
+    const p1 = carryless_multiply(a01, b01, 0x11);
+    const p2 = carryless_multiply(a2, b2, 0x00);
+    const p01 = carryless_multiply(a_s, b_s, 0x00);
+    const p02 = carryless_multiply(a_t, b_t, 0x00);
+    const p12 = carryless_multiply(a_t, b_t, 0x11);
+    const q = p0 ^ p12;
+    return .{ (q ^ p1) ^ p2, q ^ p01, (p0 ^ p1) ^ p02 };
 }
 
-/// The Karatsuba product of two E elements, folded by y^2 = x*y + 1 and not reduced: the two
-/// 128-bit coefficients of y^0 and y^1.
+/// The mixed product `a * k`, unreduced: three carry-less products.
 ///
-/// Upstream: `gf2_64x2::x86_64::karatsuba` and `fold`.
-pub inline fn product_e_unreduced(a: V2, b: V2) [2]V2 {
-    // `{ c0 ^ c1, 0 }`, as upstream's `pair(a.c0 ^ a.c1, 0)`: an operand loaded from memory then
-    // takes its high word by a broadcast load. The product reads the low qwords alone, but the
-    // compiler cannot see into the instruction, and a swap in place of the broadcast measured
-    // slower.
-    const a_sum = a ^ @shuffle(u64, a, undefined, [2]i32{ 1, 1 });
-    const b_sum = b ^ @shuffle(u64, b, undefined, [2]i32{ 1, 1 });
-    const p0 = carryless_multiply(a, b, 0x00);
-    const p1 = carryless_multiply(a, b, 0x11);
-    const p01 = carryless_multiply(a_sum, b_sum, 0x00);
-    const d0 = p0 ^ p1;
-    return .{ d0, p01 ^ d0 ^ times_x(p1) };
+/// Upstream: `gf2_64x3::x86_64::mul_base_unreduced`.
+pub inline fn product_e_base_unreduced(a: E, k: u64) [3]V2 {
+    const a01: V2 = .{ a.c0, a.c1 };
+    const a2: V2 = .{ a.c2, 0 };
+    const kv: V2 = .{ k, 0 };
+    return .{
+        carryless_multiply(a01, kv, 0x00),
+        carryless_multiply(a01, kv, 0x01),
+        carryless_multiply(a2, kv, 0x00),
+    };
 }
 
 /// Qword `i` of the result is the reduction of `high[i] * x^64 + low[i]`:
 /// `low ^ g(high) ^ g(spill)`, with `g(v) = z ^ z<<3` for `z = v ^ v<<1`, and `g(spill)` one byte
 /// lookup on the top nibble of `high`.
 ///
-/// Upstream: the body of `gf2_64x2::x86_64::reduce`.
-inline fn reduce_pair(low: V2, high: V2) V2 {
+/// Upstream: `gf2_64x3::x86_64::reduce_lanes128`.
+pub inline fn reduce_pair(low: V2, high: V2) V2 {
     const table: Bytes16 = @as([32]u8, g_spill_table)[0..16].*;
     const nibbles: Bytes16 = @bitCast(high >> @splat(60));
     const g_spill: V2 = @bitCast(instructions.shuffle_bytes(table, nibbles));
@@ -146,18 +156,20 @@ inline fn reduce_pair(low: V2, high: V2) V2 {
     return (low ^ z) ^ (g_spill ^ (z << @splat(3)));
 }
 
-/// Both coefficients of an unreduced E element, reduced in one register.
+/// All three coefficients of an unreduced E element, reduced in two XMM registers.
 ///
-/// Upstream: `gf2_64x2::x86_64::reduce`.
-pub inline fn reduce_e(coefficients: [2]V2) V2 {
-    const low: V2 = .{ coefficients[0][0], coefficients[1][0] };
-    const high: V2 = .{ coefficients[0][1], coefficients[1][1] };
-    return reduce_pair(low, high);
+/// Upstream: `gf2_64x3::x86_64::reduce`.
+pub inline fn reduce_e(coefficients: [3]V2) E {
+    const low01: V2 = .{ coefficients[0][0], coefficients[1][0] };
+    const high01: V2 = .{ coefficients[0][1], coefficients[1][1] };
+    const c01 = reduce_pair(low01, high01);
+    const c2 = reduce_pair(coefficients[2], .{ coefficients[2][1], coefficients[2][1] });
+    return .{ .c0 = c01[0], .c1 = c01[1], .c2 = c2[0] };
 }
 
 /// `reduce_pair` on the four qwords of a YMM register.
 ///
-/// Upstream: `gf2_64x2::x86_64::reduce_lanes256`.
+/// Upstream: `gf2_64x3::x86_64::reduce_lanes256`.
 pub inline fn reduce_lanes(low: V4, high: V4) V4 {
     const nibbles: Bytes32 = @bitCast(high >> @splat(60));
     const g_spill: V4 = @bitCast(instructions.shuffle_bytes_256(g_spill_table, nibbles));
@@ -168,21 +180,44 @@ pub inline fn reduce_lanes(low: V4, high: V4) V4 {
 /// Qword `i` is the reduction of lane `i`'s 128-bit product, `even` holding the products of
 /// lanes 0 and 2 and `odd` those of lanes 1 and 3, one per 128-bit half.
 ///
-/// Upstream: `gf2_64x2::x86_64::reduce_halves256`.
+/// Upstream: `gf2_64x3::x86_64::reduce_halves256`.
 pub inline fn reduce_halves(even: V4, odd: V4) V4 {
     const low = @shuffle(u64, even, odd, [4]i32{ 0, -1, 2, -3 });
     const high = @shuffle(u64, even, odd, [4]i32{ 1, -2, 3, -4 });
     return reduce_lanes(low, high);
 }
 
-inline fn load_e(element: *const E) V2 {
-    const words: *const [2]u64 = @ptrCast(element);
-    return words.*;
+/// Two unreduced E elements reduced in one YMM register (for `c0, c1`) and one XMM register (for
+/// `c2`).
+pub inline fn reduce_e_2(p: [3]V2, q: [3]V2) [2]E {
+    const c01: [4]u64 = reduce_halves(std.simd.join(p[0], q[0]), std.simd.join(p[1], q[1]));
+    const c2 = reduce_pair(.{ p[2][0], q[2][0] }, .{ p[2][1], q[2][1] });
+    return .{
+        .{ .c0 = c01[0], .c1 = c01[1], .c2 = c2[0] },
+        .{ .c0 = c01[2], .c1 = c01[3], .c2 = c2[1] },
+    };
 }
 
-inline fn store_e(element: *E, value: V2) void {
-    const words: *[2]u64 = @ptrCast(element);
-    words.* = value;
+/// Four unreduced E elements reduced in three YMM registers: all twelve qwords full.
+pub inline fn reduce_e_4(u: [4][3]V2) [4]E {
+    const c01_a: [4]u64 = reduce_halves(
+        std.simd.join(u[0][0], u[1][0]),
+        std.simd.join(u[0][1], u[1][1]),
+    );
+    const c01_b: [4]u64 = reduce_halves(
+        std.simd.join(u[2][0], u[3][0]),
+        std.simd.join(u[2][1], u[3][1]),
+    );
+    const c2: [4]u64 = reduce_halves(
+        std.simd.join(u[0][2], u[2][2]),
+        std.simd.join(u[1][2], u[3][2]),
+    );
+    return .{
+        .{ .c0 = c01_a[0], .c1 = c01_a[1], .c2 = c2[0] },
+        .{ .c0 = c01_a[2], .c1 = c01_a[3], .c2 = c2[1] },
+        .{ .c0 = c01_b[0], .c1 = c01_b[1], .c2 = c2[2] },
+        .{ .c0 = c01_b[2], .c1 = c01_b[3], .c2 = c2[3] },
+    };
 }
 
 /// `products[i] = a[i] * b[i]` in K.
@@ -211,18 +246,16 @@ pub fn multiply_e(products: []E, a: []const E, b: []const E) void {
     if (tier == .portable) return multiply_e_scalar(products, a, b);
     {
         @setRuntimeSafety(false);
-        for (products, a, b) |*product, *x, *y| {
-            store_e(product, reduce_e(product_e_unreduced(load_e(x), load_e(y))));
+        for (products, a, b) |*product, x, y| {
+            product.* = reduce_e(product_e_unreduced(x, y));
         }
     }
 }
 
-/// `products[i] = a[i] * b[i]` in E, four at a time, two products reduced in one YMM register.
-/// A tail of fewer than four goes through `multiply_e`.
+/// `products[i] = a[i] * b[i]` in E, four at a time, all twelve coefficients reduced in three YMM
+/// registers. A tail of fewer than four goes through `multiply_e`.
 ///
-/// Upstream: a loop over `mul4`, which without VPCLMULQDQ and AVX-512 is four `F128` products
-/// that the compiler pairs into YMM reductions itself. It cannot pair two `vpshufb` written as
-/// inline assembly, so the pairs are explicit here, with upstream's `reduce_halves256`.
+/// Upstream: a loop over `mul4`, which without VPCLMULQDQ and AVX-512 is four `F192` products.
 pub fn multiply_e_4(products: []E, a: []const E, b: []const E) void {
     assert(products.len == a.len);
     assert(products.len == b.len);
@@ -232,22 +265,9 @@ pub fn multiply_e_4(products: []E, a: []const E, b: []const E) void {
         @setRuntimeSafety(false);
         for (0..groups) |group| {
             const at = 4 * group;
-            var x: [4]V2 = undefined;
-            var y: [4]V2 = undefined;
-            inline for (0..4) |k| {
-                x[k] = load_e(&a[at + k]);
-                y[k] = load_e(&b[at + k]);
-            }
-            inline for (0..2) |half| {
-                const p = product_e_unreduced(x[2 * half], y[2 * half]);
-                const q = product_e_unreduced(x[2 * half + 1], y[2 * half + 1]);
-                // Qwords 0 and 1 of the result are the coefficients of `p`, 2 and 3 those of `q`.
-                const even = std.simd.join(p[0], q[0]);
-                const odd = std.simd.join(p[1], q[1]);
-                const reduced: [4]u64 = reduce_halves(even, odd);
-                store_e(&products[at + 2 * half], reduced[0..2].*);
-                store_e(&products[at + 2 * half + 1], reduced[2..4].*);
-            }
+            var u: [4][3]V2 = undefined;
+            inline for (0..4) |k| u[k] = product_e_unreduced(a[at + k], b[at + k]);
+            products[at..][0..4].* = reduce_e_4(u);
         }
     }
     const done = 4 * groups;
@@ -262,21 +282,21 @@ pub fn multiply_e_scalar(products: []E, a: []const E, b: []const E) void {
 
 /// The sum of `a[i] * b[i]` in E: the products accumulate unreduced, and one reduction ends it.
 ///
-/// Upstream: a fold of `F128::mul_unreduced` into an `F128Unreduced`, then its `reduce`.
+/// Upstream: a fold of `F192::mul_unreduced` into an `F192Unreduced`, then its `reduce`.
 pub fn inner_product_e(a: []const E, b: []const E) E {
     assert(a.len == b.len);
     if (tier == .portable) return inner_product_e_scalar(a, b);
-    var sum: [2]V2 = .{ @splat(0), @splat(0) };
+    var sum: [3]V2 = .{ @splat(0), @splat(0), @splat(0) };
     {
         @setRuntimeSafety(false);
-        for (a, b) |*x, *y| {
-            const product = product_e_unreduced(load_e(x), load_e(y));
+        for (a, b) |x, y| {
+            const product = product_e_unreduced(x, y);
             sum[0] ^= product[0];
             sum[1] ^= product[1];
+            sum[2] ^= product[2];
         }
     }
-    const reduced = reduce_e(sum);
-    return .{ .c0 = reduced[0], .c1 = reduced[1] };
+    return reduce_e(sum);
 }
 
 pub fn inner_product_e_scalar(a: []const E, b: []const E) E {
@@ -368,8 +388,8 @@ test "kernels: K products and squares match the reference" {
 }
 
 test "kernels: E products and inner products match the reference" {
-    var a_words: [2 * test_elements]u64 = undefined;
-    var b_words: [2 * test_elements]u64 = undefined;
+    var a_words: [3 * test_elements]u64 = undefined;
+    var b_words: [3 * test_elements]u64 = undefined;
     test_operands(&a_words, &b_words);
     const a: *const [test_elements]E = @ptrCast(&a_words);
     const b: *const [test_elements]E = @ptrCast(&b_words);

@@ -7,12 +7,13 @@
 //! not be called from inside a job. The others run on the calling thread, in memory the caller
 //! hands them, so a job may call them.
 //!
-//! Upstream: `crates/stable_prover/primitives/src/multilinear.rs`.
+//! Upstream: `crates/prover/primitives/src/multilinear.rs`.
 
 const std = @import("std");
 const stdx = @import("../stdx.zig");
 const root_field = @import("../field.zig");
 const field = @import("field.zig");
+const lanes = @import("lanes.zig");
 const Pool = @import("../parallel/pool.zig");
 const Arena = @import("../memory/arena.zig");
 const testing = @import("testing.zig");
@@ -23,7 +24,7 @@ const EUnreduced = field.EUnreduced;
 
 /// A point has fewer coordinates than this: a table's length is a `u64`.
 pub const variables_max = 63;
-/// Tables of at least this many variables are built in parallel. Upstream: `EQ_PAR_VARS`.
+/// Tables of at least this many variables are built in parallel. Upstream: `EQ_PAR_LEN`.
 pub const eq_parallel_variables = 16;
 /// The variables of the row factor of a large `eq` table. Upstream: `EQ_LOW_VARS`.
 pub const eq_low_variables = 10;
@@ -31,7 +32,7 @@ pub const eq_low_variables = 10;
 const eq_levels_max = 32;
 /// The variables of the low `eq` table of an evaluation. Upstream: `MLE_LOW_VARS`.
 pub const mle_low_variables = 10;
-/// Below this many entries, an evaluation stays on the calling thread. Upstream: `MLE_PAR_LEN`.
+/// Below this many entries, an evaluation stays on the calling thread. Upstream: `PAR_THRESHOLD`.
 pub const mle_parallel_count = 1 << 12;
 
 comptime {
@@ -48,10 +49,14 @@ pub fn interp(ends: struct { low: E, high: E, at: E }) E {
     return ends.low.add(ends.at.multiply(ends.low.add(ends.high)));
 }
 
+/// Mixed interpolation: two K endpoints against an E parameter. Upstream: `interp_k`.
+pub fn interp_k(ends: struct { low: K, high: K, at: E }) E {
+    return E.from_k(ends.low).add(ends.at.multiply_k(ends.low.add(ends.high)));
+}
+
 /// `table`, rows of `width`, with the lowest variable of the row index bound at `challenge`:
-/// row `i` of `target` interpolates rows `2i` and `2i + 1`. An odd last row is left out, as
-/// upstream leaves it. `target` may be the front of `table`, since a row is read before the
-/// place it folds to is written. Upstream: `fold`.
+/// row `i` of `target` interpolates rows `2i` and `2i + 1`. An odd last row is left out.
+/// `target` may be the front of `table`.
 pub fn fold(table: []const E, width: u32, challenge: E, target: []E) void {
     assert(width > 0);
     const pairs = table.len / (2 * @as(u64, width));
@@ -98,7 +103,6 @@ const EqShape = struct {
         assert(shape.parallel_variables >= shape.low_variables);
         assert(variables <= variables_max);
         var count: u32 = 0;
-        // Each level takes at least one variable, so there are no more levels than variables.
         for (0..variables_max + 1) |_| {
             const left = variables - @as(u64, count) * shape.low_variables;
             if (left < shape.parallel_variables) break;
@@ -110,14 +114,7 @@ const EqShape = struct {
     }
 };
 
-/// The table of `eq(point, .)`, over `point.len` variables, into `target`.
-///
-/// A small one is `eq_table_serial`. A large one is a tensor product, each entry written once,
-/// in parallel:
-///
-///     eq[h * 2^L + l] = high[h] * low[l],    low = eq(point[..L]),  high = eq(point[L..])
-///
-/// Upstream: `eq_table`.
+/// The table of `eq(point, .)`, over `point.len` variables, into `target`. Upstream: `eq_table`.
 pub fn eq_table(pool: *Pool, arena: *Arena, point: []const E, target: []E) void {
     eq_table_shaped(pool, arena, EqShape.upstream, point, target);
 }
@@ -137,8 +134,6 @@ fn eq_table_shaped(
 
     const mark = arena.mark();
     defer arena.release(mark);
-    // `tables[level]` is the table over the coordinates from `level * L` up: the target first,
-    // then each smaller high factor.
     var tables: [eq_levels_max + 1][]E = undefined;
     tables[0] = target;
     for (1..levels + 1) |level| {
@@ -183,9 +178,7 @@ fn tensor_from(target: []E, start: u64, high: []const E, low: []const E) void {
     }
 }
 
-/// The table of `eq(point, .)`, built on the calling thread a level at a time: each level
-/// writes the high half from the low half, then rewrites the low half. In characteristic 2 the
-/// low child is the high child plus the parent, so each pair costs one product.
+/// The table of `eq(point, .)`, built on the calling thread a level at a time.
 /// Upstream: `eq_table_serial`.
 pub fn eq_table_serial(point: []const E, target: []E) void {
     assert(point.len <= variables_max);
@@ -209,8 +202,7 @@ fn eq_table_level(values: []E, coordinate: E) void {
     }
 }
 
-/// The two entries of an `eq` table that cost a product per coordinate to know: the first is
-/// the product of every `1 + r`, the last the product of every `r`.
+/// The two entries of an `eq` table that cost a product per coordinate to know.
 fn assert_eq_corners(point: []const E, table: []const E) void {
     assert(table.len == @as(u64, 1) << @intCast(point.len));
     var first = E.one;
@@ -223,10 +215,7 @@ fn assert_eq_corners(point: []const E, table: []const E) void {
     assert(table[table.len - 1].equal(last));
 }
 
-/// Sums the highest variable out of an `eq` table, in place, for a sumcheck that binds the top
-/// variable first: `eq(r, 0) + eq(r, 1) = 1`, so adding the two halves drops it without a
-/// product. Returns the half that is left, the front of `table`. Upstream: `shrink_eq_high`,
-/// which truncates its vector.
+/// Sums the highest variable out of an `eq` table, in place. Upstream: `shrink_eq_high`.
 pub fn shrink_eq_high(table: []E) []E {
     const half = table.len / 2;
     for (table[0..half], table[half..][0..half]) |*low, high| low.* = low.add(high);
@@ -247,8 +236,7 @@ pub fn poly_eval(coefficients: []const E, point: E) E {
     return result;
 }
 
-/// How many elements `mle_eval` needs as scratch for a point of `variables` coordinates: its
-/// low and its high `eq` table.
+/// How many elements `mle_eval` needs as scratch for a point of `variables` coordinates.
 pub fn mle_eval_scratch_count(variables: u64) u64 {
     assert(variables <= variables_max);
     const low_variables = @min(variables, mle_low_variables);
@@ -259,13 +247,7 @@ pub fn mle_eval_scratch_count(variables: u64) u64 {
 }
 
 /// The multilinear extension of a table in K at a point in E of `log2(table.len)` coordinates.
-///
-/// The `eq` weights factor into a low and a high table, so the evaluation is one inner product
-/// per row of `2^L` entries, each reduced once:
-///
-///     f(point) = sum_h eq(point_high, h) * sum_l eq(point_low, l) * f[h * 2^L + l]
-///
-/// `scratch` holds `mle_eval_scratch_count(point.len)` elements. Upstream: `mle_eval`.
+/// Upstream: `mle_eval`.
 pub fn mle_eval(table: []const K, point: []const E, scratch: []E) E {
     assert(point.len <= variables_max);
     assert(table.len == @as(u64, 1) << @intCast(point.len));
@@ -289,6 +271,7 @@ pub fn mle_eval_par(pool: *Pool, arena: *Arena, table: []const K, point: []const
     if (table.len == count_full and table.len < mle_parallel_count) {
         return mle_eval(table, point, arena.push(E, mle_eval_scratch_count(point.len)));
     }
+    if (table.len == 0) return E.zero;
 
     const low_variables = @min(point.len, mle_low_variables);
     const low = arena.push(E, @as(u64, 1) << @intCast(low_variables));
@@ -309,8 +292,6 @@ const MleRows = struct {
     table: []const K,
     low: []const E,
     high: []const E,
-    /// One sum per worker, each on cache lines of its own. A sum of E is an XOR, so the result
-    /// does not depend on which worker took which rows.
     partials: [Pool.workers_max]Partial,
 
     const Partial = struct { sum: E align(64) };
@@ -325,8 +306,7 @@ const MleRows = struct {
     }
 };
 
-/// The rows of `table`, the first of them row `row_first` of the whole table, each against the
-/// low weights and then scaled by its high weight.
+/// The rows of `table`, the first of them row `row_first` of the whole table.
 fn mle_rows(table: []const K, row_first: u64, low: []const E, high: []const E) E {
     assert(table.len % low.len == 0);
     assert(row_first + table.len / low.len <= high.len);
@@ -343,12 +323,22 @@ fn mle_rows(table: []const K, row_first: u64, low: []const E, high: []const E) E
     return result;
 }
 
-/// `sum_i weights[i] * values[i]`, reduced once. Upstream: the `dot` of `multilinear.rs`.
+/// `sum_i weights[i] * values[i]`, reduced once.
 fn dot_k(weights: []const E, values: []const K) E {
     assert(weights.len == values.len);
-    var sum = EUnreduced.zero;
-    for (weights, values) |weight, value| sum = sum.add(&EUnreduced.multiply_k(weight, value));
-    return sum.reduce();
+    const whole = weights.len - weights.len % lanes.width;
+    var acc = lanes.Acc8.zero;
+    var offset: u64 = 0;
+    while (offset < whole) : (offset += lanes.width) {
+        const w = lanes.E8.load(weights[@intCast(offset)..][0..lanes.width]);
+        const v = lanes.K8.load(values[@intCast(offset)..][0..lanes.width]);
+        acc = acc.add(&w.multiply_k_unreduced(&v));
+    }
+    var tail = EUnreduced.zero;
+    for (weights[whole..], values[whole..]) |weight, value| {
+        tail = tail.add(&EUnreduced.multiply_k(weight, value));
+    }
+    return acc.sum().add(tail.reduce());
 }
 
 test "primitives: interp, eq_eval and poly_eval match upstream" {
@@ -386,34 +376,31 @@ test "primitives: interp, eq_eval and poly_eval match upstream" {
     try reader.expect_end();
 }
 
-test "primitives: fold matches upstream, apart and in place" {
-    const gpa = std.testing.allocator;
-    var reader = try testing.Reader.open(gpa, "generated/prover_primitives/multilinear/fold.bin");
-    defer reader.close(gpa);
-
-    const cases = reader.count();
-    try std.testing.expect(cases >= 24);
-    var ragged: u32 = 0;
-    for (0..cases) |_| {
-        const width: u32 = @intCast(reader.count());
-        const challenge = reader.element();
-        const table = reader.elements(reader.count());
-        const expected = reader.elements(reader.count());
-        if (table.len % (2 * width) != 0) ragged += 1;
-
-        const target = try gpa.alloc(E, expected.len);
-        defer gpa.free(target);
-        fold(table, width, challenge, target);
-        try testing.expect_elements(expected, target);
-
-        const in_place = try gpa.dupe(E, table);
-        defer gpa.free(in_place);
-        fold(in_place, width, challenge, in_place[0..expected.len]);
-        try testing.expect_elements(expected, in_place[0..expected.len]);
+test "primitives: fold matches interp apart and in place" {
+    var state: u64 = 0xF01D;
+    for ([_]u32{ 1, 2, 3, 5 }) |width| {
+        for ([_]u32{ 0, 1, 2, 3, 7, 8 }) |rows| {
+            const count = rows * width;
+            var table: [40]E = undefined;
+            for (table[0..count]) |*slot| slot.* = testing.next_element(&state);
+            const challenge = testing.next_element(&state);
+            const pairs = rows / 2;
+            var target: [20]E = undefined;
+            fold(table[0..count], width, challenge, target[0 .. pairs * width]);
+            for (0..pairs) |p| {
+                for (0..width) |c| {
+                    const want = interp(.{
+                        .low = table[2 * p * width + c],
+                        .high = table[(2 * p + 1) * width + c],
+                        .at = challenge,
+                    });
+                    try std.testing.expectEqual(want, target[p * width + c]);
+                }
+            }
+            fold(table[0..count], width, challenge, table[0 .. pairs * width]);
+            try testing.expect_elements(target[0 .. pairs * width], table[0 .. pairs * width]);
+        }
     }
-    // Upstream leaves an odd last row out, and so does the port.
-    try std.testing.expect(ragged >= 2);
-    try reader.expect_end();
 }
 
 test "primitives: eq tables match upstream on both sides of the parallel threshold" {
@@ -440,8 +427,6 @@ test "primitives: eq tables match upstream on both sides of the parallel thresho
         eq_table_serial(point, target);
         try testing.expect_elements(expected, target);
 
-        // Narrow factors split a table of a few variables into as many levels as upstream's
-        // recursion would give one of a billion entries.
         const narrow: EqShape = .{ .parallel_variables = 4, .low_variables = 2 };
         const uneven: EqShape = .{ .parallel_variables = 7, .low_variables = 3 };
         for (testing.worker_counts) |worker_count| {
@@ -457,7 +442,6 @@ test "primitives: eq tables match upstream on both sides of the parallel thresho
             eq_table(&pool, &arena, point, target);
             try testing.expect_elements(expected, target);
         }
-        // The scratch is released: only the target is left on the arena.
         const target_bytes = stdx.div_ceil(expected.len * @sizeOf(E), Arena.alignment_bytes);
         try std.testing.expectEqual(mark.used + target_bytes * Arena.alignment_bytes, arena.used);
     }
@@ -527,7 +511,7 @@ test "primitives: evaluations of a multilinear extension match upstream" {
     try reader.expect_end();
 }
 
-/// The evaluation by folding one variable at a time, lowest first. Upstream: `folded`.
+/// The evaluation by folding one variable at a time, lowest first.
 fn test_folded(gpa: std.mem.Allocator, table: []const K, point: []const E) !E {
     assert(table.len == @as(u64, 1) << @intCast(point.len));
     const values = try gpa.alloc(E, table.len);
@@ -542,7 +526,7 @@ fn test_folded(gpa: std.mem.Allocator, table: []const K, point: []const E) !E {
     return values[0];
 }
 
-// Upstream: `mle_matches_folding`, on its own inputs.
+// Upstream: `parallel_mle_matches_folding`.
 test "primitives: an evaluation matches folding one variable at a time" {
     const gpa = std.testing.allocator;
     var arena: Arena = undefined;
@@ -560,7 +544,9 @@ test "primitives: an evaluation matches folding one variable at a time" {
         defer gpa.free(scratch);
 
         var point: [16]E = undefined;
-        for (point[0..variables], 0..) |*slot, i| slot.* = .{ .c0 = 17 + i, .c1 = 231 + 3 * i };
+        for (point[0..variables], 0..) |*slot, i| {
+            slot.* = .{ .c0 = 17 + i, .c1 = 231 + 3 * i, .c2 = 5 + 7 * i };
+        }
         var expected = try test_folded(gpa, table, point[0..variables]);
         try std.testing.expectEqual(expected, mle_eval(table, point[0..variables], scratch));
         const parallel = mle_eval_par(&pool, &arena, table, point[0..variables]);
@@ -571,7 +557,7 @@ test "primitives: an evaluation matches folding one variable at a time" {
         // A Boolean point reads one entry of the table.
         var index: u64 = 0;
         for (point[0..variables], 0..) |*slot, i| {
-            slot.* = .{ .c0 = i % 2, .c1 = 0 };
+            slot.* = .{ .c0 = i % 2, .c1 = 0, .c2 = 0 };
             index |= @as(u64, i % 2) << @intCast(i);
         }
         expected = try test_folded(gpa, table, point[0..variables]);

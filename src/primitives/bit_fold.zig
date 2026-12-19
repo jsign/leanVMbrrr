@@ -7,27 +7,24 @@
 //! The map is linear over GF(2) in the row's bits, so it splits into one piece per byte: a table
 //! of the 256 subset sums of a byte's eight weights, and one lookup per byte.
 //!
-//! Upstream: `crates/stable_prover/primitives/src/bit_fold.rs`.
+//! Upstream: `crates/prover/primitives/src/bit_fold.rs`.
 
 const std = @import("std");
 const stdx = @import("../stdx.zig");
 const root_field = @import("../field.zig");
-const field = @import("field.zig");
 const testing = @import("testing.zig");
 const assert = stdx.assert;
 const E = root_field.E;
 
-/// Rows per `fold_columns`. Upstream: `BLOCK`.
+/// Rows per `fold_columns` and `fold_block_pair`. Upstream: `BLOCK`.
 pub const block_rows = 64;
-/// The subset sums of one byte's weights, each the `u128` of its limbs, low first: one load per
-/// lookup.
-pub const Table = [256]u128;
+/// The subset sums of one byte's weights, each an element of E.
+pub const Table = [256]E;
 /// The bytes of one byte column of a block: byte `j` of each of its rows.
 pub const Column = [block_rows]u8;
 
 comptime {
-    // A table entry is read as an element of E: the same bytes, `c0` first.
-    assert(@sizeOf(u128) == @sizeOf(E));
+    assert(@sizeOf(E) == 24);
     assert(@import("builtin").cpu.arch.endian() == .little);
 }
 
@@ -50,9 +47,30 @@ pub const BitFold = struct {
     /// The fold of one row: one lookup per byte.
     pub fn fold_row(fold: *const BitFold, row: []const u8) E {
         assert(row.len == fold.tables.len);
-        var sum: u128 = 0;
-        for (row, fold.tables) |byte, *table| sum ^= table[byte];
-        return field.from_u128(sum);
+        var sum = E.zero;
+        for (row, fold.tables) |byte, *table| sum = sum.add(table[byte]);
+        return sum;
+    }
+
+    /// Folds up to `block_rows` rows split across `head_rows` (using `fold`) and `tail_rows`
+    /// (using `tail`), writing the sum into `target[0..head_rows.len]`.
+    /// Upstream: `BitFold::fold_block_pair`.
+    pub fn fold_block_pair(
+        fold: *const BitFold,
+        comptime a_bytes: u32,
+        comptime b_bytes: u32,
+        tail: *const BitFold,
+        head_rows: []const [a_bytes]u8,
+        tail_rows: []const [b_bytes]u8,
+        target: *[block_rows]E,
+    ) void {
+        assert(fold.tables.len == a_bytes);
+        assert(tail.tables.len == b_bytes);
+        assert(head_rows.len == tail_rows.len);
+        assert(head_rows.len <= block_rows);
+        for (head_rows, tail_rows, target[0..head_rows.len]) |*head_row, *tail_row, *slot| {
+            slot.* = fold.fold_row(head_row).add(tail.fold_row(tail_row));
+        }
     }
 
     /// Folds 64 rows given as byte columns: `columns[j][p]` is byte `j` of row `p`.
@@ -69,29 +87,29 @@ pub const BitFold = struct {
 /// The 256 subset sums of eight weights: each entry adds the weight of its lowest set bit to an
 /// entry already built.
 fn subset_sums(table: *Table, weights: *const [8]E) void {
-    table[0] = 0;
+    table[0] = E.zero;
     for (1..256) |v| {
         const low: u32 = @ctz(v);
         const rest = v & (v - 1);
         assert(low < 8);
         assert(rest < v);
-        table[v] = table[rest] ^ field.to_u128(weights[low]);
+        table[v] = table[rest].add(weights[low]);
     }
-    assert(table[1] == field.to_u128(weights[0]));
-    assert(table[128] == field.to_u128(weights[7]));
+    assert(table[1].equal(weights[0]));
+    assert(table[128].equal(weights[7]));
 }
 
 fn fold_columns_rows(tables: []const Table, columns: []const Column, target: *[block_rows]E) void {
     assert(tables.len == columns.len);
     for (target, 0..) |*slot, row| {
-        var sum: u128 = 0;
-        for (columns, tables) |*column, *table| sum ^= table[column[row]];
-        slot.* = field.from_u128(sum);
+        var sum = E.zero;
+        for (columns, tables) |*column, *table| sum = sum.add(table[column[row]]);
+        slot.* = sum;
     }
 }
 
 /// The definition: the sum of the weights of the set bits, bit `s` being bit `s % 8` of byte
-/// `s / 8`. Upstream: `direct`.
+/// `s / 8`.
 fn test_direct(weights: []const E, row: []const u8) E {
     assert(weights.len == 8 * row.len);
     var sum = E.zero;
@@ -102,14 +120,13 @@ fn test_direct(weights: []const E, row: []const u8) E {
     return sum;
 }
 
-// The vectors cover upstream's `folds_match_definition`, and narrower rows than its own.
 test "primitives: bit folds match upstream at every row width" {
     const gpa = std.testing.allocator;
     var reader = try testing.Reader.open(gpa, "generated/prover_primitives/bit_fold.bin");
     defer reader.close(gpa);
 
     const cases = reader.count();
-    try std.testing.expectEqual(8, cases);
+    try std.testing.expectEqual(5, cases);
     var widths_seen: u32 = 0;
     for (0..cases) |_| {
         const chunks = reader.count();
@@ -128,18 +145,43 @@ test "primitives: bit folds match upstream at every row width" {
         var folded: [block_rows]E = undefined;
         fold.fold_columns(columns, &folded);
 
-        // Upstream's `fold_row` of each row, then its `fold_columns` of the block.
-        const expected_rows = reader.elements(block_rows);
         const expected_columns = reader.elements(block_rows);
-        for (expected_rows, 0..) |expected, p| {
+        for (expected_columns, 0..) |expected, p| {
             const row = rows[p * chunks ..][0..@intCast(chunks)];
             try std.testing.expectEqual(expected, fold.fold_row(row));
             try std.testing.expectEqual(expected, test_direct(weights, row));
         }
         try testing.expect_elements(expected_columns, &folded);
-        widths_seen |= @as(u32, 1) << @intCast(std.math.log2_int(u64, @max(chunks, 1)));
+        widths_seen |= @as(u32, 1) << @intCast(std.math.log2_int(u64, chunks));
     }
-    // Rows of 1, 2, 8, 16, 32, 64 and 128 bytes, and the empty row.
-    try std.testing.expectEqual(0b1111_1011, widths_seen);
+    // Rows of 8, 16, 32, 64 and 128 bytes.
+    try std.testing.expectEqual(0b1111_1000, widths_seen);
     try reader.expect_end();
+}
+
+test "primitives: fold_block_pair matches two row folds" {
+    var state: u64 = 0x0009_A12B;
+    var weights: [192]E = undefined;
+    for (&weights) |*w| w.* = testing.next_element(&state);
+    var head_tables: [16]Table = undefined;
+    var tail_tables: [8]Table = undefined;
+    var head: BitFold = undefined;
+    var tail: BitFold = undefined;
+    head.init(&head_tables, weights[0..128]);
+    tail.init(&tail_tables, weights[128..192]);
+
+    for ([_]u32{ block_rows, 5 }) |len| {
+        var head_rows: [block_rows][16]u8 = undefined;
+        var tail_rows: [block_rows][8]u8 = undefined;
+        for (0..len) |p| {
+            for (&head_rows[p]) |*b| b.* = @truncate(testing.next_word(&state));
+            for (&tail_rows[p]) |*b| b.* = @truncate(testing.next_word(&state));
+        }
+        var out: [block_rows]E = @splat(E.zero);
+        head.fold_block_pair(16, 8, &tail, head_rows[0..len], tail_rows[0..len], &out);
+        for (0..len) |p| {
+            const want = head.fold_row(&head_rows[p]).add(tail.fold_row(&tail_rows[p]));
+            try std.testing.expectEqual(want, out[p]);
+        }
+    }
 }

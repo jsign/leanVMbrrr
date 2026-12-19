@@ -1,13 +1,14 @@
 //! The field products of the PCS's level-0 rounds, unreduced where they are summed: an element
-//! of E times a word of K (two carry-less products), an element of E times one of E (Karatsuba,
-//! three), and the dot products of slices of them, reduced once.
+//! of E times a word of K (three carry-less products), an element of E times one of E (Karatsuba,
+//! six), and the dot products of slices of them, reduced once.
 //!
-//! An unreduced element is the two 128-bit coefficients of `y^0` and `y^1` after the fold by
-//! `y^2 = x y + 1`: a sum of them is an XOR, and one reduction ends it. On the portable tier a
-//! product is reduced at once and its high halves are zero, so the same sums hold.
+//! An unreduced element is the three 128-bit coefficients of `y^0`, `y^1` and `y^2` after the
+//! fold by `y^3 = y + 1` and `y^4 = y^2 + y`: a sum of them is an XOR, and one reduction ends it.
+//! On the portable tier a product is reduced at once and its high halves are zero, so the same
+//! sums hold.
 //!
-//! Upstream: `crates/experimental_prover/primitives/src/field/gf2_64x2.rs` (`mul_base_unreduced`,
-//! `dot_base`, `F128Unreduced`) and `f128x8.rs` (`mul_base_splat8`, `msg_lone8_ext`).
+//! Upstream: `crates/prover/primitives/src/field/gf2_64x3.rs` (`mul_base_unreduced`, `dot_base`,
+//! `F192Unreduced`) and `f192x8.rs` (`mul_base_splat8`, `msg_lone8_ext`).
 
 const std = @import("std");
 const stdx = @import("../stdx.zig");
@@ -20,60 +21,46 @@ const K = reference.K;
 const E = reference.E;
 const V2 = instructions.V2;
 const tier = instructions.tier;
-const carryless_multiply = instructions.carryless_multiply;
 
-/// An element of E, unreduced: the 128-bit coefficients of `y^0` and `y^1`, each low word first.
-pub const Wide = [2]V2;
-pub const wide_zero: Wide = .{ @splat(0), @splat(0) };
-
-pub inline fn words(a: E) V2 {
-    return .{ a.c0, a.c1 };
-}
+/// An element of E, unreduced: the 128-bit coefficients of `y^0`, `y^1` and `y^2`, low first.
+pub const Wide = [3]V2;
+pub const wide_zero: Wide = .{ @splat(0), @splat(0), @splat(0) };
 
 /// `a * k`, unreduced. Upstream: `mul_base_unreduced`.
 pub inline fn product_k(a: E, k: u64) Wide {
     if (tier == .portable) return embed(a.multiply_k(.{ .word = k }));
-    const k_vector: V2 = .{ k, 0 };
-    return .{
-        carryless_multiply(words(a), k_vector, 0x00),
-        carryless_multiply(words(a), k_vector, 0x01),
-    };
+    return field.product_e_base_unreduced(a, k);
 }
 
 /// `a * b`, unreduced. Upstream: `mul_unreduced`.
 pub inline fn product(a: E, b: E) Wide {
     if (tier == .portable) return embed(a.multiply(b));
-    return field.product_e_unreduced(words(a), words(b));
+    return field.product_e_unreduced(a, b);
 }
 
 pub inline fn add(a: Wide, b: Wide) Wide {
-    return .{ a[0] ^ b[0], a[1] ^ b[1] };
+    return .{ a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2] };
 }
 
 pub inline fn reduce(a: Wide) E {
     if (tier == .portable) {
         assert(a[0][1] == 0);
         assert(a[1][1] == 0);
-        return .{ .c0 = a[0][0], .c1 = a[1][0] };
+        assert(a[2][1] == 0);
+        return .{ .c0 = a[0][0], .c1 = a[1][0], .c2 = a[2][0] };
     }
-    const result = field.reduce_e(a);
-    return .{ .c0 = result[0], .c1 = result[1] };
+    return field.reduce_e(a);
 }
 
-/// Two unreduced elements reduced in one register. Upstream: `reduce_lanes`.
+/// Two unreduced elements reduced together. Upstream: `reduce_lanes`.
 pub inline fn reduce_pair(a: Wide, b: Wide) [2]E {
     if (tier == .portable) return .{ reduce(a), reduce(b) };
-    const first = std.simd.join(a[0], a[1]);
-    const second = std.simd.join(b[0], b[1]);
-    const low = @shuffle(u64, first, second, [4]i32{ 0, 2, -1, -3 });
-    const high = @shuffle(u64, first, second, [4]i32{ 1, 3, -2, -4 });
-    const result = field.reduce_lanes(low, high);
-    return .{ .{ .c0 = result[0], .c1 = result[1] }, .{ .c0 = result[2], .c1 = result[3] } };
+    return field.reduce_e_2(a, b);
 }
 
 /// A reduced element as an unreduced one: zero high halves.
 inline fn embed(a: E) Wide {
-    return .{ .{ a.c0, 0 }, .{ a.c1, 0 } };
+    return .{ .{ a.c0, 0 }, .{ a.c1, 0 }, .{ a.c2, 0 } };
 }
 
 /// `sum_i weights[i] * k[i]`. Upstream: `dot_base`.
@@ -125,11 +112,15 @@ test "kernels: the PCS dots and unreduced products match the reference" {
     var b: [67]E = undefined;
     var k: [67]u64 = undefined;
     for (&a, &b, &k) |*x, *y, *z| {
-        x.* = .{ .c0 = random.next(), .c1 = random.next() };
-        y.* = .{ .c0 = random.next(), .c1 = random.next() };
+        x.* = .{ .c0 = random.next(), .c1 = random.next(), .c2 = random.next() };
+        y.* = .{ .c0 = random.next(), .c1 = random.next(), .c2 = random.next() };
         z.* = random.next();
     }
-    a[3] = .{ .c0 = std.math.maxInt(u64), .c1 = std.math.maxInt(u64) };
+    a[3] = .{
+        .c0 = std.math.maxInt(u64),
+        .c1 = std.math.maxInt(u64),
+        .c2 = std.math.maxInt(u64),
+    };
     k[5] = std.math.maxInt(u64);
     for (0..a.len + 1) |n| {
         try std.testing.expect(dot_k_scalar(a[0..n], k[0..n]).equal(dot_k(a[0..n], k[0..n])));

@@ -133,13 +133,19 @@ pub const Digest = extern struct {
         return result;
     }
 
-    /// Its two 128-bit halves, the one form a digest travels in: low first.
+    /// Its two 128-bit halves, each a scalar with a zero top limb: the form the transcript
+    /// observes it in.
     pub fn halves(digest: *const Digest) [2]E {
         const w = digest.words();
-        return .{ .{ .c0 = w[0], .c1 = w[1] }, .{ .c0 = w[2], .c1 = w[3] } };
+        return .{
+            .{ .c0 = w[0], .c1 = w[1], .c2 = 0 },
+            .{ .c0 = w[2], .c1 = w[3], .c2 = 0 },
+        };
     }
 
     pub fn from_halves(parts: [2]E) Digest {
+        assert(parts[0].c2 == 0);
+        assert(parts[1].c2 == 0);
         var digest: Digest = undefined;
         const w = [4]u64{ parts[0].c0, parts[0].c1, parts[1].c0, parts[1].c1 };
         inline for (0..4) |i| std.mem.writeInt(u64, digest.bytes[i * 8 ..][0..8], w[i], .little);
@@ -167,8 +173,71 @@ pub const State = [state_lanes]u64;
 
 /// The first bit of Keccak's `10*1` padding, as the byte after the message. Upstream: `PAD_FIRST`.
 pub const pad_first: u8 = 0x01;
+/// The first byte of SHAKE256's `111110*1` domain-separated padding. Upstream: `SHAKE_PAD_FIRST`.
+pub const shake_pad_first: u8 = 0x1F;
 /// The last bit of the padding, in the rate's last byte. Upstream: `PAD_LAST`.
 pub const pad_last: u8 = 0x80;
+
+/// Bytes of FIPS 205's compressed address `ADRSc`. Upstream: `ADRS_LEN`.
+pub const adrs_len = 22;
+pub const Adrs = [adrs_len]u8;
+pub const adrs_chain: u8 = 0;
+pub const adrs_wots_pk: u8 = 1;
+pub const adrs_tree: u8 = 2;
+pub const adrs_wots_prf: u8 = 5;
+pub const adrs_keys: u8 = 9;
+
+/// `ADRSc = layer (1) | tree (8) | type (1) | keypair (4) | word2 (4) | word3 (4)`, big endian.
+/// Upstream: `adrs` of `crates/keccak256/src/lib.rs`.
+pub fn adrs(options: struct {
+    layer: u8,
+    tree: u64,
+    typ: u8,
+    keypair: u32,
+    word2: u32,
+    word3: u32,
+}) Adrs {
+    var out: Adrs = @splat(0);
+    out[0] = options.layer;
+    std.mem.writeInt(u64, out[1..9], options.tree, .big);
+    out[9] = options.typ;
+    std.mem.writeInt(u32, out[10..14], options.keypair, .big);
+    std.mem.writeInt(u32, out[14..18], options.word2, .big);
+    std.mem.writeInt(u32, out[18..22], options.word3, .big);
+    return out;
+}
+
+/// FIPS 205's pure framing of `context`: `0 | len(context) | context`. Upstream: `frame`.
+pub fn frame(comptime context: []const u8) [context.len + 2]u8 {
+    comptime assert(context.len < 256);
+    var out: [context.len + 2]u8 = @splat(0);
+    out[1] = @intCast(context.len);
+    @memcpy(out[2..], context);
+    return out;
+}
+
+/// SHAKE256 (FIPS 202) of `parts` concatenated, squeezed into `out`. Upstream: `shake256`.
+pub fn shake256(parts: []const []const u8, out: []u8) void {
+    var hasher: Hasher = undefined;
+    hasher.init();
+    for (parts) |part| hasher.update(part);
+    var state = hasher.state;
+    const state_bytes = std.mem.asBytes(&state);
+    state_bytes[hasher.offset] ^= shake_pad_first;
+    state_bytes[rate_bytes - 1] ^= pad_last;
+    keccak_f(&state);
+    var offset: u64 = 0;
+    const blocks_max = out.len / rate_bytes + 1;
+    for (0..blocks_max) |_| {
+        if (offset >= out.len) break;
+        const take = @min(rate_bytes, out.len - offset);
+        @memcpy(out[@intCast(offset)..][0..take], std.mem.asBytes(&state)[0..take]);
+        offset += take;
+        if (offset < out.len) keccak_f(&state);
+    }
+    std.crypto.secureZero(u64, &hasher.state);
+    std.crypto.secureZero(u64, &state);
+}
 
 comptime {
     // A message byte is XORed into the state at its own offset, which reads the lanes as bytes.

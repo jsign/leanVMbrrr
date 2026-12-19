@@ -1,12 +1,13 @@
 //! Fiat-Shamir: a duplex sponge over Keccak-f[1600], in overwrite mode.
 //!
 //! The rate is lanes 0..16 and the capacity lanes 16..25. A permutation writes waiting scalar `i`
-//! over lanes `4i..4i+4`, zeroes the rest of the rate and keeps the capacity. A fifth scalar, or a
-//! challenge, permutes what waits, and every challenge takes a permutation of its own.
+//! over lanes `4i..4i+4` (its three limbs and a domain tag), zeroes the rest of the rate and keeps
+//! the capacity. A fifth scalar, or a challenge, permutes what waits, and every challenge takes a
+//! permutation of its own, reading `sum_(i < 4) lane_i * y^i` = `(s[0]^s[3], s[1]^s[3], s[2])`.
 //!
 //! The verifier and the prover share this file, so they cannot disagree on a challenge.
 //!
-//! Upstream: `crates/verifier/src/transcript.rs` (`Sponge`, `grinding_bits`).
+//! Upstream: `crates/verifier/src/transcript.rs` (`Sponge`, `SECURITY_BITS`).
 
 const std = @import("std");
 const stdx = @import("stdx.zig");
@@ -19,7 +20,7 @@ const Digest = keccak.Digest;
 
 /// Scalars that wait to be absorbed. Upstream: `RATE_SCALARS`.
 pub const rate_scalars = 4;
-/// A scalar takes four rate lanes: its two limbs, a zero lane and a tag.
+/// A scalar takes four rate lanes: its three limbs and a tag.
 const scalar_lanes = 4;
 const rate_lanes = rate_scalars * scalar_lanes;
 
@@ -28,10 +29,10 @@ pub const tag_observe: u64 = 1;
 /// The tag of a grinding nonce. Upstream: `DS_POW_NONCE`.
 pub const tag_grind_nonce: u64 = 4;
 
-/// Round-by-round target, in bits: every verifier message's error, after its grind, is at most
-/// `2^-security_bits`. Upstream: `SECURITY_BITS`.
-pub const security_bits: u32 = 125;
-const field_bits: u32 = 128;
+/// Round-by-round target, in bits: every verifier message's error is at most `2^-security_bits`.
+/// Upstream: `SECURITY_BITS`.
+pub const security_bits: u32 = 128;
+const field_bits: u32 = 192;
 
 comptime {
     assert(rate_lanes == 16);
@@ -63,18 +64,19 @@ pub const Sponge = struct {
         target.state[0..4].* = seed.fiat_shamir_iv.words();
         target.state[4..8].* = seed.public_input.words();
         keccak.keccak_f(&target.state);
+        assert(target.pending_count == 0);
+        assert(target.ground == null);
     }
 
     fn duplex(sponge: *Sponge) void {
         assert(sponge.pending_count <= rate_scalars);
-        // A challenge a grind drew is always sampled before the sponge permutes again.
         assert(sponge.ground == null);
         @memset(sponge.state[0..rate_lanes], 0);
         for (sponge.pending[0..sponge.pending_count], 0..) |pending, i| {
             sponge.state[scalar_lanes * i ..][0..scalar_lanes].* = .{
                 pending.value.c0,
                 pending.value.c1,
-                0,
+                pending.value.c2,
                 pending.tag,
             };
         }
@@ -82,8 +84,14 @@ pub const Sponge = struct {
         sponge.pending_count = 0;
     }
 
+    /// The challenge a permutation's output gives: `sum_(i < 4) lane_i * y^i`, with `y^3 = y + 1`.
+    fn challenge(sponge: *const Sponge) E {
+        assert(sponge.pending_count == 0);
+        const s = &sponge.state;
+        return .{ .c0 = s[0] ^ s[3], .c1 = s[1] ^ s[3], .c2 = s[2] };
+    }
+
     pub fn absorb(sponge: *Sponge, value: E, tag: u64) void {
-        // A grind is followed by a challenge.
         assert(sponge.ground == null);
         assert(tag == tag_observe or tag == tag_grind_nonce);
         if (sponge.pending_count == rate_scalars) sponge.duplex();
@@ -93,24 +101,23 @@ pub const Sponge = struct {
     }
 
     pub fn observe(sponge: *Sponge, value: E) void {
+        assert(sponge.ground == null);
         sponge.absorb(value, tag_observe);
+        assert(sponge.pending_count <= rate_scalars);
     }
 
     pub fn sample(sponge: *Sponge) E {
-        if (sponge.ground) |challenge| {
+        if (sponge.ground) |drawn| {
             assert(sponge.pending_count == 0);
             sponge.ground = null;
-            return challenge;
+            return drawn;
         }
         sponge.duplex();
         assert(sponge.pending_count == 0);
-        return .{ .c0 = sponge.state[0], .c1 = sponge.state[1] };
+        return sponge.challenge();
     }
 
     /// The permutation input a grind's candidates share: this sponge with a zero nonce absorbed.
-    /// A candidate writes its nonce into lane `lane` of `state`, permutes, and reads the proof of
-    /// work in lane `proof_of_work_lane`. `absorb_nonce` with the winning nonce reaches the same
-    /// output. Upstream: the `base` of `FiatShamirState::grind_from`.
     pub fn grind_template(sponge: *const Sponge) GrindTemplate {
         var trial = sponge.*;
         trial.absorb(E.zero, tag_grind_nonce);
@@ -123,7 +130,7 @@ pub const Sponge = struct {
             template.state[scalar_lanes * i ..][0..scalar_lanes].* = .{
                 pending.value.c0,
                 pending.value.c1,
-                0,
+                pending.value.c2,
                 pending.tag,
             };
         }
@@ -132,15 +139,15 @@ pub const Sponge = struct {
         return template;
     }
 
-    /// Absorb a grinding nonce and permute. The output's first two lanes are the next challenge,
-    /// kept for `sample`, and its third lane is returned: the proof of work.
+    /// Absorb a grinding nonce and permute. The output gives the next challenge, kept for `sample`,
+    /// and its fourth lane is returned: the proof of work.
     pub fn absorb_nonce(sponge: *Sponge, nonce: E) u64 {
         sponge.absorb(nonce, tag_grind_nonce);
         assert(sponge.pending_count >= 1);
         assert(sponge.pending[sponge.pending_count - 1].tag == tag_grind_nonce);
         sponge.duplex();
-        sponge.ground = .{ .c0 = sponge.state[0], .c1 = sponge.state[1] };
-        return sponge.state[2];
+        sponge.ground = sponge.challenge();
+        return sponge.state[GrindTemplate.proof_of_work_lane];
     }
 };
 
@@ -149,7 +156,7 @@ pub const GrindTemplate = struct {
     lane: u32,
 
     /// The output lane whose low bits a grind zeroes.
-    pub const proof_of_work_lane = 2;
+    pub const proof_of_work_lane = 3;
 
     /// The proof of work of one candidate nonce.
     pub fn proof_of_work(template: *const GrindTemplate, nonce: u64) u64 {
@@ -162,35 +169,12 @@ pub const GrindTemplate = struct {
     }
 };
 
-/// The grind before a verifier message whose round-by-round error is `numerator / |E|`: the
-/// fewest bits that bring it to `2^-security_bits`. A message of degree `d` in its challenges has
-/// numerator `d`. Upstream: `grinding_bits`.
-pub fn grinding_bits(numerator: u128) u32 {
-    const log: u32 = if (numerator <= 1) 0 else 128 - @as(u32, @clz(numerator - 1));
-    const result = log -| (field_bits - security_bits);
-    assert(result <= security_bits);
-    if (numerator <= 8) assert(result == 0);
-    return result;
-}
-
 /// Whether a proof of work of `bits` bits holds: the low `bits` bits of the lane are zero.
 pub fn grind_holds(proof_of_work: u64, bits: u32) bool {
     assert(bits > 0);
+    assert(bits <= 64);
     const mask: u64 = if (bits >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(bits)) - 1;
     return proof_of_work & mask == 0;
-}
-
-comptime {
-    // Upstream's table (`crates/fiat_shamir_prover/src/lib.rs`): an error of N/|E| grinds
-    // `ceil(log2 N) - 3` bits, and none for N <= 8.
-    assert(grinding_bits(0) == 0);
-    assert(grinding_bits(1) == 0);
-    assert(grinding_bits(8) == 0);
-    assert(grinding_bits(9) == 1);
-    assert(grinding_bits(16) == 1);
-    assert(grinding_bits(17) == 2);
-    assert(grinding_bits(1 << 20) == 17);
-    assert(grinding_bits((1 << 20) + 1) == 18);
 }
 
 test "sponge: a sponge is deterministic, and binds everything it absorbs" {
@@ -202,16 +186,15 @@ test "sponge: a sponge is deterministic, and binds everything it absorbs" {
     b.init(.{ .fiat_shamir_iv = iv, .public_input = input });
     try std.testing.expect(a.sample().equal(b.sample()));
 
-    // Five scalars: the fifth permutes the first four.
     for (0..5) |i| {
-        a.observe(.{ .c0 = i, .c1 = 7 });
-        b.observe(.{ .c0 = i, .c1 = 7 });
+        a.observe(.{ .c0 = i, .c1 = 7, .c2 = 13 });
+        b.observe(.{ .c0 = i, .c1 = 7, .c2 = 13 });
     }
     try std.testing.expectEqual(1, a.pending_count);
     try std.testing.expect(a.sample().equal(b.sample()));
 
-    a.observe(.{ .c0 = 1, .c1 = 0 });
-    b.observe(.{ .c0 = 1, .c1 = 1 });
+    a.observe(.{ .c0 = 1, .c1 = 0, .c2 = 0 });
+    b.observe(.{ .c0 = 1, .c1 = 0, .c2 = 1 });
     try std.testing.expect(!a.sample().equal(b.sample()));
 }
 
@@ -233,13 +216,13 @@ test "sponge: a grind keeps its challenge for the next sample" {
     var sponge: Sponge = undefined;
     sponge.init(.{ .fiat_shamir_iv = Digest.zero, .public_input = Digest.zero });
     sponge.observe(E.one);
-    const proof_of_work = sponge.absorb_nonce(.{ .c0 = 42, .c1 = 0 });
+    const proof_of_work = sponge.absorb_nonce(.{ .c0 = 42, .c1 = 0, .c2 = 0 });
     const state = sponge.state;
-    try std.testing.expectEqual(state[2], proof_of_work);
-    const challenge = sponge.sample();
-    try std.testing.expectEqual(state[0], challenge.c0);
-    try std.testing.expectEqual(state[1], challenge.c1);
-    // The sample did not permute again.
+    try std.testing.expectEqual(state[3], proof_of_work);
+    const drawn = sponge.sample();
+    try std.testing.expectEqual(state[0] ^ state[3], drawn.c0);
+    try std.testing.expectEqual(state[1] ^ state[3], drawn.c1);
+    try std.testing.expectEqual(state[2], drawn.c2);
     try std.testing.expectEqualSlices(u64, &state, &sponge.state);
     try std.testing.expect(sponge.ground == null);
 }
@@ -248,12 +231,12 @@ test "sponge: the grind template agrees with absorb_nonce, with any number of sc
     for (0..2 * rate_scalars + 1) |waiting| {
         var sponge: Sponge = undefined;
         sponge.init(.{ .fiat_shamir_iv = keccak.keccak256("iv"), .public_input = Digest.zero });
-        for (0..waiting) |i| sponge.observe(.{ .c0 = i, .c1 = 99 });
+        for (0..waiting) |i| sponge.observe(.{ .c0 = i, .c1 = 99, .c2 = 17 });
 
         const template = sponge.grind_template();
         for ([_]u64{ 0, 1, 77, std.math.maxInt(u64) }) |nonce| {
             var trial = sponge;
-            const expected = trial.absorb_nonce(.{ .c0 = nonce, .c1 = 0 });
+            const expected = trial.absorb_nonce(.{ .c0 = nonce, .c1 = 0, .c2 = 0 });
             try std.testing.expectEqual(expected, template.proof_of_work(nonce));
         }
     }
@@ -271,7 +254,6 @@ test "sponge: replays the trace of upstream's prover transcript" {
     const bytes = try vectors.read(gpa, "generated/primitives/sponge/trace.bin");
     defer gpa.free(bytes);
 
-    // The seed, then operations: a tag byte and its payload.
     var sponge: Sponge = undefined;
     sponge.init(.{
         .fiat_shamir_iv = .{ .bytes = bytes[0..32].* },
@@ -284,26 +266,27 @@ test "sponge: replays the trace of upstream's prover transcript" {
         const payload = bytes[@intCast(offset + 1)..];
         switch (tag) {
             1 => {
-                sponge.observe(E.from_bytes(payload[0..16]));
-                offset += 1 + 16;
+                sponge.observe(E.from_bytes(payload[0..field.e_bytes]));
+                offset += 1 + field.e_bytes;
             },
             2 => {
-                try std.testing.expect(sponge.sample().equal(E.from_bytes(payload[0..16])));
-                offset += 1 + 16;
+                try std.testing.expect(sponge.sample().equal(
+                    E.from_bytes(payload[0..field.e_bytes]),
+                ));
+                offset += 1 + field.e_bytes;
             },
             3 => {
                 const bits: u32 = payload[0];
                 const nonce = std.mem.readInt(u64, payload[1..9], .little);
-                // The nonce passes, and it is the smallest one that does.
                 var trial = sponge;
-                const proof_of_work_found = trial.absorb_nonce(.{ .c0 = nonce, .c1 = 0 });
+                const proof_of_work_found = trial.absorb_nonce(.{ .c0 = nonce, .c1 = 0, .c2 = 0 });
                 try std.testing.expect(grind_holds(proof_of_work_found, bits));
                 for (0..nonce) |smaller| {
                     trial = sponge;
-                    const proof_of_work = trial.absorb_nonce(.{ .c0 = smaller, .c1 = 0 });
+                    const proof_of_work = trial.absorb_nonce(.{ .c0 = smaller, .c1 = 0, .c2 = 0 });
                     try std.testing.expect(!grind_holds(proof_of_work, bits));
                 }
-                _ = sponge.absorb_nonce(.{ .c0 = nonce, .c1 = 0 });
+                _ = sponge.absorb_nonce(.{ .c0 = nonce, .c1 = 0, .c2 = 0 });
                 offset += 1 + 1 + 8;
             },
             else => return error.UnknownTag,
@@ -312,6 +295,5 @@ test "sponge: replays the trace of upstream's prover transcript" {
     }
     try std.testing.expectEqual(bytes.len, offset);
     try std.testing.expectEqual(6001, counts[0] + counts[1] + counts[2]);
-    // Every kind of operation is exercised.
     for (counts) |count| try std.testing.expect(count > 1000);
 }

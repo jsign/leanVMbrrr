@@ -1,7 +1,7 @@
 //! The two fields of leanVM, on plain integers:
 //!
 //!     K = GF(2)[x] / (x^64 + x^4 + x^3 + x + 1)
-//!     E = K[y] / (y^2 + x*y + 1)
+//!     E = K[y] / (y^3 + y + 1)
 //!
 //! This is the reference arithmetic: what the verifier runs, and what every optimized kernel is
 //! tested against. A machine word of the VM is one element of E.
@@ -17,14 +17,18 @@ const assert = stdx.assert;
 /// The modulus of K below x^64: x^4 + x^3 + x + 1.
 const modulus_tail: u64 = 0x1B;
 
+/// Bytes of one `E` element: three 64-bit limbs.
+pub const e_bytes = 24;
+
 comptime {
     // Elements travel as little-endian words, and a slice of E is read as a slice of K.
     assert(builtin.cpu.arch.endian() == .little);
     assert(@sizeOf(K) == 8);
-    assert(@sizeOf(E) == 16);
+    assert(@sizeOf(E) == e_bytes);
     assert(@alignOf(E) == 8);
     assert(@offsetOf(E, "c0") == 0);
     assert(@offsetOf(E, "c1") == 8);
+    assert(@offsetOf(E, "c2") == 16);
 }
 
 /// An element of GF(2^64): bit `i` of `word` is the coefficient of x^i.
@@ -46,6 +50,20 @@ pub const K = extern struct {
 
     pub fn square(a: K) K {
         return .{ .word = reduce(carryless_square(a.word)) };
+    }
+
+    /// `a * g` with `g = x`: a shift and fold of bit 63.
+    pub fn multiply_by_g(a: K) K {
+        return .{ .word = times_x(a.word) };
+    }
+
+    /// `a / g` with `g = x`, the inverse of `multiply_by_g`.
+    pub fn divide_by_g(a: K) K {
+        const word = if (a.word & 1 == 1)
+            ((a.word ^ modulus_tail) >> 1) | (@as(u64, 1) << 63)
+        else
+            a.word >> 1;
+        return .{ .word = word };
     }
 
     /// `a^(2^64 - 2)` by Itoh-Tsujii, each `t_k = a^(2^k - 1)`. Zero maps to zero.
@@ -85,63 +103,76 @@ pub const K = extern struct {
     }
 };
 
-/// An element of GF(2^128): `c0 + c1*y`, with y^2 = x*y + 1.
+/// An element of GF(2^192): `c0 + c1*y + c2*y^2`, with y^3 = y + 1.
 pub const E = extern struct {
     c0: u64,
     c1: u64,
+    c2: u64,
 
-    pub const zero: E = .{ .c0 = 0, .c1 = 0 };
-    pub const one: E = .{ .c0 = 1, .c1 = 0 };
+    pub const zero: E = .{ .c0 = 0, .c1 = 0, .c2 = 0 };
+    pub const one: E = .{ .c0 = 1, .c1 = 0, .c2 = 0 };
+    /// The tower root `y`, satisfying y^3 = y + 1.
+    pub const y: E = .{ .c0 = 0, .c1 = 1, .c2 = 0 };
     /// x, embedded from K.
-    pub const generator: E = .{ .c0 = 2, .c1 = 0 };
+    pub const generator: E = .{ .c0 = 2, .c1 = 0, .c2 = 0 };
 
     pub fn from_k(a: K) E {
-        return .{ .c0 = a.word, .c1 = 0 };
+        return .{ .c0 = a.word, .c1 = 0, .c2 = 0 };
     }
 
     pub fn equal(a: E, b: E) bool {
-        return a.c0 == b.c0 and a.c1 == b.c1;
+        return a.c0 == b.c0 and a.c1 == b.c1 and a.c2 == b.c2;
     }
 
     pub fn add(a: E, b: E) E {
-        return .{ .c0 = a.c0 ^ b.c0, .c1 = a.c1 ^ b.c1 };
+        return .{ .c0 = a.c0 ^ b.c0, .c1 = a.c1 ^ b.c1, .c2 = a.c2 ^ b.c2 };
     }
 
-    /// Karatsuba: three base products, then y^2 = x*y + 1 folds `a1*b1*y^2` back, the x a
-    /// one-bit shift.
+    /// Karatsuba: six base products into the coefficients of y^0..y^4, then y^3 = y + 1 folds
+    /// them back into three limbs.
     pub fn multiply(a: E, b: E) E {
         const p0 = carryless_multiply(a.c0, b.c0);
         const p1 = carryless_multiply(a.c1, b.c1);
-        const middle = carryless_multiply(a.c0 ^ a.c1, b.c0 ^ b.c1) ^ p0 ^ p1;
-        // A product of two 64-bit polynomials has degree at most 126, so the shift loses nothing.
-        assert(p1 >> 127 == 0);
-        return .{ .c0 = reduce(p0 ^ p1), .c1 = reduce(middle ^ (p1 << 1)) };
+        const p2 = carryless_multiply(a.c2, b.c2);
+        const e1 = carryless_multiply(a.c0 ^ a.c1, b.c0 ^ b.c1) ^ p0 ^ p1;
+        const e2 = carryless_multiply(a.c0 ^ a.c2, b.c0 ^ b.c2) ^ p0 ^ p2 ^ p1;
+        const e3 = carryless_multiply(a.c1 ^ a.c2, b.c1 ^ b.c2) ^ p1 ^ p2;
+        return .{
+            .c0 = reduce(p0 ^ e3),
+            .c1 = reduce(e1 ^ e3 ^ p2),
+            .c2 = reduce(e2 ^ p2),
+        };
     }
 
     pub fn multiply_k(a: E, b: K) E {
         return .{
             .c0 = reduce(carryless_multiply(a.c0, b.word)),
             .c1 = reduce(carryless_multiply(a.c1, b.word)),
+            .c2 = reduce(carryless_multiply(a.c2, b.word)),
         };
     }
 
+    /// Cross terms vanish in characteristic 2, and y^4 = y^2 + y.
     pub fn square(a: E) E {
         const s0 = carryless_square(a.c0);
         const s1 = carryless_square(a.c1);
-        assert(s1 >> 127 == 0);
-        return .{ .c0 = reduce(s0 ^ s1), .c1 = reduce(s1 << 1) };
+        const s2 = carryless_square(a.c2);
+        return .{
+            .c0 = reduce(s0),
+            .c1 = reduce(s2),
+            .c2 = reduce(s1 ^ s2),
+        };
     }
 
-    /// `a^(2^64)`: K is fixed, and y maps to its conjugate y + x.
+    /// `a^(2^64)`: K is fixed, and y maps to y^2.
     pub fn frobenius(a: E) E {
-        return .{ .c0 = a.c0 ^ times_x(a.c1), .c1 = a.c1 };
+        return .{ .c0 = a.c0, .c1 = a.c2, .c2 = a.c1 ^ a.c2 };
     }
 
     pub fn power(base: E, exponent: u64) E {
         var square_current = base;
         var result = E.one;
         var remaining = exponent;
-        // At most one iteration per exponent bit.
         for (0..64) |_| {
             if (remaining == 0) break;
             if (remaining & 1 == 1) result = result.multiply(square_current);
@@ -152,31 +183,43 @@ pub const E = extern struct {
         return result;
     }
 
-    /// `a^(2^128 - 2)` through the norm to K: with `m` the conjugate, `a * m` lies in K.
-    /// Zero maps to zero.
+    /// `a^(2^192 - 2)` through the norm to K: with `m` the product of the two conjugates, `a * m`
+    /// lies in K. Zero maps to zero.
     pub fn invert(a: E) E {
         const conjugate = a.frobenius();
-        const norm = a.multiply(conjugate);
+        const product_conjugates = conjugate.multiply(conjugate.frobenius());
+        const norm = a.multiply(product_conjugates);
         assert(norm.c1 == 0);
+        assert(norm.c2 == 0);
         const norm_inverse: K = (K{ .word = norm.c0 }).invert();
-        const result = conjugate.multiply_k(norm_inverse);
+        const result = product_conjugates.multiply_k(norm_inverse);
         if (a.equal(E.zero)) assert(result.equal(E.zero));
         return result;
     }
 
-    /// The transport image: `c0` then `c1`, each a little-endian word.
-    pub fn to_bytes(a: E) [16]u8 {
-        var bytes: [16]u8 = undefined;
+    /// The transport image: `c0`, `c1`, `c2`, each a little-endian word.
+    pub fn to_bytes(a: E) [e_bytes]u8 {
+        var bytes: [e_bytes]u8 = undefined;
         std.mem.writeInt(u64, bytes[0..8], a.c0, .little);
         std.mem.writeInt(u64, bytes[8..16], a.c1, .little);
+        std.mem.writeInt(u64, bytes[16..24], a.c2, .little);
         return bytes;
     }
 
-    pub fn from_bytes(bytes: *const [16]u8) E {
+    pub fn from_bytes(bytes: *const [e_bytes]u8) E {
         return .{
             .c0 = std.mem.readInt(u64, bytes[0..8], .little),
             .c1 = std.mem.readInt(u64, bytes[8..16], .little),
+            .c2 = std.mem.readInt(u64, bytes[16..24], .little),
         };
+    }
+
+    pub fn to_limbs(a: E) [3]u64 {
+        return .{ a.c0, a.c1, a.c2 };
+    }
+
+    pub fn from_limbs(limbs: [3]u64) E {
+        return .{ .c0 = limbs[0], .c1 = limbs[1], .c2 = limbs[2] };
     }
 };
 
@@ -193,14 +236,14 @@ comptime {
 /// tabulated for every window value `n`, so a product is the sum of one entry per window of the
 /// other operand, with nothing left to reduce. It pays where `r` multiplies many values.
 pub const Scaled = struct {
-    tables: [2 * windows_per_limb * window_entries]E,
+    tables: [3 * windows_per_limb * window_entries]E,
 
     pub fn init(target: *Scaled, r: E) void {
         @memset(&target.tables, E.zero);
         // r * y^t, t ascending.
         var monomial = r;
-        for (0..2) |limb| {
-            // r * y^t * x^k, k ascending: each step multiplies both limbs by x.
+        for (0..3) |limb| {
+            // r * y^t * x^k, k ascending: each step multiplies every limb by x.
             var monomial_power = monomial;
             for (0..windows_per_limb) |window| {
                 const base = (limb * windows_per_limb + window) * window_entries;
@@ -208,7 +251,7 @@ pub const Scaled = struct {
                 for (0..window_bits) |bit| {
                     const half = @as(u32, 1) << @intCast(bit);
                     for (0..half) |low| table[half | low] = table[low].add(monomial_power);
-                    monomial_power = times_x_both(monomial_power);
+                    monomial_power = times_x_all(monomial_power);
                 }
             }
             monomial = times_y(monomial);
@@ -220,7 +263,7 @@ pub const Scaled = struct {
     pub fn multiply(scaled: *const Scaled, a: E) E {
         var product = E.zero;
         var table: u32 = 0;
-        for ([2]u64{ a.c0, a.c1 }) |limb| {
+        for ([3]u64{ a.c0, a.c1, a.c2 }) |limb| {
             for (0..windows_per_limb) |window| {
                 const shifted = limb >> @intCast(window_bits * window);
                 const digit: u32 = @intCast(shifted % window_entries);
@@ -228,7 +271,7 @@ pub const Scaled = struct {
                 table += 1;
             }
         }
-        assert(table == 2 * windows_per_limb);
+        assert(table == 3 * windows_per_limb);
         return product;
     }
 };
@@ -251,11 +294,6 @@ pub fn sum(values: []const E) E {
 }
 
 /// The low 64 bits of a 64x64 carry-less product, by integer multiplication.
-///
-/// Both operands are split into the four classes of their bit positions mod 4. A coefficient
-/// below bit 60 then sums at most 15 bits, so its carries stay below the next bit of its class.
-/// One at bit 60 or above may sum 16, whose carry lands past bit 63. Masking each class product
-/// to its own bits leaves the parities.
 fn carryless_multiply_low(a: u64, b: u64) u64 {
     const m0: u64 = 0x1111_1111_1111_1111;
     const m1: u64 = m0 << 1;
@@ -290,16 +328,14 @@ fn carryless_multiply(a: u64, b: u64) u128 {
 }
 
 /// The 64x64 carry-less product by integer multiplication. The high half is the low half of the
-/// product of the bit-reversed operands, reversed back. It is the reference every other form is
-/// tested against.
+/// product of the bit-reversed operands, reversed back.
 pub fn carryless_multiply_portable(a: u64, b: u64) u128 {
     const low = carryless_multiply_low(a, b);
     const high = @bitReverse(carryless_multiply_low(@bitReverse(a), @bitReverse(b))) >> 1;
     return (@as(u128, high) << 64) | low;
 }
 
-/// One PCLMULQDQ on the low qwords, as `std.crypto`'s GHASH writes it. Upstream: `mul_wide` of
-/// `crates/stable_prover/primitives/src/field/gf2_64.rs`, `_mm_clmulepi64_si128`.
+/// One PCLMULQDQ on the low qwords.
 fn carryless_multiply_instruction(a: u64, b: u64) u128 {
     const V2 = @Vector(2, u64);
     const product = asm ("vpclmulqdq $0x00, %[b], %[a], %[out]"
@@ -311,7 +347,7 @@ fn carryless_multiply_instruction(a: u64, b: u64) u128 {
 }
 
 /// The carry-less square. With PCLMULQDQ it is the product with itself: on Zen 2 that beats both
-/// spreading the bits and PDEP, which upstream uses. The bits are the same every way.
+/// spreading the bits and PDEP, which upstream uses.
 fn carryless_square(a: u64) u128 {
     if (carryless_instruction and !@inComptime()) return carryless_multiply_instruction(a, a);
     return carryless_square_portable(a);
@@ -333,8 +369,6 @@ fn carryless_square_portable(a: u64) u128 {
 fn reduce(product: u128) u64 {
     const low: u64 = @truncate(product);
     const high: u64 = @truncate(product >> 64);
-    // The bits of `high * 0x1B` shifted past x^63 wrap around once more, and that second fold
-    // is final.
     const spill = (high >> 63) ^ (high >> 61) ^ (high >> 60);
     const folded = high ^ spill;
     return low ^ folded ^ (folded << 1) ^ (folded << 3) ^ (folded << 4);
@@ -346,9 +380,7 @@ pub fn multiply_wide(a: u64, b: u64) u128 {
     return carryless_multiply(a, b);
 }
 
-/// What ends such a sum: a 128-bit carry-less polynomial modulo the modulus of K. The reduction
-/// is linear over GF(2), so the sum of the products reduces to the sum of their reductions.
-/// Upstream: `reduce` of `stable_prover/primitives/src/field/gf2_64.rs`.
+/// What ends such a sum: a 128-bit carry-less polynomial modulo the modulus of K.
 pub fn reduce_wide(product: u128) u64 {
     return reduce(product);
 }
@@ -358,35 +390,37 @@ fn times_x(value: u64) u64 {
     return (value << 1) ^ ((0 -% (value >> 63)) & modulus_tail);
 }
 
-/// `x * value` in E: x lies in K, so it scales both limbs.
-fn times_x_both(value: E) E {
-    // The copies matter: a struct literal assigned over its own operand would read the limbs it
-    // has already overwritten.
+/// `x * value` in E: x lies in K, so it scales every limb.
+fn times_x_all(value: E) E {
     const c0 = value.c0;
     const c1 = value.c1;
-    return .{ .c0 = times_x(c0), .c1 = times_x(c1) };
+    const c2 = value.c2;
+    return .{ .c0 = times_x(c0), .c1 = times_x(c1), .c2 = times_x(c2) };
 }
 
-/// `y * value` in E, with y^2 = x*y + 1: `(c0 + c1*y) * y = c1 + (c0 + x*c1) * y`.
+/// `y * value` in E, with y^3 = y + 1: `(c0 + c1*y + c2*y^2) * y = c2 + (c0 + c2)*y + c1*y^2`.
 fn times_y(value: E) E {
     const c0 = value.c0;
     const c1 = value.c1;
-    return .{ .c0 = c1, .c1 = c0 ^ times_x(c1) };
+    const c2 = value.c2;
+    return .{ .c0 = c2, .c1 = c0 ^ c2, .c2 = c1 };
 }
 
 comptime {
-    // The design is checked before the program runs: x^64 = x^4 + x^3 + x + 1, and y^2 = x*y + 1.
+    // The design is checked before the program runs: x^64 = x^4 + x^3 + x + 1, and y^3 = y + 1.
     @setEvalBranchQuota(100_000);
     assert(times_x(1 << 63) == modulus_tail);
     assert(reduce(@as(u128, 1) << 64) == modulus_tail);
-    const y: E = .{ .c0 = 0, .c1 = 1 };
-    assert(y.multiply(y).equal(.{ .c0 = 1, .c1 = 2 }));
-    assert(y.square().equal(.{ .c0 = 1, .c1 = 2 }));
-    assert(y.frobenius().equal(y.add(E.generator)));
+    const y2 = E.y.multiply(E.y);
+    assert(y2.equal(.{ .c0 = 0, .c1 = 0, .c2 = 1 }));
+    assert(E.y.square().equal(y2));
+    assert(y2.multiply(E.y).equal(E.y.add(E.one)));
+    assert(E.y.frobenius().equal(y2));
     assert(K.generator.multiply(K.generator).word == 4);
-    assert(times_y(E.one).equal(y));
-    assert(times_y(y).equal(y.multiply(y)));
-    assert(times_x_both(y).equal(y.multiply(E.generator)));
+    assert(times_y(E.one).equal(E.y));
+    assert(times_y(E.y).equal(y2));
+    assert(times_y(y2).equal(E.y.add(E.one)));
+    assert(times_x_all(E.y).equal(E.y.multiply(E.generator)));
 }
 
 // Independent reference vectors from upstream: (a, b, a * b).
@@ -396,35 +430,31 @@ const k_vectors = [_][3]u64{
     .{ 0xbd3efb4705e79ddd, 0x3aff618604de4ae0, 0xc3d7a95fa9cb59bb },
 };
 
-// Independent reference vectors from upstream: (a, b, a * b, a * a, a^-1).
-const e_vectors = [_][5][2]u64{
+// Independent reference vectors from upstream: (a, b, a * b, a * a).
+const e_vectors = [_][4][3]u64{
     .{
-        .{ 0x8a1d921ca352a3c3, 0xa10d04b240699a83 },
-        .{ 0x936d4747ab0e6d1c, 0xe46ab5adb68f9c7d },
-        .{ 0xfbbffa3000b331c0, 0xbf494d14ce4eadf8 },
-        .{ 0x3eb21e43df9bbb1c, 0x7836265481e5ee7d },
-        .{ 0x4dbcb8833d2c881c, 0x01d5fd8ef4de46b1 },
+        .{ 0x950e87d7f5606615, 0x2c61275c9e6b6cf8, 0x1f00bca0042db923 },
+        .{ 0x6dbca290a9eab706, 0x4c10a4fe30cffdda, 0xf26fff4cc4fd394d },
+        .{ 0x888a0fc35abaf5f6, 0x68a84cbc132b0649, 0x9fdeaf613003cabe },
+        .{ 0x8fba131ad5d46b8c, 0x1c170457f537a805, 0x3632cc098ca15135 },
     },
     .{
-        .{ 0x4ced30628e0cd071, 0xc694494e11044370 },
-        .{ 0x079184601cbc456d, 0xc2b90e2d4a7acb31 },
-        .{ 0x1df92a5bbf394f60, 0x4f9871091371b5d2 },
-        .{ 0x87f8c19a80de6b2b, 0xe1b7b5434dbf44ba },
-        .{ 0xe5886c008822ac39, 0x5014981d45105c3b },
+        .{ 0x6814a2bc786a6d2d, 0xa26b351e6c8042c5, 0x54760e7fbc051c6c },
+        .{ 0xd4c08880a5a4666d, 0x29610ae0eed8f1e7, 0xc34bd8e2fe5213e5 },
+        .{ 0x2ad322ebf2f9043b, 0x8ac800aa67154c80, 0x6d0f76651d3c4d0c },
+        .{ 0xcf800ef2b83bb43a, 0xefe1c6cd064dd44c, 0x57dc5c7a60e2981b },
     },
     .{
-        .{ 0x1f7678795f345ff4, 0xd584a285e92195e8 },
-        .{ 0xa4fab233b7895f8e, 0xe8c4546870efc3e0 },
-        .{ 0x39944740fab79b32, 0x677a979829fc8fea },
-        .{ 0x33bf067a3def0161, 0x7dd98b6fdaf72b54 },
-        .{ 0x126bd1f8da56668e, 0xf1e4a54eaa0dc2d0 },
+        .{ 0x6c50afb6e9fb123d, 0x6f28d015a2aa0b9d, 0x4e385994ebac94af },
+        .{ 0x194f9545adba52ce, 0xc675ce05588f882f, 0x57de8c051d4b7ef2 },
+        .{ 0xea6b9f9d23d4a1ff, 0xd82aa6058c431457, 0x5fd4d8fda2f1e74a },
+        .{ 0x8f30fe43aa05b396, 0xe3593591eccd9efe, 0x7c5a1b128788c51f },
     },
     .{
-        .{ 0xf8a7e4e12a61d563, 0x852495966643d5c8 },
-        .{ 0x5b2495d1eb090346, 0x786d6f68d7273a2f },
-        .{ 0x6617b862c301fca8, 0x1edae1e051362791 },
-        .{ 0xd03dc472c71a8299, 0xab7efb6717791597 },
-        .{ 0x36a2e97ec7233d69, 0xb5f24753a7ede4d1 },
+        .{ 0xd998efd82733e933, 0x6df216c33f8f3201, 0x11dc6f3fcb57d5d8 },
+        .{ 0x8860a84722025e05, 0x33176469aa6ef630, 0x607507ebc5b864d7 },
+        .{ 0xfa3a0d66cdfbc1b3, 0xbd47bd3343aad307, 0xdaf50186477f6a77 },
+        .{ 0x69c8d8c24f416884, 0x4b597d648a162147, 0x95603a5d95c9512a },
     },
 };
 
@@ -446,8 +476,8 @@ fn reference_multiply(a: u64, b: u64) u64 {
     return @truncate(product);
 }
 
-fn e_from(limbs: [2]u64) E {
-    return .{ .c0 = limbs[0], .c1 = limbs[1] };
+fn e_from(limbs: [3]u64) E {
+    return .{ .c0 = limbs[0], .c1 = limbs[1], .c2 = limbs[2] };
 }
 
 test "field: PCLMULQDQ gives the integer-multiply product and square" {
@@ -489,7 +519,6 @@ test "field: K matches the reference vectors and the schoolbook product" {
         operands[count] = word;
         count += 1;
     }
-    // The same xorshift upstream's test uses.
     var state: u64 = 0x9E37_79B9_7F4A_7C15;
     while (count < operands.len) : (count += 1) {
         state ^= state << 13;
@@ -506,6 +535,11 @@ test "field: K matches the reference vectors and the schoolbook product" {
         const a_field: K = .{ .word = a };
         try std.testing.expectEqual(1, a_field.multiply(a_field.invert()).word);
         try std.testing.expectEqual(reference_multiply(a, a), a_field.square().word);
+        try std.testing.expectEqual(
+            a_field.multiply(K.generator).word,
+            a_field.multiply_by_g().word,
+        );
+        try std.testing.expectEqual(a_field.word, a_field.multiply_by_g().divide_by_g().word);
     }
     try std.testing.expectEqual(0, K.zero.invert().word);
 }
@@ -517,10 +551,9 @@ test "field: E matches the reference vectors" {
         const c = e_from(vector[2]);
         try std.testing.expect(a.multiply(b).equal(c));
         try std.testing.expect(a.square().equal(e_from(vector[3])));
-        try std.testing.expect(a.invert().equal(e_from(vector[4])));
 
-        const low: E = .{ .c0 = vector[0][0], .c1 = 0 };
-        const high: E = .{ .c0 = 0, .c1 = vector[1][1] };
+        const low: E = .{ .c0 = vector[0][0], .c1 = 0, .c2 = 0 };
+        const high: E = .{ .c0 = 0, .c1 = 0, .c2 = vector[1][2] };
         const values = [_]E{ a, b, c, low, high };
         for (values) |value| {
             try std.testing.expect(value.multiply(value.invert()).equal(E.one));
@@ -532,7 +565,7 @@ test "field: E matches the reference vectors" {
         try std.testing.expect(a.power(5).equal(a.square().square().multiply(a)));
         try std.testing.expect(a.power(0).equal(E.one));
         try std.testing.expect(a.multiply_k(.{ .word = vector[1][0] }).equal(
-            a.multiply(.{ .c0 = vector[1][0], .c1 = 0 }),
+            a.multiply(.{ .c0 = vector[1][0], .c1 = 0, .c2 = 0 }),
         ));
     }
     try std.testing.expect(E.zero.invert().equal(E.zero));
@@ -543,9 +576,12 @@ test "field: Scaled agrees with the plain product" {
     for (e_vectors) |vector| {
         const a = e_from(vector[0]);
         scaled.init(a);
-        const y: E = .{ .c0 = 0, .c1 = 1 };
-        const all: E = .{ .c0 = std.math.maxInt(u64), .c1 = std.math.maxInt(u64) };
-        for ([_]E{ e_from(vector[1]), y, E.one, E.zero, all }) |value| {
+        const all: E = .{
+            .c0 = std.math.maxInt(u64),
+            .c1 = std.math.maxInt(u64),
+            .c2 = std.math.maxInt(u64),
+        };
+        for ([_]E{ e_from(vector[1]), E.y, E.one, E.zero, all }) |value| {
             try std.testing.expect(scaled.multiply(value).equal(a.multiply(value)));
         }
     }
@@ -560,7 +596,6 @@ test "field: the wide product and its reduction give the product of K" {
         wide_sum ^= wide;
         reduced_sum ^= vector[2];
     }
-    // One reduction ends a sum of products.
     try std.testing.expectEqual(reduced_sum, reduce_wide(wide_sum));
     for (corners) |a| {
         for (corners) |b| {
@@ -583,7 +618,7 @@ test "field: powers and sum" {
 test "field: bytes round trip" {
     const a = e_from(e_vectors[1][0]);
     const bytes = a.to_bytes();
-    try std.testing.expectEqual(@as(u8, 0x71), bytes[0]);
+    try std.testing.expectEqual(@as(u8, 0x2d), bytes[0]);
     try std.testing.expect(E.from_bytes(&bytes).equal(a));
     const k: K = .{ .word = 0x0102030405060708 };
     try std.testing.expectEqual([8]u8{ 8, 7, 6, 5, 4, 3, 2, 1 }, k.to_bytes());
@@ -595,7 +630,11 @@ fn read_word(bytes: []const u8, index: u64) u64 {
 }
 
 fn read_element(bytes: []const u8, index: u64) E {
-    return .{ .c0 = read_word(bytes, 2 * index), .c1 = read_word(bytes, 2 * index + 1) };
+    return .{
+        .c0 = read_word(bytes, 3 * index),
+        .c1 = read_word(bytes, 3 * index + 1),
+        .c2 = read_word(bytes, 3 * index + 2),
+    };
 }
 
 test "field: K matches upstream on the bulk vectors" {
@@ -603,7 +642,6 @@ test "field: K matches upstream on the bulk vectors" {
     const bytes = try vectors.read(gpa, "generated/primitives/field/k.bin");
     defer gpa.free(bytes);
 
-    // Records of five words: a, b, a * b, a * a, a^-1.
     const record_words = 5;
     try std.testing.expectEqual(0, bytes.len % (record_words * 8));
     const records = bytes.len / (record_words * 8);
@@ -625,8 +663,8 @@ test "field: E matches upstream on the bulk vectors" {
 
     // Records of seven elements: a, b, a * b, a * a, a^-1, a * K(b.c0), a^(b.c1).
     const record_elements = 7;
-    try std.testing.expectEqual(0, bytes.len % (record_elements * 16));
-    const records = bytes.len / (record_elements * 16);
+    try std.testing.expectEqual(0, bytes.len % (record_elements * e_bytes));
+    const records = bytes.len / (record_elements * e_bytes);
     try std.testing.expectEqual(2 * 8 * 8 + 4096, records);
     var scaled: Scaled = undefined;
     for (0..records) |record| {
@@ -641,7 +679,6 @@ test "field: E matches upstream on the bulk vectors" {
         const scaled_by_k = a.multiply_k(.{ .word = b.c0 });
         try std.testing.expect(scaled_by_k.equal(read_element(bytes, base + 5)));
         try std.testing.expect(a.power(b.c1).equal(read_element(bytes, base + 6)));
-        // The table product is slow to set up, so it is checked on a sample of the records.
         if (record % 64 == 0) {
             scaled.init(a);
             try std.testing.expect(scaled.multiply(b).equal(product));

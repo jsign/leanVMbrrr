@@ -8,7 +8,7 @@
 //! each payload once, and the bits of a digit's value then pick which buckets make each row. The
 //! rows, transposed, are a field element per payload bit, which the block's weight multiplies.
 //!
-//! Upstream: `crates/experimental_prover/keccak_gkr/src/prover.rs` (`Part`, `Groups`,
+//! Upstream: `crates/prover/keccak_gkr/src/prover.rs` (`Part`, `Groups`,
 //! `Layer::pack_products_buckets`).
 
 const std = @import("std");
@@ -36,7 +36,7 @@ pub const part_words = payload_bits / 64;
 const part_vectors = part_words / 4;
 /// Digits a weight splits into, and the values of one. Upstream: `DIGIT_BITS`, `DIGITS`.
 pub const digit_bits = 8;
-pub const digits = 128 / digit_bits;
+pub const digits = 192 / digit_bits;
 pub const digit_values = 1 << digit_bits;
 
 comptime {
@@ -44,14 +44,15 @@ comptime {
     assert(part_words % 4 == 0);
     assert(packs % 4 == 0);
     assert(digit_bits == 8);
+    assert(digits == 24);
 }
 
 /// A block position's products, pack `q` at bits `48 q ..`. Upstream: `Part`.
 pub const Part = [part_vectors]V4;
 const part_zero: Part = @splat(@splat(0));
 
-/// An unreduced sum of products of E: the coefficients of `y^0` and `y^1`, 128 bits each.
-pub const Wide = [2]V2;
+/// An unreduced sum of products of E: the coefficients of `y^0`, `y^1` and `y^2`, 128 bits each.
+pub const Wide = [3]V2;
 pub const wide_zero: Wide = @splat(@splat(0));
 
 /// The positions grouped by each digit of their weight: those whose digit `d` is `v` are
@@ -61,9 +62,9 @@ pub const Groups = struct {
     starts: [digits][digit_values + 1]u16,
 };
 
-/// Digit `d` of a weight: byte `d` of its 128 bits, `c0` first. Upstream: `digit`.
+/// Digit `d` of a weight: byte `d` of its 192 bits, `c0` first. Upstream: `digit`.
 pub fn digit(weight: E, d: u32) u8 {
-    const word = if (d < 8) weight.c0 else weight.c1;
+    const word = if (d < 8) weight.c0 else if (d < 16) weight.c1 else weight.c2;
     return @truncate(word >> @intCast(8 * (d % 8)));
 }
 
@@ -114,10 +115,8 @@ pub fn block_payloads(block: *const [block_len]u64, payloads: *[bits]Part) void 
 }
 
 /// `sum over positions of weight[j] (x) payloads[j]` into `rows`: row `8 d + i` sums the payloads
-/// whose weight has that bit set. Each bucket is summed in registers, so the payloads are only
-/// read, then added into the sums of its value's low nibble and of its high one, which make the
-/// rows of the digit's low bits and of its high bits. Upstream: `Groups::add_rows`.
-pub fn add_rows(groups: *const Groups, payloads: *const [bits]Part, rows: *[128]Part) void {
+/// whose weight has that bit set. Upstream: `Groups::add_rows`.
+pub fn add_rows(groups: *const Groups, payloads: *const [bits]Part, rows: *[192]Part) void {
     @setRuntimeSafety(false);
     for (0..digits) |d| {
         const order = &groups.order[d];
@@ -156,28 +155,24 @@ inline fn nibble_rows(sums: *[16]Part, rows: *[4]Part) void {
 
 /// The rows, transposed: bit `r` of the field element of payload bit `64 m + t` is bit `t` of word
 /// `m` of row `r`. Each times `weight`, added to `sums`.
-pub fn add_weighted(rows: *const [128]Part, weight: E, sums: *[payload_bits]Wide) void {
+pub fn add_weighted(rows: *const [192]Part, weight: E, sums: *[payload_bits]Wide) void {
     @setRuntimeSafety(false);
-    const rows_words: *const [128][part_words]u64 = @ptrCast(rows);
-    const weight_pair: V2 = .{ weight.c0, weight.c1 };
+    const rows_words: *const [192][part_words]u64 = @ptrCast(rows);
     for (0..part_words) |m| {
-        var columns: [2][64]u64 = undefined;
-        inline for (0..2) |k| {
+        var columns: [3][64]u64 = undefined;
+        inline for (0..3) |k| {
             for (&columns[k], 0..) |*word, b| word.* = rows_words[64 * k + b][m];
             bits_kernels.transpose64(&columns[k]);
         }
-        for (sums[64 * m ..][0..64], columns[0], columns[1]) |*sum, low, high| {
-            const product = field.product_e_unreduced(.{ low, high }, weight_pair);
-            sum.* = .{ sum[0] ^ product[0], sum[1] ^ product[1] };
+        for (sums[64 * m ..][0..64], columns[0], columns[1], columns[2]) |*sum, c0, c1, c2| {
+            const elem: E = .{ .c0 = c0, .c1 = c1, .c2 = c2 };
+            const product = field.product_e_unreduced(elem, weight);
+            sum.* = .{ sum[0] ^ product[0], sum[1] ^ product[1], sum[2] ^ product[2] };
         }
     }
 }
 
-/// The sums of the padding block, every instance of which is the all-zero input: at each
-/// position every pack's bits are all zero or all one, so its embedding is zero or `ones`, and a
-/// position's products are one of eight, by the bits of the position and the two after it in its
-/// row. The positions' weights are summed by those three bits, and every pack's sums are the same.
-/// What `block_payloads`, `add_rows` and `add_weighted` give on such a block.
+/// The sums of the padding block, every instance of which is the all-zero input.
 pub fn add_padding(
     block: *const [block_len]u64,
     weights: *const [bits]E,
@@ -185,13 +180,12 @@ pub fn add_padding(
     sums: *[payload_bits]Wide,
 ) void {
     @setRuntimeSafety(false);
-    var by_pattern: [8]u128 = @splat(0);
+    var by_pattern: [8]E = @splat(E.zero);
     for (0..5) |r| {
         for (0..64) |z| {
             var u: [5]u32 = undefined;
             for (&u, 0..) |*bit, x| {
                 const words = block[(64 * (x + 5 * r) + z) * block_words ..][0..block_words];
-                // A position of the padding block is all zeros or all ones.
                 assert(words[0] == 0 or words[0] == std.math.maxInt(u64));
                 for (words[1..]) |word| assert(word == words[0]);
                 bit.* = @intCast(words[0] & 1);
@@ -199,11 +193,11 @@ pub fn add_padding(
             for (0..5) |x| {
                 const pattern = u[x] | u[(x + 1) % 5] << 1 | u[(x + 2) % 5] << 2;
                 const w = weights[64 * (x + 5 * r) + z];
-                by_pattern[pattern] ^= @as(u128, w.c1) << 64 | w.c0;
+                by_pattern[pattern] = by_pattern[pattern].add(w);
             }
         }
     }
-    var totals: [48]u128 = @splat(0);
+    var totals: [48]E = @splat(E.zero);
     for (by_pattern, 0..) |sum, pattern| {
         const embedding = [3]u64{
             if (pattern & 1 == 1) bits_kernels.ones else 0,
@@ -214,16 +208,14 @@ pub fn add_padding(
         const linear = multiply(bits_kernels.ones, embedding[0] ^ embedding[2]);
         const product: u64 = @truncate(linear ^ multiply(embedding[1], embedding[2]));
         for (&totals, 0..) |*total, c| {
-            if ((product >> @intCast(c)) & 1 == 1) total.* ^= sum;
+            if ((product >> @intCast(c)) & 1 == 1) total.* = total.add(sum);
         }
     }
-    const weight_pair: V2 = .{ weight.c0, weight.c1 };
     for (totals, 0..) |total, c| {
-        const value: V2 = @bitCast(total);
-        const product = field.product_e_unreduced(value, weight_pair);
+        const product = field.product_e_unreduced(total, weight);
         for (0..packs) |q| {
             const sum = &sums[48 * q + c];
-            sum.* = .{ sum[0] ^ product[0], sum[1] ^ product[1] };
+            sum.* = .{ sum[0] ^ product[0], sum[1] ^ product[1], sum[2] ^ product[2] };
         }
     }
 }
@@ -249,10 +241,9 @@ pub fn block_sums_portable(
                 for (p, 0..) |product, q| {
                     for (0..48) |c| {
                         if ((product >> @intCast(c)) & 1 == 0) continue;
-                        const one: V2 = .{ 1, 0 };
-                        const wide = field.product_e_unreduced(.{ scaled.c0, scaled.c1 }, one);
+                        const wide = field.product_e_unreduced(scaled, E.one);
                         const sum = &sums[48 * q + c];
-                        sum.* = .{ sum[0] ^ wide[0], sum[1] ^ wide[1] };
+                        sum.* = .{ sum[0] ^ wide[0], sum[1] ^ wide[1], sum[2] ^ wide[2] };
                     }
                 }
             }
@@ -266,7 +257,7 @@ pub fn groups_init(target: *Groups, weights: *const [bits]E) void {
     @setRuntimeSafety(false);
     for (&target.starts) |*starts| @memset(starts, 0);
     for (weights) |weight| {
-        const bytes: [digits]u8 = @bitCast([2]u64{ weight.c0, weight.c1 });
+        const bytes: [digits]u8 = @bitCast([3]u64{ weight.c0, weight.c1, weight.c2 });
         inline for (&target.starts, bytes) |*starts, v| starts[@as(u32, v) + 1] += 1;
     }
     var next: [digits][digit_values]u16 = undefined;
@@ -275,7 +266,7 @@ pub fn groups_init(target: *Groups, weights: *const [bits]E) void {
         cursor.* = starts[0..digit_values].*;
     }
     for (weights, 0..) |weight, p| {
-        const bytes: [digits]u8 = @bitCast([2]u64{ weight.c0, weight.c1 });
+        const bytes: [digits]u8 = @bitCast([3]u64{ weight.c0, weight.c1, weight.c2 });
         inline for (&target.order, &next, bytes) |*order, *cursor, v| {
             order[cursor[v]] = @intCast(p);
             cursor[v] += 1;
@@ -294,23 +285,23 @@ test "kernels: keccak gkr padding block's sums match the buckets'" {
     }
     const weights = try gpa.create([bits]E);
     defer gpa.destroy(weights);
-    for (weights) |*weight| weight.* = .{ .c0 = random.next(), .c1 = random.next() };
+    for (weights) |*w| w.* = .{ .c0 = random.next(), .c1 = random.next(), .c2 = random.next() };
     const groups = try gpa.create(Groups);
     defer gpa.destroy(groups);
     groups_init(groups, weights);
     const payloads = try gpa.create([bits]Part);
     defer gpa.destroy(payloads);
-    var rows: [128]Part = undefined;
+    var rows: [192]Part = undefined;
     const sums = try gpa.alloc(Wide, 2 * payload_bits);
     defer gpa.free(sums);
     @memset(sums, wide_zero);
-    const weight: E = .{ .c0 = random.next(), .c1 = random.next() };
+    const weight: E = .{ .c0 = random.next(), .c1 = random.next(), .c2 = random.next() };
     block_payloads(block, payloads);
     add_rows(groups, payloads, &rows);
     add_weighted(&rows, weight, sums[0..payload_bits]);
     add_padding(block, weights, weight, sums[payload_bits..][0..payload_bits]);
     for (sums[0..payload_bits], sums[payload_bits..]) |fast, slow| {
-        try std.testing.expectEqual(field.reduce_e(slow), field.reduce_e(fast));
+        try std.testing.expect(field.reduce_e(slow).equal(field.reduce_e(fast)));
     }
 }
 
@@ -322,28 +313,33 @@ test "kernels: keccak gkr product sums by buckets match bit by bit" {
     random.fill(block);
     const weights = try gpa.create([bits]E);
     defer gpa.destroy(weights);
-    for (weights) |*weight| weight.* = .{ .c0 = random.next(), .c1 = random.next() };
-    weights[0] = .{ .c0 = std.math.maxInt(u64), .c1 = std.math.maxInt(u64) };
+    for (weights) |*w| w.* = .{ .c0 = random.next(), .c1 = random.next(), .c2 = random.next() };
+    weights[0] = .{
+        .c0 = std.math.maxInt(u64),
+        .c1 = std.math.maxInt(u64),
+        .c2 = std.math.maxInt(u64),
+    };
     weights[1] = E.zero;
-    weights[2] = .{ .c0 = 0x0F0F_0F0F_0F0F_0F0F, .c1 = 0xF0F0_F0F0_F0F0_F0F0 };
+    weights[2] = .{
+        .c0 = 0x0F0F_0F0F_0F0F_0F0F,
+        .c1 = 0xF0F0_F0F0_F0F0_F0F0,
+        .c2 = 0x00FF_00FF_00FF_00FF,
+    };
     const groups = try gpa.create(Groups);
     defer gpa.destroy(groups);
     groups_init(groups, weights);
     const payloads = try gpa.create([bits]Part);
     defer gpa.destroy(payloads);
-    var rows: [128]Part = undefined;
+    var rows: [192]Part = undefined;
     const sums = try gpa.alloc(Wide, 2 * payload_bits);
     defer gpa.free(sums);
     @memset(sums, wide_zero);
-    const weight: E = .{ .c0 = random.next(), .c1 = random.next() };
+    const weight: E = .{ .c0 = random.next(), .c1 = random.next(), .c2 = random.next() };
     block_payloads(block, payloads);
     add_rows(groups, payloads, &rows);
     add_weighted(&rows, weight, sums[0..payload_bits]);
     block_sums_portable(block, weights, weight, sums[payload_bits..][0..payload_bits]);
     for (sums[0..payload_bits], sums[payload_bits..]) |fast, slow| {
-        const a = field.reduce_e(fast);
-        const b = field.reduce_e(slow);
-        try std.testing.expectEqual(b[0], a[0]);
-        try std.testing.expectEqual(b[1], a[1]);
+        try std.testing.expect(field.reduce_e(slow).equal(field.reduce_e(fast)));
     }
 }

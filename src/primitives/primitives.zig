@@ -3,7 +3,7 @@
 //! fold (`bit_fold`), multilinear helpers (`multilinear`), and small integer and slice
 //! utilities.
 //!
-//! Upstream: `crates/stable_prover/primitives/src/lib.rs`. Its `transcript` is
+//! Upstream: `crates/prover/primitives/src/lib.rs`. Its `transcript` is
 //! `src/prover/transcript.zig`, and its `test_rng` has no port: a test reads upstream's inputs
 //! from its vector.
 
@@ -90,8 +90,8 @@ test "primitives: the integer and slice utilities match upstream" {
     }
 
     const elements = reader.elements(4);
-    const words = reader.elements_k(8);
-    const bytes = reader.bytes(64);
+    const words = reader.elements_k(12);
+    const bytes = reader.bytes(96);
     try std.testing.expectEqualSlices(u64, @ptrCast(words), @ptrCast(cast_slice(K, elements)));
     try std.testing.expectEqualSlices(u8, bytes, cast_slice(u8, elements));
     try std.testing.expectEqualSlices(u8, bytes, cast_slice(u8, cast_slice(K, elements)));
@@ -109,14 +109,17 @@ test "primitives: log2 of sizes" {
 }
 
 test "primitives: cast_slice reads the same bytes as another type" {
-    const elements = [_]E{ .{ .c0 = 1, .c1 = 2 }, .{ .c0 = 3, .c1 = 4 } };
+    const elements = [_]E{
+        .{ .c0 = 1, .c1 = 2, .c2 = 3 },
+        .{ .c0 = 4, .c1 = 5, .c2 = 6 },
+    };
     const words = cast_slice(K, &elements);
-    try std.testing.expectEqual(4, words.len);
-    try std.testing.expectEqual(3, words[2].word);
+    try std.testing.expectEqual(6, words.len);
+    try std.testing.expectEqual(4, words[3].word);
     const bytes = cast_slice(u8, words);
-    try std.testing.expectEqual(32, bytes.len);
-    try std.testing.expectEqual(4, bytes[24]);
-    try std.testing.expectEqual(2, cast_slice(E, bytes[0..32]).len);
+    try std.testing.expectEqual(48, bytes.len);
+    try std.testing.expectEqual(6, bytes[40]);
+    try std.testing.expectEqual(2, cast_slice(E, bytes[0..48]).len);
 
     const columns = [_][8]u64{ @splat(0x0807_0605_0403_0201), @splat(0) };
     const column_bytes = cast_slice([64]u8, &columns);
@@ -134,4 +137,9 @@ test {
     _ = @import("lanes/portable.zig");
     _ = @import("lanes/avx2.zig");
     _ = @import("testing.zig");
+    _ = @import("../kernels/prover_field.zig");
+    _ = @import("../kernels/prover_dot.zig");
+    _ = @import("../kernels/prover_stream.zig");
+    _ = @import("../kernels/pcs_field.zig");
+    _ = @import("../kernels/pcs_fold.zig");
 }

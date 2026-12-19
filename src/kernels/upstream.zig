@@ -7,8 +7,8 @@
 //!
 //!     cd oracle && cargo run --release --bin bench_kernels -- check
 //!
-//! Upstream: `F64` and `F128` products, `F128Unreduced`, `F64::square`, `keccak256::keccak_f` and
-//! `keccak_f_many`, and the butterflies of `crates/experimental_prover/pcs/src/ntt/kernels.rs`.
+//! Upstream: `F64` and `F192` products, `F192Unreduced`, `F64::square`, `keccak256::keccak_f` and
+//! `keccak_f_many`, and the butterflies of `crates/prover/pcs/src/ntt/kernels.rs`.
 
 const std = @import("std");
 const stdx = @import("../stdx.zig");
@@ -28,7 +28,7 @@ const field_elements = 1003;
 const keccak_states = 7;
 
 fn elements_of(words: []u64) []E {
-    assert(words.len % 2 == 0);
+    assert(words.len % 3 == 0);
     return @ptrCast(words);
 }
 
@@ -43,20 +43,20 @@ test "kernels: field products give upstream's checksums" {
     try std.testing.expectEqual(0xf744f6ee1d01f1fe, checksum(&products));
 
     random = SplitMix64.init(seed);
-    var a_words: [2 * field_elements]u64 = undefined;
-    var b_words: [2 * field_elements]u64 = undefined;
-    var product_words: [2 * field_elements]u64 = undefined;
+    var a_words: [3 * field_elements]u64 = undefined;
+    var b_words: [3 * field_elements]u64 = undefined;
+    var product_words: [3 * field_elements]u64 = undefined;
     random.fill(&a_words);
     random.fill(&b_words);
     field.multiply_e(elements_of(&product_words), elements_of(&a_words), elements_of(&b_words));
-    try std.testing.expectEqual(0xd33ffdc6dc559163, checksum(&product_words));
-    // Upstream's `mul4` gives the same products: its checksum is that of `F128` products.
+    try std.testing.expectEqual(0xfe165a09a92c2b69, checksum(&product_words));
+    // Upstream's `mul4` gives the same products: its checksum is that of `F192` products.
     @memset(&product_words, 0);
     field.multiply_e_4(elements_of(&product_words), elements_of(&a_words), elements_of(&b_words));
-    try std.testing.expectEqual(0xd33ffdc6dc559163, checksum(&product_words));
+    try std.testing.expectEqual(0xfe165a09a92c2b69, checksum(&product_words));
 
     const sum = field.inner_product_e(elements_of(&a_words), elements_of(&b_words));
-    try std.testing.expectEqual(0x692dd03489aee9e8, checksum(&.{ sum.c0, sum.c1 }));
+    try std.testing.expectEqual(0xff78dbec333b2927, checksum(&.{ sum.c0, sum.c1, sum.c2 }));
 }
 
 test "kernels: squares give upstream's checksums" {

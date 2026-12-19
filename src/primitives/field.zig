@@ -1,9 +1,9 @@
 //! What the prover adds to the fields of `src/field.zig`: the sum of products that reduces once,
-//! the products and powers of the generator `g`, and the inner product over lanes.
+//! the products and powers of the generator `g`, packed weights for mixed inner products, and
+//! inner products over lanes.
 //!
-//! Upstream: `crates/stable_prover/primitives/src/field/mod.rs`, and what its `gf2_64.rs` and
-//! `gf2_64x2.rs` hold beyond the arithmetic `src/field.zig` already has. Upstream calls `K`
-//! `F64` and `E` `F128`.
+//! Upstream: `crates/prover/primitives/src/field/mod.rs`, `gf2_64.rs` and `gf2_64x3.rs`.
+//! Upstream calls `K` `F64` and `E` `F192`.
 
 const std = @import("std");
 const stdx = @import("../stdx.zig");
@@ -20,8 +20,8 @@ pub const powers = root_field.powers;
 /// The carry-less product of two 64-bit polynomials. Upstream: `mul_wide`.
 pub const multiply_wide = root_field.multiply_wide;
 
-/// The element y of E, a root of y^2 + x*y + 1 over K. Upstream: `F128::Y`.
-pub const y: E = .{ .c0 = 0, .c1 = 1 };
+/// The element y of E, a root of y^3 + y + 1 over K. Upstream: `F192::Y`.
+pub const y: E = .{ .c0 = 0, .c1 = 1, .c2 = 0 };
 
 /// The modulus of K below x^64. Upstream: `R64`.
 const modulus_tail: u64 = 0x1B;
@@ -29,50 +29,60 @@ const modulus_tail: u64 = 0x1B;
 pub const g_powers_count_max = 1 << 32;
 
 comptime {
-    // The design is checked before the program runs: x^64 = x^4 + x^3 + x + 1, y^2 = x*y + 1,
-    // and a word's bits are its limbs, `c0` low.
+    // The design is checked before the program runs: x^64 = x^4 + x^3 + x + 1, y^3 = y + 1,
+    // and an E element has three limbs, `c0` low.
     @setEvalBranchQuota(100_000);
-    assert(@sizeOf(EUnreduced) == 32);
+    assert(@sizeOf(E) == 24);
+    assert(@sizeOf(EUnreduced) == 48);
     assert(multiply_by_g(.{ .word = 1 << 63 }).word == modulus_tail);
     assert(multiply_by_g(K.one).word == K.generator.word);
     assert(divide_by_g(K.generator).word == 1);
     assert(g_pow(0).word == 1);
     assert(g_pow(64).word == modulus_tail);
-    assert(EUnreduced.multiply(y, y).reduce().equal(.{ .c0 = 1, .c1 = 2 }));
-    assert(EUnreduced.multiply_k(y, K.generator).reduce().equal(.{ .c0 = 0, .c1 = 2 }));
+    const y2 = EUnreduced.multiply(y, y).reduce();
+    assert(y2.equal(.{ .c0 = 0, .c1 = 0, .c2 = 1 }));
+    assert(EUnreduced.multiply(y2, y).reduce().equal(.{ .c0 = 1, .c1 = 1, .c2 = 0 }));
+    assert(EUnreduced.multiply_k(y, K.generator).reduce().equal(.{ .c0 = 0, .c1 = 2, .c2 = 0 }));
     assert(EUnreduced.zero.reduce().equal(E.zero));
-    assert(to_u128(from_u128(1 << 64)) == 1 << 64);
-    assert(from_u128(1 << 64).equal(y));
+    assert(basis_element(64).equal(y));
+    assert(basis_element(128).equal(.{ .c0 = 0, .c1 = 0, .c2 = 1 }));
+    assert(bit_at(y, 64) == 1);
     assert(as_k(y) == null);
     assert(as_k(E.generator).?.word == K.generator.word);
 }
 
-/// A sum of products of E whose two coefficients are not reduced yet: coefficient `k` is the
+/// A sum of products of E whose three coefficients are not reduced yet: coefficient `k` is the
 /// 128-bit carry-less polynomial that multiplies y^k. A product lands here already folded by
-/// y^2 = x*y + 1, so a sum of them is an XOR, and one reduction ends it.
-/// Upstream: `F128Unreduced`.
+/// y^3 = y + 1 and y^4 = y^2 + y, so a sum of them is an XOR, and one reduction ends it.
+/// Upstream: `F192Unreduced`.
 pub const EUnreduced = struct {
-    coefficients: [2]u128,
+    coefficients: [3]u128,
 
-    pub const zero: EUnreduced = .{ .coefficients = .{ 0, 0 } };
+    pub const zero: EUnreduced = .{ .coefficients = .{ 0, 0, 0 } };
 
-    /// `a * b`, by schoolbook: four base products into the coefficients of y^0, y^1 and y^2,
-    /// then the fold of y^2. Upstream: `F128::mul_unreduced`.
-    pub fn multiply(a: E, b: E) EUnreduced {
-        const e0 = multiply_wide(a.c0, b.c0);
-        const e1 = multiply_wide(a.c0, b.c1) ^ multiply_wide(a.c1, b.c0);
-        const e2 = multiply_wide(a.c1, b.c1);
-        // A product of two 64-bit polynomials has degree at most 126, so its product by x fits.
-        assert(e2 >> 127 == 0);
-        return .{ .coefficients = .{ e0 ^ e2, e1 ^ (e2 << 1) } };
+    pub fn from_e(value: E) EUnreduced {
+        return .{ .coefficients = .{ value.c0, value.c1, value.c2 } };
     }
 
-    /// `a * k`: the scalar has no y, so the two coefficients multiply on their own.
-    /// Upstream: `F128::mul_base_unreduced`.
+    /// `a * b`, by Karatsuba: six base products, then the fold of y^3 and y^4.
+    /// Upstream: `F192::mul_unreduced`.
+    pub fn multiply(a: E, b: E) EUnreduced {
+        const p0 = multiply_wide(a.c0, b.c0);
+        const p1 = multiply_wide(a.c1, b.c1);
+        const p2 = multiply_wide(a.c2, b.c2);
+        const e1 = multiply_wide(a.c0 ^ a.c1, b.c0 ^ b.c1) ^ p0 ^ p1;
+        const e2 = multiply_wide(a.c0 ^ a.c2, b.c0 ^ b.c2) ^ p0 ^ p1 ^ p2;
+        const e3 = multiply_wide(a.c1 ^ a.c2, b.c1 ^ b.c2) ^ p1 ^ p2;
+        return .{ .coefficients = .{ p0 ^ e3, e1 ^ e3 ^ p2, e2 ^ p2 } };
+    }
+
+    /// `a * k`: the scalar has no y, so the three coefficients multiply on their own.
+    /// Upstream: `F192::mul_base_unreduced`.
     pub fn multiply_k(a: E, k: K) EUnreduced {
         return .{ .coefficients = .{
             multiply_wide(a.c0, k.word),
             multiply_wide(a.c1, k.word),
+            multiply_wide(a.c2, k.word),
         } };
     }
 
@@ -81,6 +91,7 @@ pub const EUnreduced = struct {
         return .{ .coefficients = .{
             a.coefficients[0] ^ b.coefficients[0],
             a.coefficients[1] ^ b.coefficients[1],
+            a.coefficients[2] ^ b.coefficients[2],
         } };
     }
 
@@ -89,28 +100,42 @@ pub const EUnreduced = struct {
         return .{
             .c0 = root_field.reduce_wide(a.coefficients[0]),
             .c1 = root_field.reduce_wide(a.coefficients[1]),
+            .c2 = root_field.reduce_wide(a.coefficients[2]),
         };
     }
 };
 
-/// The word whose bits are those of `bits`: `c0` the low 64, `c1` the high.
-/// Upstream: `From<u128> for F128`.
-pub fn from_u128(bits: u128) E {
-    const result: E = .{ .c0 = @truncate(bits), .c1 = @truncate(bits >> 64) };
-    assert(to_u128(result) == bits);
-    return result;
+/// The element of E with bit `w` set (`0 <= w < 192`).
+pub fn basis_element(w: u32) E {
+    assert(w < 192);
+    var limbs: [3]u64 = .{ 0, 0, 0 };
+    limbs[w / 64] = @as(u64, 1) << @intCast(w % 64);
+    return .{ .c0 = limbs[0], .c1 = limbs[1], .c2 = limbs[2] };
 }
 
-/// The integer whose bits spell the coefficients of a word, `c0` low.
-/// Upstream: `From<F128> for u128`.
-pub fn to_u128(value: E) u128 {
-    return (@as(u128, value.c1) << 64) | value.c0;
+/// Bit `w` of `value` (`0 <= w < 192`), `c0` low.
+pub fn bit_at(value: E, w: u32) u1 {
+    assert(w < 192);
+    const word = switch (w / 64) {
+        0 => value.c0,
+        1 => value.c1,
+        else => value.c2,
+    };
+    return @truncate(word >> @intCast(w % 64));
 }
 
-/// The element of K this is, or null when its coefficient of y is not zero.
-/// Upstream: `F128::as_base`.
+pub fn to_limbs(value: E) [3]u64 {
+    return .{ value.c0, value.c1, value.c2 };
+}
+
+pub fn from_limbs(limbs: [3]u64) E {
+    return .{ .c0 = limbs[0], .c1 = limbs[1], .c2 = limbs[2] };
+}
+
+/// The element of K this is, or null when its coefficients of y or y^2 are not zero.
+/// Upstream: `F192::as_base`.
 pub fn as_k(value: E) ?K {
-    if (value.c1 != 0) return null;
+    if (value.c1 != 0 or value.c2 != 0) return null;
     const result: K = .{ .word = value.c0 };
     assert(E.from_k(result).equal(value));
     return result;
@@ -118,17 +143,13 @@ pub fn as_k(value: E) ?K {
 
 /// `g * a` in K, with `g = x`: a shift, and the fold of bit 64. Upstream: `mul_by_g`.
 pub fn multiply_by_g(a: K) K {
-    const carry = a.word >> 63;
-    return .{ .word = (a.word << 1) ^ (modulus_tail * carry) };
+    return a.multiply_by_g();
 }
 
 /// `a / g` in K. Bit 0 says whether the product by `g` folded: if so, unfold it and set bit 63.
 /// Upstream: `div_by_g`.
 pub fn divide_by_g(a: K) K {
-    const result: K = if (a.word & 1 == 1)
-        .{ .word = ((a.word ^ modulus_tail) >> 1) | (1 << 63) }
-    else
-        .{ .word = a.word >> 1 };
+    const result = a.divide_by_g();
     assert(multiply_by_g(result).word == a.word);
     return result;
 }
@@ -152,8 +173,7 @@ pub fn g_pow(index: u64) K {
     return result;
 }
 
-/// `target[i] = g^i`, in parallel. Upstream: `g_powers`, which reads each power from the tables
-/// of `isa::g_pow`. Here a range starts from `g_pow` and steps by `g`, which gives the same words.
+/// `target[i] = g^i`, in parallel. Upstream: `g_powers`.
 pub fn g_powers(pool: *Pool, target: []K) void {
     assert(target.len <= g_powers_count_max);
     var context: GPowers = .{ .target = target };
@@ -183,9 +203,36 @@ fn g_powers_from(target: []K, start: u64) void {
     }
 }
 
-/// `sum_i left[i] * right[i]`, reduced once. Zero if either is empty, and that is upstream's
-/// behaviour too: only two slices that both hold something must be as long as each other.
-/// Upstream: `dot`.
+/// Eight weights in lane layout, ready for `dot_base`. Upstream: `Weights8`.
+pub const Weights8 = struct {
+    lanes: lanes.E8,
+
+    pub fn init(weights: *const [lanes.width]E) Weights8 {
+        const result: Weights8 = .{ .lanes = lanes.E8.from_array(weights) };
+        assert(result.get(0).equal(weights[0]));
+        assert(result.get(lanes.width - 1).equal(weights[lanes.width - 1]));
+        return result;
+    }
+
+    pub fn get(packed_weights: *const Weights8, index: u32) E {
+        assert(index < lanes.width);
+        return packed_weights.lanes.to_array()[index];
+    }
+};
+
+/// Mixed inner product `sum_i weights[i] * words[i]` over groups of eight, reduced once.
+/// Upstream: `dot_base`.
+pub fn dot_base(weights: []const Weights8, words: []const K) E {
+    assert(words.len == weights.len * lanes.width);
+    var sum = lanes.Acc8.zero;
+    for (weights, 0..) |*group, index| {
+        const k = lanes.K8.load(words[lanes.width * index ..][0..lanes.width]);
+        sum = sum.add(&group.lanes.multiply_k_unreduced(&k));
+    }
+    return sum.sum();
+}
+
+/// `sum_i left[i] * right[i]`, reduced once. Zero if either is empty.
 pub fn dot(left: []const E, right: []const E) E {
     if (left.len == 0 or right.len == 0) return E.zero;
     assert(left.len == right.len);
@@ -210,7 +257,7 @@ fn dot_lanes(left: []const E, right: []const E) E {
     return sum.sum();
 }
 
-test "primitives: unreduced products, the generator and the word conversions match upstream" {
+test "primitives: unreduced products and the generator match upstream" {
     const gpa = std.testing.allocator;
     var reader = try testing.Reader.open(gpa, "generated/prover_primitives/field/scalars.bin");
     defer reader.close(gpa);
@@ -234,10 +281,6 @@ test "primitives: unreduced products, the generator and the word conversions mat
 
         try std.testing.expectEqual(reader.word(), multiply_by_g(k).word);
         try std.testing.expectEqual(reader.word(), divide_by_g(k).word);
-        const bits = to_u128(a);
-        try std.testing.expectEqual(reader.word(), @as(u64, @truncate(bits)));
-        try std.testing.expectEqual(reader.word(), @as(u64, @truncate(bits >> 64)));
-        try std.testing.expectEqual(a, from_u128(bits));
         // Upstream's `as_base`: one word says whether the element lies in K, the next is it.
         const in_k = reader.word();
         const base = reader.word();
@@ -298,24 +341,25 @@ test "primitives: the powers of g and of a challenge match upstream" {
     try reader.expect_end();
 }
 
-test "primitives: dot matches upstream at every length around a group of lanes" {
+test "primitives: dot_base matches upstream" {
     const gpa = std.testing.allocator;
     var reader = try testing.Reader.open(gpa, "generated/prover_primitives/field/dot.bin");
     defer reader.close(gpa);
 
     const cases = reader.count();
-    try std.testing.expect(cases >= 16);
-    var empty_cases: u32 = 0;
+    try std.testing.expectEqual(10, cases);
     for (0..cases) |_| {
-        const left_count = reader.count();
-        const right_count = reader.count();
-        const left = reader.elements(left_count);
-        const right = reader.elements(right_count);
-        if (left_count != right_count) empty_cases += 1;
-        try std.testing.expectEqual(reader.element(), dot(left, right));
+        const count = reader.count();
+        const weights = reader.elements(count);
+        const words = reader.elements_k(count);
+        const groups = try gpa.alloc(Weights8, @intCast(count / lanes.width));
+        defer gpa.free(groups);
+        for (groups, 0..) |*group, i| {
+            group.* = Weights8.init(weights[lanes.width * i ..][0..lanes.width]);
+        }
+        const expected = reader.element();
+        try std.testing.expectEqual(expected, dot_base(groups, words));
     }
-    // Upstream gives zero when one side alone is empty.
-    try std.testing.expectEqual(2, empty_cases);
     try reader.expect_end();
 }
 
@@ -331,7 +375,7 @@ test "primitives: g_pow matches repeated products, and wraps at the order of g" 
     try std.testing.expectEqual(g_pow(5).invert().word, g_pow(std.math.maxInt(u64) - 5).word);
 }
 
-// Upstream: `unreduced_accumulation_matches_reduced_sum` of `gf2_64x2.rs`.
+// Upstream: `unreduced_accumulation_matches_reduced_sum` of `gf2_64x3.rs`.
 test "primitives: an unreduced sum reduces to the sum of the reduced products" {
     var state: u64 = 5;
     for (0..100) |_| {

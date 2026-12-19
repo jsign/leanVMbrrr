@@ -68,12 +68,13 @@ pub const Reader = struct {
     pub fn element(reader: *Reader) E {
         const c0 = reader.word();
         const c1 = reader.word();
-        return .{ .c0 = c0, .c1 = c1 };
+        const c2 = reader.word();
+        return .{ .c0 = c0, .c1 = c1, .c2 = c2 };
     }
 
     pub fn elements(reader: *Reader, length: u64) []const E {
         assert(length <= count_max);
-        const result: []const E = @ptrCast(reader.words_slice(2 * length));
+        const result: []const E = @ptrCast(reader.words_slice(3 * length));
         assert(result.len == length);
         return result;
     }
@@ -105,8 +106,8 @@ pub const Reader = struct {
 pub fn expect_elements(expected: []const E, actual: []const E) !void {
     const expected_words: []const u64 = @ptrCast(expected);
     const actual_words: []const u64 = @ptrCast(actual);
-    assert(expected_words.len == 2 * expected.len);
-    assert(actual_words.len == 2 * actual.len);
+    assert(expected_words.len == 3 * expected.len);
+    assert(actual_words.len == 3 * actual.len);
     try std.testing.expectEqualSlices(u64, expected_words, actual_words);
 }
 
@@ -123,7 +124,8 @@ pub fn next_word(state: *u64) u64 {
 pub fn next_element(state: *u64) E {
     const c0 = next_word(state);
     const c1 = next_word(state);
-    return .{ .c0 = c0, .c1 = c1 };
+    const c2 = next_word(state);
+    return .{ .c0 = c0, .c1 = c1, .c2 = c2 };
 }
 
 test "primitives: the test generator is SplitMix64" {
