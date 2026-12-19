@@ -63,7 +63,7 @@ pub const max_recursions = 16;
 pub const claims_max = 1 << 16;
 
 /// Bumped when old proofs or signatures stop verifying. Upstream: `PROTOCOL_VERSION`.
-pub const protocol_version: u32 = 5;
+pub const protocol_version: u32 = 12;
 
 /// Why `aggregate` made no proof. Upstream: `AggregateError`, whose `InvalidInput` carries a
 /// message, which `Aggregate.reason` holds here.

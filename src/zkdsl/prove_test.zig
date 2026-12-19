@@ -119,10 +119,10 @@ fn load_inputs(
         .{program_name},
     );
     defer gpa.free(public_input);
-    try std.testing.expectEqual(32, public_input.len);
+    try std.testing.expectEqual(48, public_input.len);
     loaded.public_input = .{
-        E.from_bytes(public_input[0..16]),
-        E.from_bytes(public_input[16..32]),
+        E.from_bytes(public_input[0..24]),
+        E.from_bytes(public_input[24..48]),
     };
     try loaded.program.init(.{
         .compiled = &loaded.compiled,

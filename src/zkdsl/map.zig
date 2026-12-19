@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const stdx = @import("../stdx.zig");
+const field = @import("../field.zig");
 const assert = stdx.assert;
 
 pub const Error = error{LimitExceeded};
@@ -42,9 +43,31 @@ pub fn hash_key(key: u128) u64 {
     return x;
 }
 
-/// A map from an integer key (`u64` or `u128`) to `Value`, holding at most `count_max` entries.
+/// A hash of a map key (`u64`, `u128`, or `field.E`), well mixed.
+fn hash_any(comptime Key: type, key: Key) u64 {
+    if (Key == field.E) {
+        var x: u64 = key.c0 ^ key.c1 ^ key.c2;
+        x ^= key.c1 *% 0x9E3779B97F4A7C15;
+        x ^= key.c2 *% 0xBF58476D1CE4E5B9;
+        x = (x ^ (x >> 30)) *% 0xBF58476D1CE4E5B9;
+        x = (x ^ (x >> 27)) *% 0x94D049BB133111EB;
+        x ^= x >> 31;
+        assert(@TypeOf(x) == u64);
+        assert(@sizeOf(field.E) == 24);
+        return x;
+    }
+    return hash_key(key);
+}
+
+fn keys_equal(comptime Key: type, a: Key, b: Key) bool {
+    if (Key == field.E) return a.equal(b);
+    return a == b;
+}
+
+/// A map from an integer or field key (`u64`, `u128`, or `field.E`) to `Value`, holding at most
+/// `count_max` entries.
 pub fn Map(comptime Key: type, comptime Value: type) type {
-    comptime assert(Key == u64 or Key == u128);
+    comptime assert(Key == u64 or Key == u128 or Key == field.E);
     return struct {
         const Self = @This();
 
@@ -97,7 +120,7 @@ pub fn Map(comptime Key: type, comptime Value: type) type {
 
         fn home(map: *const Self, key: Key) u32 {
             const mask: u64 = map.keys.len - 1;
-            const result: u32 = @intCast(hash_key(key) & mask);
+            const result: u32 = @intCast(hash_any(Key, key) & mask);
             assert(result < map.keys.len);
             assert(mask + 1 == map.keys.len);
             return result;
@@ -111,7 +134,7 @@ pub fn Map(comptime Key: type, comptime Value: type) type {
             // At least one slot is empty, so the probe ends within one lap.
             for (0..map.keys.len) |_| {
                 if (!map.used[slot]) return .{ .slot = slot, .found = false };
-                if (map.keys[slot] == key) return .{ .slot = slot, .found = true };
+                if (keys_equal(Key, map.keys[slot], key)) return .{ .slot = slot, .found = true };
                 slot = (slot + 1) & mask;
             }
             unreachable;
@@ -121,7 +144,7 @@ pub fn Map(comptime Key: type, comptime Value: type) type {
             const at = map.find(key);
             if (!at.found) return null;
             assert(map.used[at.slot]);
-            assert(map.keys[at.slot] == key);
+            assert(keys_equal(Key, map.keys[at.slot], key));
             return map.values[at.slot];
         }
 
@@ -129,7 +152,7 @@ pub fn Map(comptime Key: type, comptime Value: type) type {
             const at = map.find(key);
             if (!at.found) return null;
             assert(map.used[at.slot]);
-            assert(map.keys[at.slot] == key);
+            assert(keys_equal(Key, map.keys[at.slot], key));
             return &map.values[at.slot];
         }
 

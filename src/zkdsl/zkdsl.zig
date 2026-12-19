@@ -38,13 +38,13 @@ pub const Limits = struct {
     lines_max: u32 = 1 << 14,
     /// Expression and statement nodes: the parser's, and every copy an `unroll`, a `Const`
     /// specialization or an `@inline` expansion substitutes.
-    exprs_max: u32 = 4 << 20,
+    exprs_max: u32 = 8 << 20,
     stmts_max: u32 = 3 << 20,
     /// The contents of every list of nodes.
-    items_max: u32 = 6 << 20,
+    items_max: u32 = 8 << 20,
     params_max: u32 = 1 << 14,
     shapes_max: u32 = 1 << 14,
-    const_values_max: u32 = 1 << 15,
+    const_values_max: u32 = 1 << 16,
     names_max: u32 = 1 << 14,
     name_bytes_max: u32 = 1 << 18,
     /// Pending operands, segments and arguments of the expression being parsed.
@@ -194,6 +194,7 @@ pub const Compiler = struct {
         lowerer.eval.tasks.truncate(0);
         lowerer.eval.values.truncate(0);
         lowerer.scope.clear();
+        lowerer.zero_cells.clear();
         assert(context.nodes.exprs.count == 0);
         assert(compiler.walks.tasks.count == 0);
     }
@@ -347,6 +348,14 @@ pub fn compile(compiler: *Compiler, program: Ast) Error!isa.CompiledProgram {
     const result = try compile_file.compile(&compiler.lowerer, &compiler.output, program);
     assert(std.math.isPowerOfTwo(result.prog.len));
     assert(compiler.lowerer.frames.count == 0);
+    return result;
+}
+
+/// `v` as the zkDSL integer literal whose bits spell its limbs. Upstream: `word_literal`.
+pub fn word_literal(value: @import("../field.zig").E, buffer: *[64]u8) []const u8 {
+    assert(buffer.len == 64);
+    const result = @import("text.zig").word_decimal(value, buffer);
+    assert(result.len > 0);
     return result;
 }
 

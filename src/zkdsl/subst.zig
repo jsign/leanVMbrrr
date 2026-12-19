@@ -369,7 +369,7 @@ fn expand(context: *Context, subst: *Subst, frame: ExprFrame) Error!void {
             count = 3;
             child_mask = frame.mask & ~bit_of(subst, comp.variable);
         },
-        .lit, .gen, .gpow, .heap_buf, .stack_buf => return subst.values.push(unchanged),
+        .lit, .wide_lit, .gen, .gpow, .heap_buf, .stack_buf => return subst.values.push(unchanged),
     }
     try subst.frames.push(.{ .id = frame.id, .mask = frame.mask, .visited = true });
     var index = count;

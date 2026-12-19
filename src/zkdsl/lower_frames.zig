@@ -54,12 +54,13 @@ pub const Frame = union(enum) {
     builtin: builtins.Builtin,
     keccak: builtins.Keccak,
     keccak_cells: builtins.KeccakCells,
+    keccak_row: builtins.KeccakRow,
+    value_slot: builtins.ValueSlot,
     sponge_cells: builtins.SpongeCells,
-    prev_state: builtins.PrevState,
+    state_run: builtins.StateRun,
     keccak_out: builtins.KeccakOutFrame,
     bits_dest: builtins.BitsDest,
     hint_witness: builtins.HintWitness,
-    pad_tail: builtins.PadTail,
 };
 
 /// Run `initial` and everything it pushes to completion.
@@ -119,12 +120,13 @@ fn step_calls(l: *Lowerer, frame: *Frame) Error!void {
         .builtin => |*f| try builtins.builtin_step(l, f),
         .keccak => |*f| try builtins.keccak_step(l, f),
         .keccak_cells => |*f| try builtins.keccak_cells_step(l, f),
+        .keccak_row => |*f| try builtins.keccak_row_step(l, f),
+        .value_slot => |*f| try builtins.value_slot_step(l, f),
         .sponge_cells => |*f| try builtins.sponge_cells_step(l, f),
-        .prev_state => |*f| try builtins.prev_state_step(l, f),
+        .state_run => |*f| try builtins.state_run_step(l, f),
         .keccak_out => |*f| try builtins.keccak_out_step(l, f),
         .bits_dest => |*f| try builtins.bits_dest_step(l, f),
         .hint_witness => |*f| try builtins.hint_witness_step(l, f),
-        .pad_tail => |*f| try builtins.pad_tail_step(l, f),
         else => unreachable,
     }
     assert(l.frames.count <= l.frames.items.len);

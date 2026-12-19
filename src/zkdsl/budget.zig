@@ -99,6 +99,7 @@ pub fn lower_bytes(budget: *Budget, limits: anytype) void {
     budget.map(u64, ast.List, lower.queue_max);
     budget.map(u64, lower.LoopBound, lower.queue_max);
     budget.map(u64, u128, limits.heap_sizes_max);
+    budget.map(u64, void, limits.scope_entries_max);
     budget.map(u64, u32, @intCast(lower.fold_max + 1));
     budget.array(ast.Func, lower.queue_max);
     budget.array(ir.KVal, limits.jump_slots_max);
@@ -124,7 +125,7 @@ pub fn lower_bytes(budget: *Budget, limits: anytype) void {
     budget.journaled(u64, scope_file.Bound, scope);
     budget.journaled(u128, ir.Off, scope);
     budget.journaled(u64, ir.Off, scope);
-    budget.journaled(u128, ir.Off, scope);
+    budget.journaled(field.E, ir.Off, scope);
     budget.journaled(u64, u32, scope);
     budget.array(scope_file.MatEntry, limits.scope_journal_max);
     budget.array(isa.Op, limits.program_max);

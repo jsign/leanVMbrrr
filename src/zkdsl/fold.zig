@@ -155,6 +155,12 @@ fn debug_expand(
     const expr = context.nodes.expr(id);
     const name: []const u8 = switch (expr) {
         .lit => |value| return writer_print(writer, "Lit({d})", .{value.get()}, count_before),
+        .wide_lit => |w| return writer_print(
+            writer,
+            "WideLit(E {{ c0: {d}, c1: {d}, c2: {d} }})",
+            .{ w.c0, w.c1, w.c2 },
+            count_before,
+        ),
         .gen => return writer_print(writer, "Gen", .{}, count_before),
         .gpow => |value| return writer_print(writer, "GPow({d})", .{value.get()}, count_before),
         .heap_buf => |n| return writer_print(writer, "HeapBuf({d})", .{n}, count_before),

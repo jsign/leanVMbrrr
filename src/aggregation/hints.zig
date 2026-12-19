@@ -22,20 +22,33 @@ pub const Name = enum(u8) {
     claims,
     dup_claims,
     raw_index,
+    lx_claim,
+    lx_rand,
+    lx_stream_edge,
     lx_index,
     lx_windows,
-    lx_path,
-    randomizer,
     lx_digits,
-    chain_starts,
+    wots_chain,
+    lx_stream,
+    lx_sibs,
+    lx_q,
     sp_raw_index,
+    sp_claim,
     sp_rand,
-    sp_unused,
-    sp_fors_secrets,
-    sp_fors_nodes,
-    sp_counter,
-    digits,
-    siblings,
+    sp_junk,
+    sp_edges,
+    sp_index,
+    sp_index_windows,
+    sp_fors_windows,
+    sp_roots,
+    sp_fors,
+    sp_fors_sibs,
+    sp_fors_q,
+    sp_sibs,
+    sp_ctr,
+    sp_stream,
+    sp_digits,
+    sp_top_q,
     child_meta,
     child_mono,
     child_claim_gap,
@@ -47,11 +60,9 @@ pub const Name = enum(u8) {
     table_logs,
     col_group_order,
     block_group_order,
-    merkle_distinct,
     merkle_slots,
     merkle_leaf_rows,
     merkle_children,
-    merkle_repeats,
     merkle_caps,
     merkle_cap_active,
     leaf_defer,
@@ -66,7 +77,7 @@ pub const Name = enum(u8) {
 pub const names_count = @typeInfo(Name).@"enum".field_names.len;
 
 comptime {
-    assert(names_count == 45);
+    assert(names_count == 56);
     assert(names_count <= std.math.maxInt(u8));
 }
 
@@ -239,8 +250,8 @@ test "aggregation: hints lay each stream out whole, in the order its name first 
     var ends: [8]u64 = undefined;
     var hints: Hints = undefined;
     hints.init(.{ .values = &values, .names = &names, .ends = &ends });
-    const one: E = .{ .c0 = 1, .c1 = 0 };
-    const two: E = .{ .c0 = 2, .c1 = 0 };
+    const one: E = .{ .c0 = 1, .c1 = 0, .c2 = 0 };
+    const two: E = .{ .c0 = 2, .c1 = 0, .c2 = 0 };
     hints.push(.claims, &.{ one, two });
     hints.push_one(.meta, two);
     hints.push(.claims, &.{one});
@@ -262,5 +273,5 @@ test "aggregation: hints lay each stream out whole, in the order its name first 
     const forged = entry_mut(laid, .claims, 0).?;
     forged[1] = one;
     try std.testing.expect(laid[0].entry(0)[1].equal(one));
-    try std.testing.expect(entry_mut(laid, .digits, 0) == null);
+    try std.testing.expect(entry_mut(laid, .lx_digits, 0) == null);
 }

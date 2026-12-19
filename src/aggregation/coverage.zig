@@ -47,12 +47,12 @@ pub const Refusal = enum {
 /// The order of two claims: of their bytes, the pubkey's then the message's, which is the order
 /// upstream derives on the pair.
 pub fn claim_order(comptime Claim: type, a: *const Claim, b: *const Claim) std.math.Order {
-    comptime assert(@sizeOf(Claim) == 64);
+    comptime assert(@sizeOf(Claim) == 80);
     return std.mem.order(u8, std.mem.asBytes(a), std.mem.asBytes(b));
 }
 
 fn claim_less(comptime Claim: type) fn (void, Claim, Claim) bool {
-    comptime assert(@sizeOf(Claim) == 64);
+    comptime assert(@sizeOf(Claim) == 80);
     return struct {
         fn less(_: void, a: Claim, b: Claim) bool {
             return claim_order(Claim, &a, &b) == .lt;
@@ -62,7 +62,7 @@ fn claim_less(comptime Claim: type) fn (void, Claim, Claim) bool {
 
 /// Whether the claims are strictly sorted, so that no claim counts twice. Upstream: `is_sorted`.
 pub fn strictly_sorted(comptime Claim: type, claims: []const Claim) bool {
-    comptime assert(@sizeOf(Claim) == 64);
+    comptime assert(@sizeOf(Claim) == 80);
     if (claims.len < 2) return true;
     for (claims[0 .. claims.len - 1], claims[1..]) |*a, *b| {
         if (claim_order(Claim, a, b) != .lt) return false;
@@ -72,7 +72,7 @@ pub fn strictly_sorted(comptime Claim: type, claims: []const Claim) bool {
 
 /// One scheme's region of the coverage table. Upstream: `Region`.
 pub fn Region(comptime Claim: type) type {
-    comptime assert(@sizeOf(Claim) == 64);
+    comptime assert(@sizeOf(Claim) == 80);
     return struct {
         /// The declared claims, strictly sorted, in the caller's storage.
         signers: []Claim,
@@ -163,7 +163,7 @@ fn walk(comptime Claim: type, region: *Region(Claim), input: *const Input(Claim)
 
 /// What a region is planned from.
 pub fn Input(comptime Claim: type) type {
-    comptime assert(@sizeOf(Claim) == 64);
+    comptime assert(@sizeOf(Claim) == 80);
     return struct {
         /// The raw signatures' claims, strictly sorted.
         raw: []const Claim,
@@ -222,7 +222,7 @@ fn declared(
 
 /// The slots a walk hands out.
 fn Slots(comptime Claim: type) type {
-    comptime assert(@sizeOf(Claim) == 64);
+    comptime assert(@sizeOf(Claim) == 80);
     return struct {
         signers: []const Claim,
         claimed: []bool,
@@ -270,10 +270,10 @@ const testing = std.testing;
 const TestClaim = aggregation.LeanXmssClaim;
 
 fn test_claim(tag: u8) TestClaim {
-    var bytes: [64]u8 = @splat(0);
+    var bytes: [80]u8 = @splat(0);
     bytes[0] = tag;
-    bytes[63] = tag ^ 0x5a;
-    assert(bytes[63] != bytes[0]);
+    bytes[79] = tag ^ 0x5a;
+    assert(bytes[79] != bytes[0]);
     return std.mem.bytesToValue(TestClaim, &bytes);
 }
 

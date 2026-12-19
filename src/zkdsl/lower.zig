@@ -66,8 +66,8 @@ pub const SharedTable = struct { callees: List, first: u32 };
 
 /// Where a `keccak` writes. Upstream: `KeccakOut`.
 pub const KeccakOut = struct {
-    state: Off,
-    cells: isa.OutCells,
+    run: Off,
+    cells: u32,
     heap: ?struct { ptr: Off, lo: u32 },
 };
 
@@ -124,6 +124,8 @@ pub const Lowerer = struct {
     /// The index in `code` of the function's first instruction.
     code_start: u32,
     heap_sizes: map_file.Map(u64, u128),
+    /// Frame cells a literal-zero store wrote (`sb[k] = 0`). Upstream: `zero_cells`.
+    zero_cells: map_file.Map(u64, void),
     cur_line: u32,
     pending: ast.Stack(ir.Hint),
     chain_next: ?ChainNext,
@@ -268,6 +270,14 @@ pub const Lowerer = struct {
             .{
                 .count_max = limits.heap_sizes_max,
                 .limit = "heap_sizes_max",
+                .exhausted = exhausted,
+            },
+        );
+        try target.zero_cells.init(
+            allocator,
+            .{
+                .count_max = limits.scope_entries_max,
+                .limit = "scope_cells_max",
                 .exhausted = exhausted,
             },
         );
@@ -810,23 +820,25 @@ pub const Lowerer = struct {
 /// `g^k` as a word.
 pub fn gpow_e(k: u128) E {
     assert(K.generator.word == 2);
-    assert(@sizeOf(E) == 16);
+    assert(@sizeOf(E) == 24);
     return E.from_k(parse_expr_file.k_pow(K.generator, k));
 }
 
 /// The word whose bits are `n`'s. Upstream: `word`.
 pub fn word(n: u128) E {
-    assert(@sizeOf(E) == 16);
-    const result: E = .{ .c0 = @truncate(n), .c1 = @truncate(n >> 64) };
+    assert(@sizeOf(E) == 24);
+    const result: E = .{ .c0 = @truncate(n), .c1 = @truncate(n >> 64), .c2 = 0 };
     assert(@as(u128, result.c1) << 64 | result.c0 == n);
     return result;
 }
 
-/// The integer a word's bits spell. Upstream: `int`.
-pub fn int_of(value: E) u128 {
-    assert(word(@as(u128, value.c1) << 64 | value.c0).equal(value));
-    assert(@sizeOf(E) == 16);
-    return @as(u128, value.c1) << 64 | value.c0;
+/// The integer a word's bits spell, or null when `c2` is nonzero. Upstream: `int`.
+pub fn int_of(value: E) ?u128 {
+    assert(@sizeOf(E) == 24);
+    if (value.c2 != 0) return null;
+    const result = @as(u128, value.c1) << 64 | value.c0;
+    assert(word(result).equal(value));
+    return result;
 }
 
 /// The frame layout every call agrees on. Upstream: `Abi`.

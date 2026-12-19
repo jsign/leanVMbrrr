@@ -240,7 +240,7 @@ pub fn calls_or_allocates(context: *Context, root: ExprId) Error!bool {
                 try context.walk.push(s.hi);
             },
             .gen_pow => |inner| try context.walk.push(inner),
-            .lit, .gen, .gpow, .variable => {},
+            .lit, .wide_lit, .gen, .gpow, .variable => {},
         }
     }
     assert(context.walk.count == base);
@@ -271,6 +271,7 @@ fn node_equal(context: *Context, walks: *Walks, a: ast.Expr, b: ast.Expr) Error!
     assert(std.meta.activeTag(a) == std.meta.activeTag(b));
     switch (a) {
         .lit => |w| return w.get() == b.lit.get(),
+        .wide_lit => |w| return w.equal(b.wide_lit),
         .gpow => |w| return w.get() == b.gpow.get(),
         .gen => return true,
         .variable => |name| return name == b.variable,
@@ -485,7 +486,7 @@ fn expand_expr(context: *Context, walks: *Walks, id: ExprId, refs: *ast.Stack(Sy
             try walks.tasks.push(.{ .expr = c.body });
         },
         .heap_buf_dyn, .gen_pow => |inner| try walks.tasks.push(.{ .expr = inner }),
-        .lit, .gen, .gpow, .heap_buf, .stack_buf => {},
+        .lit, .wide_lit, .gen, .gpow, .heap_buf, .stack_buf => {},
     }
     assert(refs.count <= refs.items.len);
 }

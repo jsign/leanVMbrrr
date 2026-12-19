@@ -25,23 +25,10 @@ const bytecode_vars_max = guest_file.bytecode_vars_max;
 
 /// The label the batch's transcript is seeded with. Upstream: `RECURSION_AGG_LABEL`.
 pub const recursion_aggregation_label = "leanvm/recursion-aggregation/v1";
-/// The grind before the batching challenge, whose powers weigh at most `2 max_recursions`
-/// claims. Upstream: `BATCH_LAM_GRIND_BITS`.
-pub const batch_lambda_grind_bits = sponge_file.grinding_bits(2 * aggregation.max_recursions - 1);
 /// The most claims a batch takes: each child's fresh one and its carried one.
 pub const batch_claims_max = 2 * aggregation.max_recursions;
-/// The batch's messages at most: the grind's nonce, then two words a round.
-pub const batch_messages_max = 1 + 2 * bytecode_vars_max;
-/// A grind of `bits` gives up after `2^(bits + grind_overshoot_log)` nonces, which it never
-/// reaches: the chance is `exp(-2^grind_overshoot_log)`. Upstream's search is unbounded.
-const grind_overshoot_log = 10;
-/// A round's message is of degree two in its challenge.
-const round_grind_bits = sponge_file.grinding_bits(2);
-
-comptime {
-    assert(batch_lambda_grind_bits == 2);
-    assert(round_grind_bits == 0);
-}
+/// The batch's messages at most: two words a round.
+pub const batch_messages_max = 2 * bytecode_vars_max;
 
 /// The claim on the stacked bytecode that a node defers rather than evaluating in the guest: one
 /// point and value. Only the point is transmitted; the value is derived from it on receipt, so a
@@ -70,7 +57,7 @@ pub const DeferredClaim = struct {
     pub fn leaf(target: *DeferredClaim, guest: *const Guest) void {
         target.point_count = guest.bytecode_vars;
         @memset(target.point[0..guest.bytecode_vars], E.zero);
-        target.value = .{ .c0 = guest.stacked_bytecode()[0], .c1 = 0 };
+        target.value = .{ .c0 = guest.stacked_bytecode()[0], .c1 = 0, .c2 = 0 };
         assert(is_zero(target.point_slice()));
     }
 
@@ -96,7 +83,7 @@ pub const DeferredClaim = struct {
         // table's first entry: a leaf is the aggregate people verify most, and the general path
         // is a pass over the whole table.
         if (is_zero(point)) {
-            target.value = .{ .c0 = guest.stacked_bytecode()[0], .c1 = 0 };
+            target.value = .{ .c0 = guest.stacked_bytecode()[0], .c1 = 0, .c2 = 0 };
         } else {
             target.value = try guest.program.bytecode.evaluate(point, scratch);
         }
@@ -140,7 +127,7 @@ pub fn bytecode_sums(
     const table = guest.stacked_bytecode();
     // A leaf's claim weighs the first row alone.
     if (is_zero(point)) {
-        for (target, table[0..block]) |*sum, word| sum.* = .{ .c0 = word, .c1 = 0 };
+        for (target, table[0..block]) |*sum, word| sum.* = .{ .c0 = word, .c1 = 0, .c2 = 0 };
         return;
     }
     const arena = resources.arena;
@@ -231,13 +218,11 @@ pub fn aggregate_deferred_claims(
     });
     observe_children(&transcript, input);
     // Powers of one challenge: child i's fresh claim takes lam^(2i), its carried one
-    // lam^(2i + 1). The batch's grinds are short, so they search on the calling thread.
-    const nonce = grind(&transcript, batch_lambda_grind_bits).?;
+    // lam^(2i + 1).
     const lambda = transcript.sample();
     var powers: [batch_claims_max]E = undefined;
     field.powers(lambda, powers[0..input.claims.len]);
     target.messages_count = 0;
-    target.message_push(.{ .c0 = nonce, .c1 = 0 });
     var state: Rounds = .{ .transcript = &transcript, .batch = target, .claim = E.zero };
     for (powers[0..input.claims.len], input.claims) |power, *claim| {
         state.claim = state.claim.add(power.multiply(claim.value));
@@ -253,7 +238,7 @@ pub fn aggregate_deferred_claims(
     low_rounds(&state, .{ .sums = input.sums, .low_weights = low_weights });
     high_rounds(&state, resources, guest, .{ .claims = input.claims, .low_weights = low_weights });
     assert(state.batch.reduced.point_count == guest.bytecode_vars);
-    assert(target.messages_count == 1 + 2 * guest.bytecode_vars);
+    assert(target.messages_count == 2 * guest.bytecode_vars);
 }
 
 /// The count and each child's words, padded with zeros to whole rates, so that the guest's loop
@@ -273,6 +258,7 @@ fn observe_children(transcript: *Sponge, input: *const BatchInput) void {
         observe_padding(transcript, count);
     }
     assert(input.public_inputs.len <= aggregation.max_recursions);
+    assert(transcript.pending_count == sponge_file.rate_scalars);
     assert(transcript.ground == null);
 }
 
@@ -283,22 +269,6 @@ fn observe_padding(transcript: *Sponge, observed: u64) void {
     for (0..padding) |_| transcript.observe(E.zero);
 }
 
-/// The smallest nonce whose permutation leaves the low `bits` bits of its output's third lane
-/// zero, absorbed: the grind upstream's `Sequential` search runs. Null for a grind of no bits.
-fn grind(transcript: *Sponge, bits: u32) ?u64 {
-    if (bits == 0) return null;
-    assert(bits + grind_overshoot_log < 64);
-    const template = transcript.grind_template();
-    const nonces_max = @as(u64, 1) << @intCast(bits + grind_overshoot_log);
-    for (0..nonces_max) |nonce| {
-        if (!sponge_file.grind_holds(template.proof_of_work(nonce), bits)) continue;
-        const proof_of_work = transcript.absorb_nonce(.{ .c0 = nonce, .c1 = 0 });
-        assert(sponge_file.grind_holds(proof_of_work, bits));
-        return nonce;
-    }
-    @panic("no grinding nonce");
-}
-
 /// A batch's sumcheck as it goes: its transcript, its messages and challenges, and the running
 /// claim.
 const Rounds = struct {
@@ -307,13 +277,12 @@ const Rounds = struct {
     claim: E,
 
     /// One round of a batching sumcheck, in the transcript order the guest mirrors word for
-    /// word: observe `(g1, g_inf)`, grind for the round's degree two, squeeze the fold challenge,
-    /// record the two words, and advance the running claim through the compressed round
-    /// polynomial. Returns the challenge. Upstream: `absorb_round`.
+    /// word: observe `(g1, g_inf)`, squeeze the fold challenge, record the two words, and
+    /// advance the running claim through the compressed round polynomial. Returns the challenge.
+    /// Upstream: `absorb_round`.
     fn absorb(rounds: *Rounds, message: RoundMessage) E {
         rounds.transcript.observe(message.g1);
         rounds.transcript.observe(message.g_infinity);
-        assert(grind(rounds.transcript, round_grind_bits) == null);
         const challenge = rounds.transcript.sample();
         rounds.batch.message_push(message.g1);
         rounds.batch.message_push(message.g_infinity);

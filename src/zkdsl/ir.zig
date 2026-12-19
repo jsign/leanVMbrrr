@@ -95,5 +95,5 @@ pub const CellRun = union(enum) {
 };
 
 comptime {
-    assert(@sizeOf(LInstr) <= 64);
+    assert(@sizeOf(LInstr) <= 72);
 }

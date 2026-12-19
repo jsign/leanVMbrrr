@@ -341,6 +341,13 @@ fn atom(context: *Context, parser: *Parser, frame: *Frame) Error!?ExprId {
     const s = frame.s;
     if (std.mem.eql(u8, s, "GEN")) return try context.nodes.add_expr(.gen);
     if (text.parse_u128(s)) |n| return try context.nodes.lit(n);
+    if (text.parse_word(s)) |w| return try context.nodes.add_expr(.{ .wide_lit = w });
+    if (text.is_digits(s)) {
+        return context.fail(
+            "the integer literal `{s}` is past `2^192 - 1`, so it spells no word",
+            .{s},
+        );
+    }
     if (s.len >= 2 and s[0] == '[' and s[s.len - 1] == ']') return list(context, parser, frame);
     if (s.len >= 1 and s[s.len - 1] == ']') {
         const open = std.mem.indexOfScalar(u8, s, '[') orelse
@@ -571,10 +578,14 @@ fn call_next(context: *Context, parser: *Parser, frame: *Frame) Error!?ExprId {
         if (key.len == 0 or !text.is_word(key)) {
             return context.fail("invalid keyword argument `{s}`", .{key});
         }
+        const trimmed_value = text.trim(halves.right);
+        if (text.string_literal(trimmed_value) != null) {
+            return context.fail("no keyword takes a string literal: `{s}`", .{trimmed_value});
+        }
         frame.keyword = try context.symbols.intern_format("__kw_{s}", .{key});
         const offset: u32 = @intCast(halves.right.ptr - frame.s.ptr);
         try parser.frames.push(.{
-            .s = text.trim(halves.right),
+            .s = trimmed_value,
             .spans_start = parser.spans.count,
             .ops_start = parser.ops.count,
             .results_start = parser.results.count,
@@ -646,7 +657,8 @@ pub fn parse_const(context: *Context, parser: *Parser, s: []const u8) Error!E {
         const id = entry & ~visited;
         const expr = context.nodes.expr(id);
         const value: E = switch (expr) {
-            .lit => |n| .{ .c0 = n.low, .c1 = n.high },
+            .lit => |n| .{ .c0 = n.low, .c1 = n.high, .c2 = 0 },
+            .wide_lit => |w| w,
             .gen => E.generator,
             .gpow => |k| E.from_k(k_pow(K.generator, k.get())),
             .add, .mul => |pair| if (entry & visited == 0) {

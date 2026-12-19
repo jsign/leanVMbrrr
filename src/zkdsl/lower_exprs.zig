@@ -129,7 +129,7 @@ fn expr_start(l: *Lowerer, f: *Expr) Error!void {
     // A wholly compile-time expression is one pooled `SET`.
     if (try eval_file.try_field_const(l, e)) |v| return frames.ret_off(l, try l.const_cell(v));
     switch (l.expr(e)) {
-        .lit, .gen, .gpow => unreachable,
+        .lit, .wide_lit, .gen, .gpow => unreachable,
         .gen_pow => |x| {
             const k = try eval_file.gpow_exp(l, x);
             return frames.ret_off(l, try l.const_cell(lower.gpow_e(k)));
@@ -487,9 +487,10 @@ fn heap_index_constant(l: *Lowerer, f: *HeapAddr, known: Known, c: E, plain_int:
     assert(l.code.count >= l.code_start);
     if (known.diverging_readings()) |d| {
         return l.fail("heap index reads as the integer {d} but as the field constant " ++
-            "0x{x}:0x{x}, so it " ++
+            "0x{x}:0x{x}:0x{x}, so it " ++
             "would name two different cells. Write `buf[GEN ** k]` for cell k", .{
             d.n,
+            c.c2,
             c.c1,
             c.c0,
         });
@@ -506,10 +507,11 @@ fn heap_index_constant(l: *Lowerer, f: *HeapAddr, known: Known, c: E, plain_int:
         }
         return frames.replace(l, .{ .heap_base = .{ .arr = f.arr, .extra = k, .span = f.span } });
     }
-    return l.fail("heap index folds to the field constant 0x{x}:0x{x}, which is not a g-power " ++
-        "up to " ++
+    return l.fail("heap index folds to the field constant 0x{x}:0x{x}:0x{x}, which is not a " ++
+        "g-power up to " ++
         "g^{d}, so it names no heap cell (did an integer index leak in from a " ++
         "StackBuf conversion?)", .{
+        c.c2,
         c.c1,
         c.c0,
         lower.fold_max,

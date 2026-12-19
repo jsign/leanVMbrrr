@@ -145,7 +145,7 @@ fn expect_witness(harness: *Harness, case: Workload) !void {
     var claims_buffer: [1 << 20]u8 = undefined;
     const claims = node.claims.to_bytes(&claims_buffer);
     try std.testing.expectEqualSlices(u8, case.output.claims, claims);
-    var claim_buffer: [16 * (64 + 1)]u8 = undefined;
+    var claim_buffer: [24 * (64 + 1)]u8 = undefined;
     const claim = proof_file.encode_claim(
         node.witness.claim.point_slice(),
         node.witness.claim.value,
@@ -158,7 +158,7 @@ fn expect_witness(harness: *Harness, case: Workload) !void {
 fn expect_verdicts(harness: *Harness, output: *const Output) !void {
     const gpa = std.testing.allocator;
     const guest = harness.guest;
-    assert(output.proof.len > 16 * (guest.bytecode_vars + 1));
+    assert(output.proof.len > 24 * (guest.bytecode_vars + 1));
     assert(output.claims.len >= 17);
     const claims = AggregateClaims.from_bytes(output.claims).?;
     var received: AggregateProof = undefined;
@@ -177,7 +177,7 @@ fn expect_verdicts(harness: *Harness, output: *const Output) !void {
     const flipped = try gpa.dupe(u8, output.proof);
     defer gpa.free(flipped);
     // A byte of the deferred claim, then one of the VM proof's stream.
-    for ([_]u64{ 3, 16 * (guest.bytecode_vars + 1) + 4 + 16 * 40 + 5 }) |position| {
+    for ([_]u64{ 3, 24 * (guest.bytecode_vars + 1) + 4 + 24 * 40 + 5 }) |position| {
         flipped[@intCast(position)] ^= 0x10;
         const decoded = received.from_bytes(guest, flipped);
         const memory = harness.verifier_memory;
@@ -239,14 +239,16 @@ fn expect_other_claims_rejected(
     claims: *const AggregateClaims,
 ) !void {
     const memory = harness.verifier_memory;
-    const zero: [32]u8 = @splat(0);
+    const zero_root: [32]u8 = @splat(0);
     var other = claims.*;
-    other.da_commitment = &zero;
+    other.da_commitment = &zero_root;
     assert(!other.equal(claims));
     try std.testing.expect(!received.verify(harness.guest, &other, memory));
+    const zero_pk: [lean_xmss.public_key_bytes]u8 = @splat(0);
+    const zero_msg: lean_xmss.Message = @splat(0);
     const claim: aggregation.LeanXmssClaim = .{
-        .public_key = .from_bytes(&zero),
-        .message = zero,
+        .public_key = .from_bytes(&zero_pk),
+        .message = zero_msg,
     };
     var unsorted = claims.*;
     unsorted.lean_xmss = &.{ claim, claim };
@@ -382,12 +384,17 @@ fn expect_signature_refusals(harness: *Harness, recorded: *const Recorded) !void
     assert(recorded.sphincs.lean_sphincs.len > 0);
     const xmss = try gpa.create(RawLeanXmss);
     defer gpa.destroy(xmss);
-    xmss.public_key = .from_bytes(&@as([32]u8, @splat(0)));
+    xmss.public_key = .from_bytes(&@as([lean_xmss.public_key_bytes]u8, @splat(0)));
     xmss.message = message();
     const randomizer = for (0..256) |byte| {
         const candidate: lean_xmss.Randomizer = @splat(@intCast(byte));
-        const public_param = &xmss.public_key.public_param;
-        const digest = lean_xmss.wots.message_digest(public_param, 0, candidate, &xmss.message);
+        const digest = lean_xmss.wots.message_digest(.{
+            .randomizer = &candidate,
+            .public_param = &xmss.public_key.public_param,
+            .root = &xmss.public_key.merkle_root,
+            .leaf_index = 0,
+            .message = &xmss.message,
+        });
         if (lean_xmss.wots.codeword(&digest) == null) break candidate;
     } else unreachable;
     // Leaf index 0, the randomizer, zero chain values, a zero path.
@@ -512,7 +519,11 @@ test "aggregation: a deferred claim's value is the bytecode's evaluation" {
     var points: [2][64]E = undefined;
     var state: u64 = 11;
     for (points[0][0..guest.bytecode_vars]) |*coordinate| {
-        coordinate.* = .{ .c0 = test_word(&state), .c1 = test_word(&state) };
+        coordinate.* = .{
+            .c0 = test_word(&state),
+            .c1 = test_word(&state),
+            .c2 = test_word(&state),
+        };
     }
     @memset(points[1][0..guest.bytecode_vars], E.zero);
     const memory = harness.verifier_memory;
@@ -592,17 +603,18 @@ test "aggregation: forged hints fail the guest's run" {
     defer gpa.destroy(recorded);
     try recorded.read_from(gpa, harness);
     defer recorded.deinit(gpa);
-    // A leanSPHINCS signature's digest and openings are bound: the digest's unused bytes off by
-    // one, a FORS node and its sibling the other way, or another counter.
+    // A leanSPHINCS signature's digest and openings are bound: an index part, a FORS sibling,
+    // or a layer counter changed fails the guest's run.
     const sphincs: Node = .{ .lean_sphincs = recorded.sphincs.lean_sphincs[0..1] };
+    try expect_forgery_rejected(harness, sphincs, .{ .name = .sp_junk, .edit = .add_one });
+    try expect_forgery_rejected(harness, sphincs, .{ .name = .sp_fors_sibs, .edit = .add_one });
     try expect_forgery_rejected(harness, sphincs, .{
-        .name = .sp_unused,
+        .name = .sp_ctr,
+        .entry = 1,
         .edit = .times_generator,
     });
-    try expect_forgery_rejected(harness, sphincs, .{ .name = .sp_fors_nodes, .edit = .swap });
     try expect_forgery_rejected(harness, sphincs, .{
-        .name = .sp_counter,
-        .entry = 1,
+        .name = .sp_index_windows,
         .edit = .times_generator,
     });
     // A leanXMSS signature's leaf index and codeword are bound: another index, a path window
@@ -706,20 +718,20 @@ fn expect_mixed_leaf(harness: *Harness, recorded: *const Recorded) !void {
     assert(harness.arena.used == 0);
     assert(recorded.sphincs.lean_sphincs.len >= 3);
     const secret_key: lean_sphincs.SecretKey = @splat(77);
-    const scratch = try gpa.create(lean_sphincs.Scratch);
-    defer gpa.destroy(scratch);
-    const public_key = lean_sphincs.key_gen(&secret_key, scratch);
+    const expanded = try gpa.create(lean_sphincs.ExpandedSecretKey);
+    defer gpa.destroy(expanded);
+    const sign_scratch = try gpa.create(lean_sphincs.SignScratch);
+    defer gpa.destroy(sign_scratch);
+    expanded.init(&secret_key);
+    defer expanded.wipe();
+    const public_key = expanded.public_key();
     const sphincs = try gpa.alloc(RawLeanSphincs, 5);
     defer gpa.free(sphincs);
     @memcpy(sphincs[0..3], recorded.sphincs.lean_sphincs[0..3]);
     for (sphincs[3..], [_]u8{ 3, 9 }) |*raw, tag| {
         for (&raw.message, 0..) |*byte, i| byte.* = tag *% @as(u8, @intCast(i + 1));
         raw.public_key = public_key;
-        const signing: lean_sphincs.Signing = .{
-            .secret_key = &secret_key,
-            .message = &raw.message,
-        };
-        lean_sphincs.sign(signing, scratch, &raw.signature);
+        expanded.sign(&raw.message, sign_scratch, &raw.signature);
     }
     try harness.aggregate(.{ .lean_xmss = recorded.xmss.lean_xmss[0..3], .lean_sphincs = sphincs });
     const claims = &harness.node.claims;

@@ -1,6 +1,6 @@
 //! The aggregate, its wire format and its native verification.
 //!
-//! Wire format: the deferred claim (each coordinate of its point, then its value, as two `u64`
+//! Wire format: the deferred claim (each coordinate of its point, then its value, as three `u64`
 //! limbs, all little-endian), then the VM proof, the rest of the bytes. The point's length is
 //! the guest's `bytecode_vars`, so it is not sent.
 //!
@@ -22,7 +22,7 @@ const AggregateClaims = aggregation.AggregateClaims;
 const Guest = guest_file.Guest;
 
 const bytecode_vars_max = guest_file.bytecode_vars_max;
-const element_bytes = 16;
+const element_bytes = 24;
 
 /// A proof of some `AggregateClaims`, which travel separately: `verify` checks it against the
 /// claims the receiver expects. Its VM proof borrows the bytes slice it was built from or decoded
@@ -148,25 +148,25 @@ pub fn decode(bytes: []const u8, vars: u32) ?Decoded {
     return result;
 }
 
-// Upstream: `the_wire_layout_is_pinned`, `tests.rs:102`.
+// Upstream: `the_wire_layout_is_pinned`, `tests.rs`.
 test "aggregation: the wire layout is pinned" {
-    const point = [_]E{ .{ .c0 = 1, .c1 = 2 }, .{ .c0 = 4, .c1 = 5 } };
-    const value: E = .{ .c0 = 6, .c1 = 7 };
+    const point = [_]E{ .{ .c0 = 1, .c1 = 2, .c2 = 3 }, .{ .c0 = 4, .c1 = 5, .c2 = 6 } };
+    const value: E = .{ .c0 = 7, .c1 = 8, .c2 = 9 };
     const vm_proof = [_]u8{ 9, 8, 7 };
-    var buffer: [64]u8 = undefined;
+    var buffer: [96]u8 = undefined;
     const claim_bytes = encode_claim(&point, value, &buffer);
     @memcpy(buffer[claim_bytes.len..][0..3], &vm_proof);
     const bytes = buffer[0 .. claim_bytes.len + 3];
-    var expected: [8 * 6 + 3]u8 = undefined;
-    for ([_]u64{ 1, 2, 4, 5, 6, 7 }, 0..) |word, index| {
+    var expected: [8 * 9 + 3]u8 = undefined;
+    for ([_]u64{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }, 0..) |word, index| {
         std.mem.writeInt(u64, expected[8 * index ..][0..8], word, .little);
     }
-    expected[48..].* = vm_proof;
+    expected[72..].* = vm_proof;
     try std.testing.expectEqualSlices(u8, &expected, bytes);
     const decoded = decode(bytes, 2).?;
-    try std.testing.expectEqualSlices(u8, bytes[0..32], decoded.point);
-    try std.testing.expectEqualSlices(u8, bytes[32..48], decoded.value);
+    try std.testing.expectEqualSlices(u8, bytes[0..48], decoded.point);
+    try std.testing.expectEqualSlices(u8, bytes[48..72], decoded.value);
     try std.testing.expectEqualSlices(u8, &vm_proof, decoded.proof);
     // Shorter than the claim fails whatever it claims.
-    try std.testing.expectEqual(null, decode(bytes[0 .. 16 * 3 - 1], 2));
+    try std.testing.expectEqual(null, decode(bytes[0 .. 24 * 3 - 1], 2));
 }

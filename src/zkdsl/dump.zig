@@ -75,13 +75,14 @@ fn op_record(op: *const isa.Op) [record_words]u32 {
     switch (op.*) {
         .xor => |t| r[0..4].* = .{ 0, t.a, t.b, t.c },
         .mul => |t| r[0..4].* = .{ 1, t.a, t.b, t.c },
-        .set => |s| r[0..6].* = .{ 2, s.o, low(s.k.c0), high(s.k.c0), low(s.k.c1), high(s.k.c1) },
+        .set => |s| r[0..8].* = .{
+            2, s.o, low(s.k.c0), high(s.k.c0), low(s.k.c1), high(s.k.c1), low(s.k.c2), high(s.k.c2),
+        },
         .deref => |d| r[0..5].* = .{ 3, d.o1, d.o2, d.o3, @backingInt(d.mode) },
         .jump => |j| r[0..4].* = .{ 4, j.oc, j.od, j.of },
         .keccak => |k| {
             r[0..9].* = .{ 5, k.m[0], k.m[1], k.m[2], k.m[3], k.tail, k.b8, k.cap, k.out };
-            r[9..11].* = .{ @intFromBool(k.in_odd), @intFromBool(k.out_odd) };
-            r[11] = @backingInt(k.out_cells);
+            r[9..12].* = .{ k.x[0], k.x[1], @intCast(k.flags.word().?) };
         },
     }
     assert(r[0] <= 5);

@@ -10,6 +10,7 @@ const stdx = @import("../stdx.zig");
 const field = @import("../field.zig");
 const ast = @import("ast.zig");
 const ir = @import("ir.zig");
+const text = @import("text.zig");
 const lower = @import("lower.zig");
 const scope_file = @import("scope.zig");
 const walks_file = @import("walks.zig");
@@ -71,10 +72,7 @@ pub fn call_step(l: *Lowerer, f: *Call) Error!void {
         },
     }
     if (is_keccak(l, f.callee)) {
-        return l.fail(
-            "{s} is a statement: it writes the state or the digest into its `out` run",
-            .{l.text(f.callee)},
-        );
+        return l.fail("{s} is a statement: it returns nothing", .{l.text(f.callee)});
     }
     try check_returns(l, f.callee, f.n_ret);
     const def = l.def_of(f.callee);
@@ -213,7 +211,7 @@ fn const_arg(l: *Lowerer, a: ExprId) Error!?ExprId {
     assert(a < l.context.nodes.exprs.count);
     assert(l.code.count >= l.code_start);
     return switch (l.expr(a)) {
-        .lit, .gpow => a,
+        .lit, .wide_lit, .gpow => a,
         .gen => try l.context.nodes.add_expr(.{ .gpow = .from(1) }),
         else => {
             const k = try eval_file.try_const_int(l, a) orelse return null;
@@ -299,6 +297,10 @@ fn specialization_name(
     for (substitutions) |substitution| {
         const printed = switch (l.expr(substitution.to)) {
             .lit => |n| writer.print("_L{d}", .{n.get()}),
+            .wide_lit => |w| blk: {
+                var decimal_buffer: [64]u8 = undefined;
+                break :blk writer.print("_L{s}", .{text.word_decimal(w, &decimal_buffer)});
+            },
             .gpow => |k| writer.print("_G{d}", .{k.get()}),
             else => unreachable,
         };

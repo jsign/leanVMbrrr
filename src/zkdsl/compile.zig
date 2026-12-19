@@ -132,8 +132,8 @@ fn setup(l: *Lowerer, output: *Output, program: ast.Ast) Error!void {
             .{},
         )
     ];
-    if (l.context.nodes.has_const_params(&main)) return l.context.fail(
-        "main cannot take Const parameters",
+    if (main.params.len > 0) return l.context.fail(
+        "`main` takes no parameters: it has no caller, so nothing writes them",
         .{},
     );
     if (main.inline_) return l.context.fail("main cannot be `@inline`", .{});
@@ -245,6 +245,7 @@ fn begin_function(l: *Lowerer, func: ast.Func, own_start: u32) Error!void {
     const params = nodes.param_list(func.params);
     l.scope.clear();
     l.heap_sizes.clear();
+    l.zero_cells.clear();
     l.pending.truncate(0);
     l.rebound.truncate(0);
     l.inline_calls.truncate(0);
@@ -411,7 +412,7 @@ const Assembler = struct {
 
     fn gpow(k: u64) E {
         assert(K.generator.word == 2);
-        assert(@sizeOf(E) == 16);
+        assert(@sizeOf(E) == 24);
         return E.from_k(parse_expr_file.k_pow(K.generator, k));
     }
 

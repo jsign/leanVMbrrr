@@ -38,9 +38,9 @@ const pad_last: u8 = 0x80;
 const exponent_bits_max = isa.dump.exponent_bits_max;
 
 /// The last rate lane of a 64-byte message's one block. Upstream: `two_to_one_close`.
-pub const two_to_one_close: E = .{ .c0 = 0x80 << 56, .c1 = 0 };
+pub const two_to_one_close: E = .{ .c0 = 0x80 << 56, .c1 = 0, .c2 = 0 };
 /// A cell holding the padding's first byte. Upstream: `keccak_pad_value`.
-const pad_value: E = .{ .c0 = pad_first, .c1 = 0 };
+const pad_value: E = .{ .c0 = pad_first, .c1 = 0, .c2 = 0 };
 
 /// The five cells `[pad, 0, 0, 0, 0]` every `keccak` of the scope shares. Upstream:
 /// `keccak_pad_run`.
@@ -58,6 +58,13 @@ pub fn keccak_pad_run(l: *Lowerer) Error!Off {
     l.scope.keccak_pad = o;
     assert(l.next >= o + 5);
     return o;
+}
+
+/// The shared run of four zero cells, inside `keccak_pad_run`. Upstream: `keccak_zero_run`.
+pub fn keccak_zero_run(l: *Lowerer) Error!Off {
+    const pad = try keccak_pad_run(l);
+    assert(l.next >= pad + 5);
+    return pad + 1;
 }
 
 /// A statement-position builtin, or a call that discards its returns. Upstream: `lower_builtin`,
@@ -134,8 +141,8 @@ fn builtin_hint(l: *Lowerer, f: *Builtin) Error!void {
     const name = l.text(f.callee);
     switch (f.kind) {
         .decompose => {
-            if (f.nbits > 128) return l.fail(
-                "{s} reads {d} bits of a 128-bit word",
+            if (f.nbits > 192) return l.fail(
+                "{s} reads {d} bits of a 192-bit word",
                 .{ name, f.nbits },
             );
             try l.pending.push(
@@ -236,6 +243,11 @@ fn builtin_start(l: *Lowerer, f: *Builtin) Error!void {
         name,
         "keccak_cells",
     )) return frames.replace(l, .{ .keccak_cells = .{ .args = f.args } });
+    if (std.mem.eql(
+        u8,
+        name,
+        "keccak_row",
+    )) return frames.replace(l, .{ .keccak_row = .{ .args = f.args } });
     if (std.mem.eql(u8, name, "assert_in_k")) {
         if (args.len != 2) return l.fail("assert_in_k(a, b) takes two scalar cells", .{});
         f.state = .in_k_a;
@@ -246,7 +258,7 @@ fn builtin_start(l: *Lowerer, f: *Builtin) Error!void {
         f.state = .gpow;
         return frames.push(l, .{ .expr = .{ .e = args[0] } });
     }
-    if (std.mem.eql(u8, name, "hint_f128_limbs")) return limbs_start(l, f);
+    if (std.mem.eql(u8, name, "hint_limbs")) return limbs_start(l, f);
     // A call statement discards the callee's returns into cells nothing reads.
     const n_ret: u32 = if (l.def_of(f.callee)) |def| def.return_shapes.len else 0;
     f.state = .call;
@@ -267,8 +279,8 @@ fn windows_start(l: *Lowerer, f: *Builtin) Error!void {
     f.start = try eval_file.const_index(l, args[2]);
     f.width = try eval_file.const_index(l, args[3]);
     f.count = try eval_file.const_index(l, args[4]);
-    if (f.width < 1 or f.width > 16 or @as(u64, f.start) + @as(u64, f.width) * f.count > 128) {
-        return l.fail("{s}: windows of 1..=16 bits inside a 128-bit word", .{name});
+    if (f.width < 1 or f.width > 16 or @as(u64, f.start) + @as(u64, f.width) * f.count > 192) {
+        return l.fail("{s}: windows of 1..=16 bits inside a 192-bit word", .{name});
     }
     f.at = if (args.len == 6) try eval_file.const_index(l, args[5]) else 0;
     f.kind = .windows;
@@ -309,15 +321,15 @@ fn limbs_start(l: *Lowerer, f: *Builtin) Error!void {
     assert(l.code.count >= l.code_start);
     const args = l.list(f.args);
     if (args.len != 2) return l.fail(
-        "hint_f128_limbs takes two arguments, `(dest, value)`, got {d}",
+        "hint_limbs takes two arguments, `(dest, value)`, got {d}",
         .{args.len},
     );
     try l.check_bound(args[0]);
-    const run = l.stack_of(args[0]) orelse return l.fail("hint_f128_limbs writes 1..=2 frame " ++
+    const run = l.stack_of(args[0]) orelse return l.fail("hint_limbs writes 1..=3 frame " ++
         "cells, so its " ++
         "destination must be a StackBuf, got `{s}`", .{try l.debug(0, args[0])});
-    if (run.size < 1 or run.size > 2) return l.fail(
-        "hint_f128_limbs destination must have 1..=2 cells",
+    if (run.size < 1 or run.size > 3) return l.fail(
+        "hint_limbs destination must have 1..=3 cells",
         .{},
     );
     f.base = run.base;
@@ -474,54 +486,57 @@ pub fn deref_run(
     assert(options.len < 1 << 31);
 }
 
-/// The last `n` cells of a previous state `e`, in frame cells, or none. Upstream: `prev_state`.
-pub const PrevState = struct {
+/// Cells `from..len` of `run`, which must hold `len` cells (else fail with `what`), as
+/// consecutive frame cells. Upstream: `exact_run`.
+pub fn exact_run(l: *Lowerer, run: ir.CellRun, len: u32, from: u32, what: []const u8) Error!Off {
+    assert(from <= len);
+    assert(l.code.count >= l.code_start);
+    return switch (run) {
+        .stack => |s| if (s.len == len) s.base + from else l.fail("{s}", .{what}),
+        .heap => |h| if (h.len == len)
+            heap_to_stack(l, h.ptr, h.lo + from, len - from)
+        else
+            l.fail("{s}", .{what}),
+    };
+}
+
+/// Cells `from..13` of the state `e` (a 13-cell run or a pointer to one). Upstream: `state_run`.
+pub const StateRun = struct {
     e: ExprId,
-    n: u32,
+    from: u32,
     started: bool = false,
 };
 
-pub fn prev_state_step(l: *Lowerer, f: *PrevState) Error!void {
+pub fn state_run_step(l: *Lowerer, f: *StateRun) Error!void {
     assert(l.frames.count > 0);
     assert(l.code.count >= l.code_start);
+    const what = "a keccak state is a 13-cell run, or a pointer to one";
     if (!f.started) {
         f.started = true;
         const node = l.expr(f.e);
-        if (node != .variable and node != .slice) {
-            l.r_opt = null;
-            return frames.finish(l);
+        if (node == .slice or (node == .variable and l.stack_of(f.e) != null)) {
+            return frames.push(l, .{ .cell_run = .{ .e = f.e } });
         }
-        return frames.push(l, .{ .cell_run = .{ .e = f.e } });
+        if (node == .list_lit or node == .list_comp) return l.fail(what, .{});
+        const lo = try l.context.nodes.lit(0);
+        const hi = try l.context.nodes.lit(state_cells);
+        const slice = try l.context.nodes.add_expr(.{ .slice = .{
+            .base = f.e,
+            .lo = lo,
+            .hi = hi,
+        } });
+        return frames.push(l, .{ .cell_run = .{ .e = slice } });
     }
-    l.r_opt = switch (l.r_run) {
-        .stack => |s| if (s.len >= state_cells)
-            s.base + state_cells - f.n
-        else if (s.len == f.n) s.base else null,
-        .heap => |h| if (h.len == state_cells or h.len == f.n) try heap_to_stack(
-            l,
-            h.ptr,
-            h.lo + h.len - f.n,
-            f.n,
-        ) else null,
-    };
-    return frames.finish(l);
+    const base = try exact_run(l, l.r_run, state_cells, f.from, what);
+    return frames.ret_off(l, base);
 }
 
 /// Where a `keccak` writes. Upstream: `keccak_out`.
 pub const KeccakOutFrame = struct {
     e: ExprId,
+    state: bool,
     started: bool = false,
 };
-
-fn out_cells(len: u32) isa.OutCells {
-    assert(len >= 1);
-    assert(len == 1 or len == 2 or len >= state_cells);
-    return switch (len) {
-        1 => .one,
-        2 => .two,
-        else => .all,
-    };
-}
 
 pub fn keccak_out_step(l: *Lowerer, f: *KeccakOutFrame) Error!void {
     assert(l.frames.count > 0);
@@ -530,41 +545,41 @@ pub fn keccak_out_step(l: *Lowerer, f: *KeccakOutFrame) Error!void {
         f.started = true;
         return frames.push(l, .{ .cell_run = .{ .e = f.e } });
     }
+    const want: u32 = if (f.state) state_cells else 2;
     switch (l.r_run) {
-        .stack => |s| if (s.len == 1 or s.len == 2 or s.len >= state_cells) {
-            l.r_out = .{ .state = s.base, .cells = out_cells(s.len), .heap = null };
+        .stack => |s| if (s.len == want) {
+            l.r_out = .{ .run = s.base, .cells = s.len, .heap = null };
             return frames.finish(l);
         },
-        .heap => |h| if (h.len == 1 or h.len == 2 or h.len == state_cells) {
+        .heap => |h| if (h.len == want) {
             l.r_out = .{
-                .state = try l.alloc_stack(h.len),
-                .cells = out_cells(h.len),
+                .run = try l.alloc_stack(h.len),
+                .cells = h.len,
                 .heap = .{ .ptr = h.ptr, .lo = h.lo },
             };
             return frames.finish(l);
         },
     }
-    return l.fail(
-        "a keccak destination is a 13-cell run (the state), a 2-cell run (the digest) or a " ++
-            "1-cell run (its first cell)",
-        .{},
-    );
+    if (f.state) return l.fail("a keccak state is written to a 13-cell run", .{});
+    return l.fail("a keccak destination is a 2-cell run (the digest)", .{});
 }
 
-/// Copy what `keccak_out` promised out of the state it wrote. Upstream: `keccak_finish`.
+/// Copy what `keccak_out` promised to a heap destination. Upstream: `keccak_finish`.
 pub fn keccak_finish(l: *Lowerer, out: KeccakOut) Error!void {
     assert(l.code.count >= l.code_start);
     assert(l.frames.count <= lower.lower_depth_max);
     const heap = out.heap orelse return;
     try deref_run(
         l,
-        .{ .ptr = heap.ptr, .lo = heap.lo, .len = out.cells.cells(), .run = out.state },
+        .{ .ptr = heap.ptr, .lo = heap.lo, .len = out.cells, .run = out.run },
     );
 }
 
 pub const Keccak = @import("lower_keccak.zig").Keccak;
 pub const KeccakCells = @import("lower_keccak.zig").KeccakCells;
-pub const PadTail = @import("lower_keccak.zig").PadTail;
+pub const KeccakRow = @import("lower_keccak.zig").KeccakRow;
+pub const ValueSlot = @import("lower_keccak.zig").ValueSlot;
 pub const keccak_step = @import("lower_keccak.zig").keccak_step;
 pub const keccak_cells_step = @import("lower_keccak.zig").keccak_cells_step;
-pub const pad_tail_step = @import("lower_keccak.zig").pad_tail_step;
+pub const keccak_row_step = @import("lower_keccak.zig").keccak_row_step;
+pub const value_slot_step = @import("lower_keccak.zig").value_slot_step;

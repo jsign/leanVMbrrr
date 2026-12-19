@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const stdx = @import("../stdx.zig");
+const field = @import("../field.zig");
 const assert = stdx.assert;
 
 /// The bytes of `s` that sit outside every `(...)`/`[...]` group and every string literal, with
@@ -411,6 +412,65 @@ pub fn parse_u128(s: []const u8) ?u128 {
     return value;
 }
 
+/// Whether `s` is non-empty and consists solely of ASCII decimal digits.
+pub fn is_digits(s: []const u8) bool {
+    assert(s.len < 1 << 32);
+    if (s.len == 0) return false;
+    for (s) |c| {
+        if (c < '0' or c > '9') return false;
+    }
+    return true;
+}
+
+/// The word whose bits a decimal integer below `2^192` spells, `c0` its low 64 bits.
+/// Upstream: `field::parse_word`.
+pub fn parse_word(s: []const u8) ?field.E {
+    assert(s.len < 1 << 32);
+    if (s.len == 0) return null;
+    var limbs = [3]u64{ 0, 0, 0 };
+    for (s) |c| {
+        if (c < '0' or c > '9') return null;
+        var carry: u128 = c - '0';
+        for (&limbs) |*limb| {
+            const v = @as(u128, limb.*) * 10 + carry;
+            limb.* = @truncate(v);
+            carry = v >> 64;
+        }
+        if (carry != 0) return null;
+    }
+    return .{ .c0 = limbs[0], .c1 = limbs[1], .c2 = limbs[2] };
+}
+
+/// The decimal integer whose bits spell a word: the inverse of `parse_word`.
+/// Upstream: `field::decimal` / `word_literal`.
+pub fn word_decimal(w: field.E, buffer: *[64]u8) []const u8 {
+    const chunk_base: u128 = 10_000_000_000_000_000_000;
+    var limbs = [3]u64{ w.c2, w.c1, w.c0 };
+    var chunks: [4]u128 = undefined;
+    var count: u32 = 0;
+    for (0..4) |_| {
+        var rem: u128 = 0;
+        for (&limbs) |*limb| {
+            const v = (rem << 64) | @as(u128, limb.*);
+            limb.* = @intCast(v / chunk_base);
+            rem = v % chunk_base;
+        }
+        chunks[count] = rem;
+        count += 1;
+        if (limbs[0] == 0 and limbs[1] == 0 and limbs[2] == 0) break;
+    }
+    assert(count >= 1 and count <= 4);
+    var writer: std.Io.Writer = .fixed(buffer);
+    count -= 1;
+    writer.print("{d}", .{chunks[count]}) catch unreachable;
+    while (count > 0) {
+        count -= 1;
+        writer.print("{d:0>19}", .{chunks[count]}) catch unreachable;
+    }
+    assert(writer.end > 0);
+    return writer.buffered();
+}
+
 test "zkdsl: the line scanners skip brackets and strings" {
     const halves = split_once_top("f(a == b) == \"x==y\" == c", "==").?;
     try std.testing.expectEqualStrings("f(a == b) ", halves.left);
@@ -428,4 +488,21 @@ test "zkdsl: the line scanners skip brackets and strings" {
     try std.testing.expect(!whole_call("f(a) * g(b)"));
     try std.testing.expectEqual(null, parse_u128("340282366920938463463374607431768211456"));
     try std.testing.expectEqual(5, parse_u128("+5").?);
+    const two_128 = parse_word("340282366920938463463374607431768211456").?;
+    try std.testing.expect(two_128.equal(.{ .c0 = 0, .c1 = 0, .c2 = 1 }));
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "340282366920938463463374607431768211456",
+        word_decimal(two_128, &buf),
+    );
+    const max192: field.E = .{
+        .c0 = std.math.maxInt(u64),
+        .c1 = std.math.maxInt(u64),
+        .c2 = std.math.maxInt(u64),
+    };
+    try std.testing.expect(parse_word(word_decimal(max192, &buf)).?.equal(max192));
+    try std.testing.expectEqual(
+        null,
+        parse_word("6277101735386680763835789423207666416102355444464034512896"),
+    );
 }

@@ -471,7 +471,8 @@ fn touched(op: ir.LOp, cell: Off) bool {
         .copy => |c| c.src == cell or c.one == cell or c.dst == cell,
         .deref => |d| d.o1 == cell,
         .slot => |s| s.x == cell,
-        .jump, .keccak => false,
+        .jump => false,
+        .keccak => |k| cell >= k.out and cell - k.out < k.flags.written(),
     };
 }
 

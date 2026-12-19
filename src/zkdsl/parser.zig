@@ -40,14 +40,14 @@ pub const Replacement = struct { name: []const u8, value: []const u8 };
 
 /// Every name the lowering resolves before it looks for a user function. Upstream: `BUILTINS`.
 pub const builtins = [_][]const u8{
-    "GEN",                   "log",                          "print",
-    "range",                 "unroll",                       "mul_range",
-    "addr",                  "assert_in_k",                  "assert_gpow",
-    "keccak",                "keccak_cells",                 "const",
-    "hint_decompose_bits",   "hint_decompose_bits_exponent", "hint_decompose_digits_exponent",
-    "hint_windows_exponent", "hint_f128_limbs",              "hint_log2_ceil",
-    "hint_witness",          "len",                          "match",
-    "HeapBuf",               "StackBuf",
+    "GEN",                            "log",                   "print",
+    "range",                          "unroll",                "mul_range",
+    "addr",                           "assert_in_k",           "assert_gpow",
+    "keccak",                         "keccak_cells",          "keccak_row",
+    "const",                          "hint_decompose_bits",   "hint_decompose_bits_exponent",
+    "hint_decompose_digits_exponent", "hint_windows_exponent", "hint_limbs",
+    "hint_log2_ceil",                 "hint_witness",          "len",
+    "match",                          "HeapBuf",               "StackBuf",
 };
 
 fn is_builtin(name: []const u8) bool {
@@ -55,7 +55,7 @@ fn is_builtin(name: []const u8) bool {
     for (builtins) |builtin| {
         if (std.mem.eql(u8, builtin, name)) return true;
     }
-    assert(builtins.len == 23);
+    assert(builtins.len == 24);
     return false;
 }
 
@@ -101,7 +101,7 @@ pub const Parser = struct {
     points: [points_max]u32,
     names: [points_max]u32,
 
-    pub const points_max = 1024;
+    pub const points_max = 4096;
 };
 
 /// Parse `source` with `replacements` substituted first. Upstream: `parse_with_replacements`.
@@ -391,7 +391,7 @@ fn constant(context: *Context, parser: *Parser, options: struct {
         context.locate(at);
         return e;
     };
-    try set_constant(context, parser, name, try print_bytes(parser, "{d}", .{f128_int(value)}));
+    try set_constant(context, parser, name, try print_word(parser, value));
 }
 
 fn set_constant(context: *Context, parser: *Parser, name: Sym, value: []const u8) Error!void {
@@ -401,13 +401,13 @@ fn set_constant(context: *Context, parser: *Parser, name: Sym, value: []const u8
     assert(context.symbols.spans.count > name);
 }
 
-/// The integer whose bits spell a word's coefficients. Upstream: `int`, as `f128_literal` prints
-/// it.
-pub fn f128_int(value: E) u128 {
-    const result = @as(u128, value.c1) << 64 | value.c0;
-    assert(@as(u64, @truncate(result)) == value.c0);
-    assert(@as(u64, @truncate(result >> 64)) == value.c1);
-    return result;
+fn print_word(parser: *Parser, value: E) Error![]const u8 {
+    assert(parser.at <= parser.lines.count);
+    var buffer: [64]u8 = undefined;
+    const printed = text.word_decimal(value, &buffer);
+    const start = try parser.bytes.append_slice(printed);
+    assert(printed.len <= buffer.len);
+    return parser.bytes.items[start..][0..printed.len];
 }
 
 fn print_bytes(parser: *Parser, comptime format: []const u8, arguments: anytype) Error![]const u8 {
@@ -469,9 +469,23 @@ fn constant_array(
         return context.exhausted.fail("const_array_elements_max");
     const first = context.nodes.values.count;
     const name_text = context.text(options.name);
-    for (0..cut + 1) |index| {
+    var count: u32 = cut + 1;
+    // Python accepts `[]` and one trailing comma, which leave one empty part at the end.
+    if (count > 0) {
+        const last = text.trim(text.part(options.inner, parser.points[0..cut], count - 1));
+        if (last.len == 0) count -= 1;
+    }
+    for (0..count) |index| {
         const piece = text.trim(text.part(options.inner, parser.points[0..cut], @intCast(index)));
-        if (piece.len == 0) continue;
+        if (piece.len == 0) {
+            return fail_at(
+                context,
+                options.line,
+                "global constant array `{s}`: an empty element, which Python reads as " ++
+                    "a syntax error",
+                .{name_text},
+            );
+        }
         const element = try array_element(context, parser, piece) orelse {
             try prefix_message(context, "global constant array `{s}`: ", .{name_text});
             context.locate(options.line);
@@ -489,7 +503,7 @@ fn array_element(context: *Context, parser: *Parser, piece: []const u8) Error!?E
     assert(context.message_len <= context.message.len);
     assert(context.nodes.exprs.count <= context.nodes.exprs.items.len);
     if (eval_const_int(context, parser, piece)) |n| {
-        return .{ .c0 = @truncate(n), .c1 = @truncate(n >> 64) };
+        return .{ .c0 = @truncate(n), .c1 = @truncate(n >> 64), .c2 = 0 };
     } else |e| if (e == error.LimitExceeded) return e;
     if (try is_int_arith_text(context, parser, piece)) {
         context.fail("`{s}` overflows a u128, goes negative or divides by zero", .{piece}) catch {};
@@ -1129,9 +1143,9 @@ fn hint_witness_statement(
 /// Upstream: `stream_name`.
 fn stream_name(context: *Context, source: []const u8) Error![]const u8 {
     const name = text.string_literal(source) orelse
-        return context.fail("hint_witness's stream name is a string literal: \"name\"", .{});
+        return context.fail("a stream name is a string literal: \"name\"", .{});
     if (name.len == 0 or has_whitespace(name)) return context.fail(
-        "hint_witness's stream name {s} must be non-empty, with no whitespace",
+        "the stream name {s} must be non-empty, with no whitespace",
         .{source},
     );
     assert(name.len <= source.len);

@@ -2,8 +2,8 @@
 //!
 //! The guest (`guests/lean_ethereum.py`) is compiled with each placeholder replaced by its value,
 //! a zkDSL literal: an integer in decimal, a field element as the integer its limbs spell
-//! (`c0 | c1 << 64`), a list as `[a, b, c]`. The values derive from the protocol's structure and
-//! the bytecode's size alone, so one compiled guest serves every proof layout.
+//! (`c0 | c1 << 64 | c2 << 128`), a list as `[a, b, c]`. The values derive from the protocol's
+//! structure and the bytecode's size alone, so one compiled guest serves every proof layout.
 //!
 //! Nothing here allocates: the map, its values and the scratch it is worked out in are the
 //! caller's `Storage`.
@@ -27,7 +27,6 @@ const vm_keccak = @import("../vm/keccak.zig");
 const keccak_gkr = @import("../keccak_gkr/keccak_gkr.zig");
 const ntt_file = @import("../pcs/ntt.zig");
 const constraints = @import("../prover/constraints.zig");
-const gkr = @import("../prover/gkr.zig");
 const prove = @import("../prover/prove.zig");
 const da = @import("../da/da.zig");
 const lean_xmss = @import("../schemes/lean_xmss.zig");
@@ -91,7 +90,7 @@ pub const Storage = struct {
 const shapes_max = (constants.log_inv_rate_max - constants.log_inv_rate_min + 1) *
     (constants.stack_log_max - constants.stack_log_min + 1);
 /// The most terms of every coordinate together, their differences included.
-const terms_max = 1024;
+const terms_max = 2048;
 /// The most subspace values `VANISH_BY_COLS` lists: block `n` has `n + 1`, for `n` up to the most
 /// message columns a level keeps.
 const vanish_max = (constants.whir_message_log_max + 1) * (constants.whir_message_log_max + 2) / 2;
@@ -109,9 +108,7 @@ const Scratch = struct {
 };
 
 /// The map for a guest of `2^log_bytecode` instructions, sorted by name byte-wise (upstream's
-/// `BTreeMap<String, String>` order). The recursion program's placeholder map depends on table
-/// structure and bytecode size, so one compiled guest serves every proof layout. Upstream:
-/// `placeholder_map`.
+/// `BTreeMap<String, String>` order). Upstream: `placeholder_map`.
 pub fn placeholder_map(storage: *const Storage, log_bytecode: u32) Error![]const Placeholder {
     assert(log_bytecode <= constants.bytecode_log_max);
     var scratch_allocator = std.heap.FixedBufferAllocator.init(storage.scratch);
@@ -160,7 +157,7 @@ const Map = struct {
     items: u32 = 0,
     open: bool = false,
 
-    fn scalar(map: *Map, comptime name: []const u8, value: u128) Error!void {
+    fn scalar(map: *Map, comptime name: []const u8, value: u192) Error!void {
         comptime assert(name.len > 0);
         try map.begin(name ++ suffix);
         try map.decimal(value);
@@ -175,7 +172,7 @@ const Map = struct {
         assert(map.items == 0);
     }
 
-    fn item(map: *Map, value: u128) Error!void {
+    fn item(map: *Map, value: u192) Error!void {
         assert(map.open);
         if (map.items > 0) try map.append(", ");
         try map.decimal(value);
@@ -238,8 +235,8 @@ const Map = struct {
         map.values_used += bytes.len;
     }
 
-    fn decimal(map: *Map, value: u128) Error!void {
-        var digits: [std.math.log10_int(@as(u128, std.math.maxInt(u128))) + 1]u8 = undefined;
+    fn decimal(map: *Map, value: u192) Error!void {
+        var digits: [std.math.log10_int(@as(u192, std.math.maxInt(u192))) + 1]u8 = undefined;
         const length = std.fmt.printInt(&digits, value, 10, .lower, .{});
         assert(length >= 1);
         assert(length <= digits.len);
@@ -265,15 +262,18 @@ fn name_less(_: void, a: Placeholder, b: Placeholder) bool {
     return std.mem.lessThan(u8, a.name, b.name);
 }
 
-/// A field element as the integer its limbs spell. Upstream: `f128_literal`.
-fn literal(value: E) u128 {
-    const result = primitives_field.to_u128(value);
-    assert(result >> 64 == value.c1);
+/// A field element as the integer its limbs spell (`c0 | c1 << 64 | c2 << 128`).
+/// Upstream: `Literal for F192`.
+fn literal(value: E) u192 {
+    const result: u192 = @as(u192, value.c0) |
+        (@as(u192, value.c1) << 64) |
+        (@as(u192, value.c2) << 128);
     assert(@as(u64, @truncate(result)) == value.c0);
+    assert(@as(u64, @truncate(result >> 128)) == value.c2);
     return result;
 }
 
-fn literal_k(value: K) u128 {
+fn literal_k(value: K) u192 {
     const result = literal(E.from_k(value));
     assert(result >> 64 == 0);
     assert(result == value.word);
@@ -281,8 +281,7 @@ fn literal_k(value: K) u128 {
 }
 
 /// The bus's least push depth over every execution of this bytecode: the least memory, every
-/// table at its floor. The bus grind sends a nonce at every depth the guest admits, which it
-/// absorbs with the OOD sample's value, and the root-most layer is binary and never the last.
+/// table at its floor. The GKR's root-most layer is never its last.
 fn bus_min_mu_placeholder(map: *Map, layout: *vm_layout.Layout, log_bytecode: u32) Error!void {
     vm_layout.layout_of(layout, .{
         .log_bytecode = log_bytecode,
@@ -293,43 +292,43 @@ fn bus_min_mu_placeholder(map: *Map, layout: *vm_layout.Layout, log_bytecode: u3
     var offsets: [side_blocks_count]u64 = undefined;
     for (&layout.push, &kappas) |*block, *kappa| kappa.* = block.kappa;
     const mu = verifier.stack_offsets(&kappas, &offsets);
-    assert(verifier.bus_grinding_bits(mu) > 0);
     assert(mu > 2);
     try map.scalar("BUS_MIN_MU", mu);
 }
 
 /// The placeholders that do not depend on the bytecode: copies of the protocol's, the schemes'
-/// and this crate's constants, and the grinds. Upstream: `constants`.
+/// and this crate's constants. Upstream: `constants`.
 fn constants_placeholders(map: *Map) Error!void {
     assert(map.entries_count >= 1);
     try caps_placeholders(map);
     try tables_placeholders(map);
-    try grind_placeholders(map);
     try keccak_constants(map);
     try scheme_constants(map);
     assert(!map.open);
 }
 
-/// Buffer caps and memory bounds, the field's tower, and the stacked opening's and the
-/// statement's sizes.
+/// Buffer caps and memory bounds, the field's tower, the query grind, and the stacked opening's
+/// and the statement's sizes.
 fn caps_placeholders(map: *Map) Error!void {
-    const mu_cap: u128 = child.mu_cap;
     try map.scalar("STREAM_CAP", child.stream_cap);
     try map.scalar("QW", child.query_window_bits);
-    try map.scalar("QUERY_WINDOWS_CAP", child.query_windows_cap);
-    try map.scalar("MU_CAP", mu_cap);
+    try map.scalar("MU_CAP", child.mu_cap);
     try map.scalar("MIN_LOG_MEM", constants.memory_log_min);
     try map.scalar("MAX_LOG_MEM", constants.memory_log_max);
-    // The F128 tower F64[Y]/(Y^2 + xY + 1): Y_TOWER embeds Y for AIR lane reassembly, and
-    // Y_INV = Y + x splits a word into its two K limbs.
-    const y_tower: E = .{ .c0 = 0, .c1 = 1 };
+    // The F192 tower F64[Y]/(Y^3 + Y + 1): Y_TOWER and Y_SQ embed Y and Y^2 for reassembling a
+    // word from its limbs; Y_INV = Y^2 + 1 splits a word into its limbs.
+    const y_tower: E = .{ .c0 = 0, .c1 = 1, .c2 = 0 };
+    const y_sq = y_tower.multiply(y_tower);
     const y_inverse = y_tower.invert();
     assert(y_inverse.multiply(y_tower).equal(E.one));
     const generator_inverse = K.generator.invert();
     assert(generator_inverse.multiply(K.generator).word == K.one.word);
     try map.scalar("INV_GEN", literal_k(generator_inverse));
     try map.scalar("Y_TOWER", literal(y_tower));
+    try map.scalar("Y_SQ", literal(y_sq));
     try map.scalar("Y_INV", literal(y_inverse));
+    // The one grind, before each WHIR level's queries.
+    try map.scalar("QUERY_GRIND_BITS", constants.query_grinding_bits);
     // The stacked opening and the statement.
     try map.scalar("N_COLUMN_LOGS", constants.stack_log_max + 1);
     try map.scalar("PCS_MIN_MU", constants.stack_log_min);
@@ -339,9 +338,7 @@ fn caps_placeholders(map: *Map) Error!void {
     try map.scalar("STMT_HEADER", statement.statement_header);
 }
 
-/// The tables, and the table sumcheck's xi layout from the native verifier's own numbers: a
-/// disjoint range of identities per table, then one power per bus tree, shared by every table.
-/// Sharing is what lets the target be derived from the trees' leaf claims instead of trusted.
+/// The tables, and the table sumcheck's xi layout from the native verifier's own numbers.
 fn tables_placeholders(map: *Map) Error!void {
     var identities: [tables_count]u32 = undefined;
     for (&identities, &verifier_layout.tables) |*count, *table| count.* = table.n_constraints();
@@ -360,48 +357,10 @@ fn tables_placeholders(map: *Map) Error!void {
     try map.list("ETA_OFFSET", &constraints.xi_offsets(identities));
     try map.scalar("ETA_FORM_BASE", prove.xi_form_base);
     try map.scalar("N_ETA_POWS", prove.n_xi_powers);
-    try map.list("N_TABLE_COLS", &widths);
+    try map.list("TABLE_WIDTHS", &widths);
     try map.list("TABLE_COL_BASE", &constraints.xi_offsets(widths));
     try map.scalar("N_COL_EVALS", width_sum);
     try map.scalar("TABLE_COLS_CAP", width_max + 1);
-}
-
-/// The grinds, each `grinding_bits` of its challenge's numerator as the prover takes it (zero
-/// bits is no nonce): the bus's by the push depth, a sumcheck round of degree `d`, eq factor
-/// included, then each other challenge the guest grinds for.
-fn grind_placeholders(map: *Map) Error!void {
-    const grinding_bits = sponge.grinding_bits;
-    const shape = keccak_shape_min();
-    try map.list_begin("BUS_GRIND_BITS");
-    for (0..64) |mu| try map.item(verifier.bus_grinding_bits(@intCast(mu)));
-    try map.list_end();
-    try map.scalar("ROUND2_GRIND_BITS", grinding_bits(2));
-    try map.scalar("ROUND3_GRIND_BITS", grinding_bits(3));
-    try map.scalar("ROUND5_GRIND_BITS", gkr.round_grind);
-    try map.scalar("GKR_COMBINER_GRIND_BITS", grinding_bits(constants.bus_trees_count - 1));
-    // y: a binary layer's (only ever the root-most, never the last), a radix-four one's, the
-    // last layer's doubled.
-    try map.scalar("GKR_Y1_GRIND_BITS", gkr.y_grind(1, false));
-    try map.scalar("GKR_Y_GRIND_BITS", gkr.y_grind(2, false));
-    try map.scalar("GKR_Y_LAST_GRIND_BITS", gkr.y_grind(2, true));
-    try map.scalar("XI_GRIND_BITS", grinding_bits(prove.n_xi_powers - 1));
-    // The Keccak segment then the lane, 25 lanes in five coordinates.
-    try map.scalar("KECCAK_SEG_GRIND_BITS", grinding_bits(shape.segment_log() + 5));
-    try map.scalar("KECCAK_S_GRIND_BITS", grinding_bits(verifier_keccak.product_bits - 1));
-    try map.scalar("KECCAK_BETA_GRIND_BITS", grinding_bits(2));
-    try map.scalar("BATCH_LAM_GRIND_BITS", deferred.batch_lambda_grind_bits);
-    try map.scalar("FOLD_GRIND_BITS", constants.fold_grinding_bits);
-    try map.scalar("OOD_GRIND_BITS", constants.ood_grinding_bits);
-    try map.scalar("QUERY_GRIND_BITS", constants.query_grinding_bits);
-    try map.scalar("BATCH_GRIND_BITS", constants.batch_grinding_bits);
-    // The batching hints: the challenge's nonce, if it grinds, then per round (g1, g_inf) and
-    // its nonce, if any.
-    const lambda_nonces: u32 = @intFromBool(deferred.batch_lambda_grind_bits > 0);
-    const round_nonces: u32 = @intFromBool(grinding_bits(2) > 0);
-    assert(lambda_nonces <= 1);
-    assert(round_nonces <= 1);
-    try map.scalar("BC_LAM_WORDS", lambda_nonces);
-    try map.scalar("BC_ROUND_WORDS", 2 + round_nonces);
 }
 
 /// The Keccak reduction's shape at its fewest steps. Upstream: `keccak::MIN_SHAPE`.
@@ -416,13 +375,14 @@ fn keccak_shape_min() keccak_gkr.Shape {
 fn keccak_constants(map: *Map) Error!void {
     const shape = keccak_shape_min();
     assert(shape.depth == constants.keccak_depth);
-    assert(isa.state_cells == verifier_layout.keccak_cells);
+    assert(isa.state_cells == verifier_layout.keccak_state_cells);
     try map.scalar("KECCAK_DEPTH", shape.depth);
     try map.scalar("KECCAK_SEGMENTS", shape.segments());
     try map.scalar("KECCAK_SEG_LOG", shape.segment_log());
     try map.scalar("KECCAK_PACK", verifier_keccak.pack);
     try map.scalar("KECCAK_EMBED_BITS", verifier_keccak.embed_bits);
     try map.scalar("KECCAK_PROD_BITS", verifier_keccak.product_bits);
+    try map.scalar("KECCAK_POINT_OFFSET", literal(verifier_keccak.point_offset));
     try map.list_begin("KECCAK_PI");
     for (keccak.pi_lanes) |lane| try map.item(lane);
     try map.list_end();
@@ -430,35 +390,46 @@ fn keccak_constants(map: *Map) Error!void {
     for (keccak.rho_offsets) |offset| try map.item(offset);
     try map.list_end();
     try map.scalar("KECCAK_STATE", isa.state_cells);
+    try map.scalar("KECCAK_OUT_WORDS", verifier_keccak.output_words);
+    try map.scalar("KECCAK_IN_WORDS", verifier_keccak.input_words);
+    try map.scalar("KECCAK_N_FLAGS", verifier_layout.keccak_flags);
+    try map.scalar("KECCAK_FLAG_SLOT", verifier_keccak.flag_slot);
+    try map.scalar("KECCAK_WORD_BITS", constants.keccak_word_bits);
+    try map.scalar("KECCAK_INPUT_BASE", constants.keccak_input_base);
     try map.scalar("QKECCAK_SLOT_LOG", vm_keccak.slot_log);
-    try map.scalar("QKECCAK_VARS_CAP", 33 + vm_keccak.slot_log);
 }
 
-/// LeanDA (`doc/leanvm` sec:leanda), both signature schemes (WOTS+C's chain length is both's),
-/// and the coverage caps.
+/// LeanDA, both signature schemes, and the coverage caps.
 fn scheme_constants(map: *Map) Error!void {
-    assert(lean_xmss.digit_bits == lean_sphincs.digit_bits);
     const da_log_max_rows = std.math.log2_int(u32, da.da_max_rows);
     assert(@as(u32, 1) << da_log_max_rows == da.da_max_rows);
+    assert(lean_sphincs.chain_length > 1);
     try map.scalar("LOG_BLOB_SYMBOLS", da.log_blob_symbols);
     try map.scalar("LOG_CELL_SYMBOLS", da.log_cell_symbols);
     try map.scalar("DA_MAX_ROWS", da.da_max_rows);
     try map.scalar("DA_LOG_MAX_ROWS", da_log_max_rows);
     try map.scalar("W", lean_xmss.digit_bits);
     try map.scalar("DIGIT_GROUP", signatures.digit_group);
-    try map.scalar("LX_V", lean_xmss.chains);
+    try map.scalar("V", lean_xmss.chains);
+    try map.scalar("CLAIM_HINT", statement.claim_hint_len);
+    try map.scalar("GRID0", signatures.grid0);
+    try map.scalar("LX_LAST", signatures.lx_last);
+    try map.scalar("WOTS_BLOCKS", signatures.wots_blocks);
     try map.scalar("LX_TARGET_SUM", lean_xmss.target_sum);
     try map.scalar("LX_HEIGHT", lean_xmss.lifetime_log);
     try map.scalar("LX_WINDOW", signatures.lx_window);
-    try map.scalar("LX_DIGIT_GROUP", signatures.lx_digit_group);
     try map.scalar("CLAIM_GROUP", statement.claim_group);
+    try map.scalar("CLAIM_CELLS", statement.claim_cells_count);
     try map.scalar("BIG_GROUPS", statement.big_groups);
     try map.scalar("MAX_RECURSIONS", aggregation.max_recursions);
-    try map.scalar("SP_V", lean_sphincs.chains);
     try map.scalar("SP_TARGET_SUM", lean_sphincs.target_sum);
+    try map.scalar("SP_V", lean_sphincs.chains);
+    try map.scalar("SP_CHAIN_STEPS", lean_sphincs.chain_length - 1);
+    try map.scalar("SP_LAST", signatures.sp_last);
+    try map.scalar("SP_WOTS_BLOCKS", signatures.sp_wots_blocks);
     try map.scalar("SP_FORS_TREES", lean_sphincs.fors_trees);
     try map.scalar("SP_FORS_HEIGHT", lean_sphincs.fors_height);
-    try map.scalar("SP_DIGEST_BYTES", lean_sphincs.digest_bytes);
+    try map.scalar("SP_ROOTS_LAST", signatures.sp_roots_last);
 }
 
 /// Where each side's blocks start, then the end. Upstream: `sblk`.
@@ -474,7 +445,6 @@ comptime {
 const Terms = struct {
     terms: [terms_max]Term,
     count: u32,
-    /// Per coordinate, its own terms and its difference's.
     start: [coords_max]u32,
     length: [coords_max]u32,
     difference_start: [coords_max]u32,
@@ -493,23 +463,18 @@ const Terms = struct {
     }
 };
 
-/// The bus blocks and their coordinates and terms, given each coordinate's framework claim in the
-/// claim pool. Upstream: `bus_placeholders`.
+/// The bus blocks and their coordinates and terms. Upstream: `bus_placeholders`.
 fn bus_placeholders(map: *Map, scratch: *Scratch, log_bytecode: u32) Error!void {
     var sources: [blocks_max]KappaSource = undefined;
     vm_layout.block_kappa_sources(log_bytecode, &sources);
     const blocks = &scratch.blocks;
     assert(blocks.blocks_count == side_starts[3]);
-    // Push and pull emit bus blocks in matched pairs, so their baked kappa-source segments are
-    // identical: the guest computes only push's side total and aliases pull's mu to push's.
     const push_sources = sources[side_starts[0]..side_starts[1]];
     const pull_sources = sources[side_starts[1]..side_starts[2]];
     for (push_sources, pull_sources) |push, pull| {
         assert(push.source == pull.source);
-        assert(push.adjustment == pull.adjustment);
+        assert(push.adj == pull.adj);
     }
-    // The guest also reuses push's padding term for pull, which needs the same padding tuples (a
-    // padding row's counts are zero, so a count's `g` changes nothing).
     for (0..side_blocks_count) |block| {
         const push = blocks.padding_of(&blocks.blocks[block]);
         const pull = blocks.padding_of(&blocks.blocks[side_blocks_count + block]);
@@ -529,9 +494,7 @@ fn bus_placeholders(map: *Map, scratch: *Scratch, log_bytecode: u32) Error!void 
     try map.list_end();
 }
 
-/// A table block's coordinates, flattened into terms: the guest rebuilds each as a sum of
-/// terms, so a derived value (an XOR or MUL result, a DEREF store, a JUMP successor) costs terms
-/// rather than columns. A framework coordinate has none: it decomposes into pooled claims.
+/// A table block's coordinates, flattened into terms.
 fn terms_build(terms: *Terms, blocks: *const Blocks, sources: *const [blocks_max]KappaSource) void {
     terms.count = 0;
     for (blocks.slice(), sources) |*block, source| {
@@ -558,8 +521,7 @@ fn terms_build(terms: *Terms, blocks: *const Blocks, sources: *const [blocks_max
 }
 
 /// A pull block coordinate's difference from its push twin's, as merged terms appended after
-/// every coordinate's own: the guest counts a pull block's form as push's plus these, the two
-/// blocks sharing eq_hi.
+/// every coordinate's own.
 fn differences_build(
     terms: *Terms,
     blocks: *const Blocks,
@@ -568,12 +530,13 @@ fn differences_build(
     for (side_starts[1]..side_starts[2]) |pull_index| {
         const pull = &blocks.blocks[pull_index];
         const push = &blocks.blocks[pull_index - side_starts[1]];
-        // A pull block mirrors its push twin.
         assert(std.meta.eql(sources[pull_index], sources[pull_index - side_starts[1]]));
         assert(pull.coords_count == push.coords_count);
         for (0..pull.coords_count) |index| {
             const p = pull.coords_start + @as(u32, @intCast(index));
             const q = push.coords_start + @as(u32, @intCast(index));
+            assert((claim_pool.coord_kind(&blocks.coords[p]) == .index) ==
+                (claim_pool.coord_kind(&blocks.coords[q]) == .index));
             var merged: [claim_pool.difference_terms_max]Term = undefined;
             const count = claim_pool.coord_difference(.{
                 .a = terms.own(p),
@@ -588,10 +551,7 @@ fn differences_build(
     }
 }
 
-/// The first block of each block group: a maximal run of blocks of one kappa source, a group
-/// never crossing the start of a side, since a side's blocks tile its own cube. Upstream:
-/// `block_groups` of `crates/aggregation/src/child.rs`, which `src/aggregation/child.zig` keeps
-/// inside its `block_group_order`.
+/// The first block of each block group.
 fn block_groups(sources: *const [blocks_max]KappaSource, target: *[blocks_max]u32) []const u32 {
     var count: u32 = 0;
     for (sources, 0..) |source, block| {
@@ -605,8 +565,6 @@ fn block_groups(sources: *const [blocks_max]KappaSource, target: *[blocks_max]u3
     return target[0..count];
 }
 
-/// The blocks: each side's first block and group, the groups, and per block its kappa source,
-/// table, side and coordinates.
 fn block_placeholders(
     map: *Map,
     blocks: *const Blocks,
@@ -635,7 +593,7 @@ fn block_placeholders(
     for (sources) |source| try map.item(source.source);
     try map.list_end();
     try map.list_begin("BLOCK_KAPPA_ADJ");
-    for (sources) |source| try map.item(source.adjustment);
+    for (sources) |source| try map.item(source.adj);
     try map.list_end();
     try map.list_begin("BLOCK_TABLE");
     for (sources) |source| {
@@ -658,8 +616,6 @@ fn block_placeholders(
     try map.list_end();
 }
 
-/// Per coordinate: its kind, its constant, its value on its table's padding row (zero for a
-/// framework coordinate), its terms, its framework claim and its difference's terms.
 fn coord_placeholders(map: *Map, scratch: *const Scratch) Error!void {
     const blocks = &scratch.blocks;
     const terms = &scratch.terms;
@@ -670,7 +626,7 @@ fn coord_placeholders(map: *Map, scratch: *const Scratch) Error!void {
     for (coords) |*coord| try map.item(@backingInt(claim_pool.coord_kind(coord)));
     try map.list_end();
     try map.list_begin("COORD_CONST");
-    for (coords) |*coord| try map.item(literal(claim_pool.coord_scale(coord)));
+    for (coords) |*coord| try map.item(claim_pool.coord_scale(coord));
     try map.list_end();
     try map.list_begin("COORD_PADDING");
     for (blocks.padding[0..coords.len]) |padding| try map.item(padding);
@@ -680,8 +636,6 @@ fn coord_placeholders(map: *Map, scratch: *const Scratch) Error!void {
     try map.list_begin("COORD_FRESH");
     for (claims) |claim| try map.item(claim.fresh);
     try map.list_end();
-    // A fresh coordinate's place in the run of words the decomposition absorbs, which decides
-    // where it waits in the Fiat-Shamir sponge.
     var fresh_count: u32 = 0;
     try map.list_begin("COORD_FRESH_POS");
     for (claims) |claim| {
@@ -717,26 +671,18 @@ fn term_placeholders(map: *Map, terms: *const Terms) Error!void {
     assert(map.entries_count >= 4);
 }
 
-/// The guest's `POINT_BUF_*`, the point a pooled claim is made at: the bus's `zeta`, the table
-/// sumcheck's point, the public input's, that point on a slot of `q_keccak`, and none for an
-/// output lane's, which the Keccak reduction takes as its claim on the permutation's output and
-/// the opening never sees. Upstream: `POINT_BUF_ZETA` and the rest.
 const PointBuffer = enum(u32) { zeta = 0, rho = 1, pi = 2, qkeccak_rho = 3, keccak_out = 4 };
 
-/// Upstream: `ClaimDescriptor`.
 const ClaimDescriptor = struct {
     buffer: PointBuffer,
     column: u32,
     qkeccak_slot: u32,
-    /// The kappa source of the claim's low dimension.
     source: KappaSource,
 };
 
-/// Each column's index among the committed ones, null for a virtual column.
 const Compact = [vm_layout.columns_count]?u32;
 
 fn compact_column(compact: *const Compact, column: u32) u32 {
-    // A claim targets a committed column.
     assert(column < compact.len);
     assert(compact[column] != null);
     return compact[column].?;
@@ -751,10 +697,9 @@ fn claim_descriptor(site: claim_pool.ClaimSite, compact: *const Compact) ClaimDe
             .qkeccak_slot = 0,
             .source = framework.source,
         },
-        // A table column's claim is at its table's chi[..tau].
         .table_column => |table_column| blk: {
-            const source: KappaSource = .{ .source = 2 + table_column.table, .adjustment = 0 };
-            const lane = vm_layout.keccak_value(table_column.column) orelse break :blk .{
+            const source: KappaSource = .{ .source = 2 + table_column.table, .adj = 0 };
+            const lane = verifier_layout.keccak_column(table_column.column) orelse break :blk .{
                 .buffer = .rho,
                 .column = compact_column(compact, table_column.column),
                 .qkeccak_slot = 0,
@@ -767,7 +712,7 @@ fn claim_descriptor(site: claim_pool.ClaimSite, compact: *const Compact) ClaimDe
                     .qkeccak_slot = slot,
                     .source = source,
                 },
-                .output => .{
+                .virtual => .{
                     .buffer = .keccak_out,
                     .column = qkeccak,
                     .qkeccak_slot = 0,
@@ -779,7 +724,7 @@ fn claim_descriptor(site: claim_pool.ClaimSite, compact: *const Compact) ClaimDe
             .buffer = .pi,
             .column = compact_column(compact, column),
             .qkeccak_slot = 0,
-            .source = .{ .source = 1, .adjustment = 0 },
+            .source = .{ .source = 1, .adj = 0 },
         },
     };
     assert(result.source.source < 2 + tables_count);
@@ -810,35 +755,36 @@ fn claim_placeholders(map: *Map, pool: *const claim_pool.Pool, log_bytecode: u32
     for (all) |claim| try map.item(claim.source.source);
     try map.list_end();
     try map.list_begin("CLAIM_KAPPA_ADJ");
-    for (all) |claim| try map.item(claim.source.adjustment);
+    for (all) |claim| try map.item(claim.source.adj);
     try map.list_end();
     try map.list_begin("CLAIM_QKECCAK_SLOT_BITS");
     for (all) |claim| {
         for (0..vm_keccak.slot_log) |bit| try map.item(claim.qkeccak_slot >> @intCast(bit) & 1);
     }
     try map.list_end();
-    // The output lanes' claims, consecutive in the pool: the reduction's claim on the output.
+    // The output words' claims, then the input words', consecutive in the pool.
     var out_pool: u32 = 0;
     while (all[out_pool].buffer != .keccak_out) out_pool += 1;
+    const virtual_words = verifier_layout.keccak_cnt - verifier_layout.keccak_out;
+    comptime {
+        assert(verifier_layout.keccak_inw ==
+            verifier_layout.keccak_out + verifier_keccak.output_words);
+        assert(verifier_layout.keccak_inw + verifier_keccak.input_words ==
+            verifier_layout.keccak_cnt);
+    }
     for (all, 0..) |claim, index| {
-        const output = index >= out_pool and index < out_pool + keccak.state_lanes;
-        assert((claim.buffer == .keccak_out) == output);
+        const is_virtual = index >= out_pool and index < out_pool + virtual_words;
+        assert((claim.buffer == .keccak_out) == is_virtual);
     }
     try map.scalar("KECCAK_OUT_POOL", out_pool);
-    // The stacked opening batches the ring-switched claim, the pool's on-stack claims and the
-    // Keccak reduction's claim on its output word and level 0's OOD claim: the batching is
-    // accounted for up to a cap.
-    const stacked = 2 + all.len - keccak.state_lanes + 1;
+    const stacked = 1 + (all.len - virtual_words) + 1;
     assert(stacked <= constants.stacked_claims_max);
     try map.scalar("QKECCAK_COMMITTED_COL", compact_column(&compact, vm_layout.qkeccak));
 }
 
-/// A polynomial of degree below `embed_bits` has at most that many irreducible factors.
 const factors_row_max = verifier_keccak.embed_bits;
 const factors_max = verifier_keccak.pack * factors_row_max;
 
-/// Each RMFE embedding of a unit vector as its irreducible factors, with multiplicity, and every
-/// distinct factor, smallest first.
 const Factored = struct {
     rows: [verifier_keccak.pack][factors_row_max]u64,
     lengths: [verifier_keccak.pack]u32,
@@ -852,18 +798,16 @@ const Factored = struct {
     }
 };
 
-/// The Keccak reduction's RMFE projection and embedding as straight-line programs, and its iota
-/// and linear layer, as index lists the guest unrolls. Upstream: `keccak_placeholders`.
+/// The Keccak reduction's RMFE projection and embedding, iota, linear layer, and word windows.
+/// Upstream: `keccak_placeholders`.
 fn keccak_placeholders(map: *Map, scratch: *Scratch) Error!void {
     const shape = keccak_shape_min();
-    // The guest opens a committed segment output.
     assert(shape.segments() > 1);
     factored_build(&scratch.factored);
     try factor_placeholders(map, &scratch.factored);
     try iota_placeholders(map, shape);
     try projection_placeholders(map, &scratch.line);
     try embedding_placeholders(map, &scratch.line, &scratch.factored);
-    // The rotations the linear layer's transpose reads a slice table at.
     var used: [64]u32 = @splat(0);
     for (keccak.rho_offsets) |rotation| {
         used[rotation] = 1;
@@ -871,10 +815,152 @@ fn keccak_placeholders(map: *Map, scratch: *Scratch) Error!void {
     }
     assert(used[0] == 1);
     try map.list("KECCAK_SHIFT_USED", &used);
+    try keccak_window_placeholders(map, shape.segments());
 }
 
-/// Each unit vector's embedding is a product of small irreducible factors (the modulus's, by the
-/// CRT): the factors, then the distinct ones.
+fn window_scale(w: verifier_keccak.Window) u192 {
+    const num = primitives_field.g_pow(w.to);
+    const den = primitives_field.g_pow(w.from).invert();
+    assert(den.multiply(primitives_field.g_pow(w.from)).word == K.one.word);
+    return literal_k(num.multiply(den));
+}
+
+const InputWindowEntry = struct {
+    from: u32,
+    len: u32,
+    to: u32,
+    word: u32,
+    slot: u32,
+    order: u32,
+};
+
+fn input_window_less(_: void, a: InputWindowEntry, b: InputWindowEntry) bool {
+    if (a.from != b.from) return a.from < b.from;
+    if (a.len != b.len) return a.len < b.len;
+    if (a.to != b.to) return a.to < b.to;
+    return a.order < b.order;
+}
+
+/// The output and input words as runs of bits. Upstream: `keccak_window_placeholders`.
+fn keccak_window_placeholders(map: *Map, segments: u32) Error!void {
+    try keccak_output_windows(map);
+    try keccak_input_windows(map, segments);
+    assert(segments >= 2);
+}
+
+fn keccak_output_windows(map: *Map) Error!void {
+    for (0..keccak.state_lanes) |w_usize| {
+        const w: u32 = @intCast(w_usize);
+        const wins = verifier_keccak.output_word_windows(w);
+        assert(wins.len == 1 and wins[0].slot == w and wins[0].from == 0);
+        assert(wins[0].len == 64 and wins[0].to == 0);
+    }
+    const max_wins = 2 * (verifier_keccak.output_words - keccak.state_lanes);
+    var words: [max_wins]u32 = undefined;
+    var wins: [max_wins]verifier_keccak.Window = undefined;
+    var count: u32 = 0;
+    for (keccak.state_lanes..verifier_keccak.output_words) |w_usize| {
+        const w: u32 = @intCast(w_usize);
+        for (verifier_keccak.output_word_windows(w)) |win| {
+            assert(win.from % 16 == 0 and win.len % 16 == 0);
+            words[count] = w;
+            wins[count] = win;
+            count += 1;
+        }
+    }
+    try map.list("KECCAK_OWIN_WORD", words[0..count]);
+    try map.list_begin("KECCAK_OWIN_LANE");
+    for (wins[0..count]) |win| try map.item(win.slot);
+    try map.list_end();
+    try map.list_begin("KECCAK_OWIN_FROM");
+    for (wins[0..count]) |win| try map.item(win.from);
+    try map.list_end();
+    try map.list_begin("KECCAK_OWIN_END");
+    for (wins[0..count]) |win| try map.item(win.from + win.len);
+    try map.list_end();
+    try map.list_begin("KECCAK_OWIN_SCALE");
+    for (wins[0..count]) |win| try map.item(window_scale(win));
+    try map.list_end();
+}
+
+fn keccak_input_windows(map: *Map, segments: u32) Error!void {
+    for (0..verifier_layout.keccak_flags) |v_usize| {
+        const v: u32 = @intCast(v_usize);
+        const wins = verifier_keccak.input_word_windows(v);
+        assert(wins.len == 1 and wins[0].slot == verifier_keccak.flag_slot);
+        assert(wins[0].from == v and wins[0].len == 1 and wins[0].to == 0);
+    }
+    const max_entries = 2 * (verifier_keccak.input_words - verifier_layout.keccak_flags);
+    var entries: [max_entries]InputWindowEntry = undefined;
+    var count: u32 = 0;
+    var slot_max: u32 = @max(verifier_keccak.flag_slot, keccak.state_lanes * segments - 1);
+    for (verifier_layout.keccak_flags..verifier_keccak.input_words) |v_usize| {
+        const v: u32 = @intCast(v_usize);
+        for (verifier_keccak.input_word_windows(v)) |win| {
+            assert(win.from % 8 == 0 and win.len % 8 == 0);
+            entries[count] = .{
+                .from = win.from,
+                .len = win.len,
+                .to = win.to,
+                .word = v,
+                .slot = win.slot,
+                .order = count,
+            };
+            slot_max = @max(slot_max, win.slot);
+            count += 1;
+        }
+    }
+    const all = entries[0..count];
+    std.mem.sort(InputWindowEntry, all, {}, input_window_less);
+    try emit_input_window_groups(map, all, slot_max);
+}
+
+fn emit_input_window_groups(
+    map: *Map,
+    all: []const InputWindowEntry,
+    slot_max: u32,
+) Error!void {
+    const max_groups = 32;
+    var lengths: [max_groups]u32 = undefined;
+    var keys: [max_groups]InputWindowEntry = undefined;
+    var groups: u32 = 0;
+    for (all, 0..) |entry, i| {
+        const same = i > 0 and entry.from == all[i - 1].from and
+            entry.len == all[i - 1].len and entry.to == all[i - 1].to;
+        if (same) {
+            lengths[groups - 1] += 1;
+        } else {
+            assert(groups < max_groups);
+            keys[groups] = entry;
+            lengths[groups] = 1;
+            groups += 1;
+        }
+    }
+    try map.starts("KECCAK_IWIN_START", lengths[0..groups]);
+    try map.list_begin("KECCAK_IWIN_FROM");
+    for (keys[0..groups]) |key| try map.item(key.from);
+    try map.list_end();
+    try map.list_begin("KECCAK_IWIN_END");
+    for (keys[0..groups]) |key| try map.item(key.from + key.len);
+    try map.list_end();
+    try map.list_begin("KECCAK_IWIN_SCALE");
+    for (keys[0..groups]) |key| {
+        try map.item(window_scale(.{ .slot = 0, .from = key.from, .len = key.len, .to = key.to }));
+    }
+    try map.list_end();
+    try map.list_begin("KECCAK_IWIN_WORD");
+    for (all) |entry| try map.item(entry.word);
+    try map.list_end();
+    try map.list_begin("KECCAK_IWIN_SLOT");
+    for (all) |entry| try map.item(entry.slot);
+    try map.list_end();
+    const used = slot_max + 1;
+    const total_slots = @as(u32, 1) << vm_keccak.slot_log;
+    assert(2 * used > total_slots);
+    assert(used <= total_slots);
+    try map.scalar("KECCAK_SLOTS_USED", used);
+}
+
 fn factored_build(factored: *Factored) void {
     var count: u32 = 0;
     for (verifier_keccak.rmfe_embed, &factored.rows, &factored.lengths) |embed, *row, *length| {
@@ -906,13 +992,11 @@ fn carryless_multiply(a: u64, b: u64) u64 {
     return result;
 }
 
-/// Binary polynomials: the quotient and the remainder of `a` by `m`. Upstream: `poly_divmod`.
 fn poly_divmod(a: u64, m: u64) struct { quotient: u64, remainder: u64 } {
     assert(m != 0);
     const degree = std.math.log2_int(u64, m);
     var quotient: u64 = 0;
     var remainder = a;
-    // Each step lowers the remainder's degree.
     for (0..64) |_| {
         if (remainder == 0 or std.math.log2_int(u64, remainder) < degree) break;
         const shift = std.math.log2_int(u64, remainder) - degree;
@@ -923,11 +1007,8 @@ fn poly_divmod(a: u64, m: u64) struct { quotient: u64, remainder: u64 } {
     return .{ .quotient = quotient, .remainder = remainder };
 }
 
-/// The most trial divisors `poly_factors` tries: every polynomial of degree below an embedding's
-/// largest factor's.
 const trial_divisors_max = 1 << 16;
 
-/// `p`'s irreducible factors, with multiplicity, smallest first. Upstream: `poly_factors`.
 fn poly_factors(p: u64, target: *[factors_row_max]u64) u32 {
     assert(p != 0);
     var remaining = p;
@@ -957,7 +1038,6 @@ fn bit_count(word: u64) u32 {
     return result;
 }
 
-/// Each factor's monomials, then the round iota flips each position of.
 fn factor_placeholders(map: *Map, factored: *const Factored) Error!void {
     const factors = factored.factors_slice();
     assert(factors.len <= factors_max);
@@ -974,7 +1054,6 @@ fn factor_placeholders(map: *Map, factored: *const Factored) Error!void {
     try map.list_end();
 }
 
-/// The positions iota flips are `2^i - 1`: per (layer, segment), which `i`.
 fn iota_placeholders(map: *Map, shape: keccak_gkr.Shape) Error!void {
     assert(shape.depth == constants.keccak_depth);
     const layers_count = shape.depth * shape.segments();
@@ -1011,8 +1090,6 @@ fn iota_flips(round: u32, i: u32) bool {
     return positions.iota_bit(round, (@as(u32, 1) << @intCast(i)) - 1);
 }
 
-/// Each product coefficient's reader, the sum of the instance weights whose projection reads it,
-/// as a straight line of sums over the `pack` weights.
 fn projection_placeholders(map: *Map, line: *StraightLine) Error!void {
     const pack = verifier_keccak.pack;
     line.rows_count = verifier_keccak.product_bits;
@@ -1024,7 +1101,6 @@ fn projection_placeholders(map: *Map, line: *StraightLine) Error!void {
             line.rows[coefficient][length] = @intCast(instance);
             length += 1;
         }
-        // A straight-line row is nonempty.
         assert(length >= 1);
         line.lengths[coefficient] = length;
     }
@@ -1038,7 +1114,6 @@ fn projection_placeholders(map: *Map, line: *StraightLine) Error!void {
     try map.scalar("KECCAK_PROJ_CELLS", pack + line.ops_count);
 }
 
-/// The factors' degree bound, and each embedding as a straight line of products over them.
 fn embedding_placeholders(map: *Map, line: *StraightLine, factored: *const Factored) Error!void {
     const factors = factored.factors_slice();
     var bits_max: u32 = 0;
@@ -1089,12 +1164,8 @@ fn line_placeholders(
 
 const straight_rows_max = @max(verifier_keccak.product_bits, verifier_keccak.pack);
 const straight_row_max = @max(verifier_keccak.pack, factors_row_max);
-/// The most values a straight line holds, its inputs and its ops.
 const straight_values_max = 128;
 
-/// A greedy (Paar) straight-line program computing each row's sum, or product where a row repeats
-/// an input: value `inputs + k` is op `k`, the sum or product of two earlier values, the pair
-/// most rows share first. Upstream: `straight_line`.
 const StraightLine = struct {
     rows: [straight_rows_max][straight_row_max]u32,
     lengths: [straight_rows_max]u32,
@@ -1102,7 +1173,6 @@ const StraightLine = struct {
     inputs: u32,
     ops: [straight_values_max][2]u32,
     ops_count: u32,
-    /// How many rows hold each pair `(a, b)`, `a <= b`, at `a * straight_values_max + b`.
     counts: [straight_values_max * straight_values_max]u16,
 
     fn run(line: *StraightLine) void {
@@ -1121,7 +1191,6 @@ const StraightLine = struct {
         } else unreachable;
     }
 
-    /// The most shared pair, the first of them; once none is shared, any pair left.
     fn most_shared(line: *StraightLine) ?[2]u32 {
         const values = line.inputs + line.ops_count;
         assert(values <= straight_values_max);
@@ -1141,7 +1210,6 @@ const StraightLine = struct {
         return best;
     }
 
-    /// Counts each distinct pair of the row once.
     fn pairs_count(line: *StraightLine, row: u32) void {
         assert(row < line.rows_count);
         const length = line.lengths[row];
@@ -1152,7 +1220,6 @@ const StraightLine = struct {
         for (0..length) |i| {
             if (i > 0 and sorted[i] == sorted[i - 1]) continue;
             const a = sorted[i];
-            // The pair of a value with itself, where the row repeats it.
             if (i + 1 < length and sorted[i + 1] == a) {
                 line.counts[a * straight_values_max + a] += 1;
             }
@@ -1163,7 +1230,6 @@ const StraightLine = struct {
         }
     }
 
-    /// A row holding the pair's two values holds the op's value in their place, at its end.
     fn apply(line: *StraightLine, row: u32, op: struct { pair: [2]u32, value: u32 }) void {
         assert(row < line.rows_count);
         const entries = &line.rows[row];
@@ -1183,7 +1249,6 @@ const StraightLine = struct {
         assert(length.* >= 1);
     }
 
-    /// The value holding a row: a straight-line row is nonempty.
     fn output(line: *const StraightLine, row: u32) u32 {
         assert(row < line.rows_count);
         assert(line.lengths[row] == 1);
@@ -1191,24 +1256,23 @@ const StraightLine = struct {
     }
 };
 
-/// The F128 coordinate basis and the ring switch's points. Upstream: `field_placeholders`.
+/// The F192 coordinate basis and the ring switch's points. Upstream: `field_placeholders`.
 fn field_placeholders(map: *Map) Error!void {
-    // Coordinate basis e_i of F128 over F2: the 64 binary basis vectors in each of the two tower
-    // limbs, which the guest rebuilds a word from its 128 coordinate bits with.
     try map.list_begin("COORD_BASIS");
-    for (0..128) |i| {
-        const basis: E = if (i < 64)
-            .{ .c0 = @as(u64, 1) << @intCast(i), .c1 = 0 }
-        else
-            .{ .c0 = 0, .c1 = @as(u64, 1) << @intCast(i - 64) };
+    for (0..192) |i| {
+        const bit = @as(u64, 1) << @intCast(i % 64);
+        const basis: E = .{
+            .c0 = if (i < 64) bit else 0,
+            .c1 = if (i >= 64 and i < 128) bit else 0,
+            .c2 = if (i >= 128) bit else 0,
+        };
         try map.item(literal(basis));
     }
     try map.list_end();
-    // The ring-switch target's Horner points, inverted: w_p = 1 / z_p, z_p = x^(2^(64 - 8p)) in
-    // K.
+    // The ring-switch target's Horner points, inverted: w_p = 1 / z_p, z_p = x^(2^(64 - 8p)) in K.
     try map.list_begin("RING_W");
     for (0..8) |p| {
-        var z: E = .{ .c0 = 2, .c1 = 0 };
+        var z: E = .{ .c0 = 2, .c1 = 0, .c2 = 0 };
         for (0..(64 - 8 * p) % 64) |_| z = z.square();
         const w = z.invert();
         assert(w.multiply(z).equal(E.one));
@@ -1218,26 +1282,22 @@ fn field_placeholders(map: *Map) Error!void {
     assert(map.entries_count >= 2);
 }
 
-/// One candidate of the stacked opening: the WHIR ladder of one size at one rate. Upstream:
-/// `OpeningShape`.
+/// One candidate of the stacked opening: the WHIR ladder of one size at one rate.
+/// Upstream: `OpeningShape`.
 const OpeningShape = struct {
     whir: child.WhirLevels,
 
     fn init(target: *OpeningShape, shape: struct { mu: u32, log_inv_rate: u32 }) void {
         const exists = target.whir.init(.{ .mu = shape.mu, .log_inv_rate = shape.log_inv_rate });
-        // Every candidate stack has a WHIR configuration.
         assert(exists);
-        // The recursive WHIR guest supports Merkle rows of at most 1024 bytes, packed four words
-        // to two cells.
         for (0..target.levels()) |level| {
             const words = target.row_words(@intCast(level));
-            const bytes = if (level == 0) 8 * words else 16 * words;
+            const bytes = if (level == 0) 8 * words else 24 * words;
             assert(bytes <= 1024);
             assert(words % 4 == 0);
         }
     }
 
-    /// Every level is committed and queried, the yr level last.
     fn levels(shape: *const OpeningShape) u32 {
         assert(shape.whir.config.levels >= 1);
         assert(shape.whir.config.levels <= constants.whir_levels_max);
@@ -1258,7 +1318,6 @@ const OpeningShape = struct {
         return result;
     }
 
-    /// A Merkle row's words, one a lane.
     fn row_words(shape: *const OpeningShape, level: u32) u32 {
         const result = @as(u32, 1) << @intCast(shape.folds(level));
         assert(result >= 1);
@@ -1292,7 +1351,7 @@ const OpeningShape = struct {
     fn positions(shape: *const OpeningShape, level: u32) u32 {
         const depth = shape.tree_depth(level);
         assert(depth >= 1);
-        const result = 128 / depth;
+        const result = 192 / depth;
         assert(result >= 1);
         return result;
     }
@@ -1312,8 +1371,6 @@ const OpeningShape = struct {
         return result;
     }
 
-    /// The query positions of the levels before `level`, as many as each squeezes, the levels one
-    /// after another.
     fn positions_before(shape: *const OpeningShape, level: u32) u32 {
         assert(level <= shape.levels());
         var result: u32 = 0;
@@ -1324,13 +1381,11 @@ const OpeningShape = struct {
         return result;
     }
 
-    /// Every level's query positions.
     fn positions_total(shape: *const OpeningShape) u32 {
         return shape.positions_before(shape.levels());
     }
 };
 
-/// A value of an opening candidate. Upstream: the `Scalar`s of `opening_placeholders`.
 const CandidateTable = enum {
     n_levels,
     yr_level,
@@ -1353,7 +1408,6 @@ fn candidate_value(shape: *const OpeningShape, table: CandidateTable) u32 {
     };
 }
 
-/// A per-level value of an opening candidate. Upstream: the `Level`s of `opening_placeholders`.
 const LevelTable = enum {
     queries,
     folds,
@@ -1364,12 +1418,10 @@ const LevelTable = enum {
     log_message_columns,
     residual_fold_offset,
     residual_prefix_length,
-    high_bits,
     folds_offset,
     positions_offset,
 };
 
-/// A level's value, zero past the candidate's levels.
 fn level_value(shape: *const OpeningShape, table: LevelTable, level: u32) u32 {
     assert(level < constants.whir_levels_max);
     if (level >= shape.levels()) return 0;
@@ -1377,44 +1429,37 @@ fn level_value(shape: *const OpeningShape, table: LevelTable, level: u32) u32 {
     return switch (table) {
         .queries => shape.queries(level),
         .folds => shape.folds(level),
-        // 128-bit cells per leaf row: level 0's committed rows are base-field F64 (8 bytes a
-        // lane, two lanes a cell), deeper levels are native F128, one word a cell.
-        .leaf_cells => if (level == 0) shape.row_words(level) / 2 else shape.row_words(level),
+        // 16-byte cells per leaf row: level 0 is F64 (two lanes a cell), deeper levels are F192
+        // (three cells for every two lanes).
+        .leaf_cells => if (level == 0)
+            shape.row_words(level) / 2
+        else
+            3 * shape.row_words(level) / 2,
         .tree_depth => shape.tree_depth(level),
         .cap_depth => shape.cap_depth(level),
         .squeezes => shape.squeezes(level),
         .log_message_columns => shape.whir.log_message_columns[level],
         .residual_fold_offset => shape.folds_before(level + 1),
         .residual_prefix_length => shape.whir.log_message_columns[level] - shape.yr_log_len(),
-        .high_bits => stdx.log2_ceil(shape.folds(level)),
         .folds_offset => shape.folds_before(level),
         .positions_offset => shape.positions_before(level),
     };
 }
 
-/// The stacked opening's candidates: every size the native verifier accepts of an execution of
-/// the guest's bytecode, at every rate, rates outer and sizes inner.
 const Candidates = struct {
     shapes: []const OpeningShape,
-    /// The sizes at one rate: `open_stacked` has one arm per size and reads a size-only table at
-    /// the size's first-rate row.
     sizes: u32,
     levels_max: u32,
 };
 
-/// The stacked opening's candidate tables, one per committed size and rate: every size the
-/// native verifier accepts of an execution of the guest's bytecode,
-/// `min_execution_stacked_log(log_bytecode)..=MAX_STACKED_LOG`. Upstream: `opening_placeholders`.
+/// The stacked opening's candidate tables. Upstream: `opening_placeholders`.
 fn opening_placeholders(map: *Map, scratch: *Scratch, log_bytecode: u32) Error!void {
     const size_min = verifier.min_execution_stacked_log(log_bytecode);
     const size_max = constants.stack_log_max;
-    // Every execution stacks above the PCS floor, so its placed words fill more than half the
-    // stack, and more than half the level-0 lanes.
     assert(size_min <= size_max);
     assert(size_min > constants.stack_log_min);
     try map.scalar("ZERO_LANES_CAP", (@as(u32, 1) << constants.folding_factor_initial) / 2);
     const sizes = size_max - size_min + 1;
-    // The guest's rate selector is `g^rate / g`.
     comptime assert(constants.log_inv_rate_min == 1);
     var count: u32 = 0;
     var levels_max: u32 = 0;
@@ -1444,7 +1489,6 @@ fn opening_placeholders(map: *Map, scratch: *Scratch, log_bytecode: u32) Error!v
 fn candidate_tables(map: *Map, candidates: *const Candidates) Error!void {
     assert(candidates.shapes.len >= candidates.sizes);
     assert(candidates.shapes.len % candidates.sizes == 0);
-    // The size-only tables: a rate changes none of them.
     try candidate_table(map, "LIG_N_LEVELS", .n_levels, candidates, true);
     try candidate_table(map, "LIG_YR_LEVEL", .yr_level, candidates, true);
     try candidate_table(map, "LIG_YR_LOG_LEN", .yr_log_len, candidates, true);
@@ -1460,12 +1504,10 @@ fn candidate_tables(map: *Map, candidates: *const Candidates) Error!void {
     try level_table(map, "LIG_LOG_MSG_COLS", .log_message_columns, candidates, true);
     try level_table(map, "LIG_RESIDUAL_FOLD_OFF", .residual_fold_offset, candidates, true);
     try level_table(map, "LIG_RESIDUAL_PREFIX_LEN", .residual_prefix_length, candidates, false);
-    try level_table(map, "LIG_HIGH_BITS", .high_bits, candidates, false);
     try level_table(map, "LIG_FOLDS_OFF", .folds_offset, candidates, true);
     try level_table(map, "LIG_POS_OFF", .positions_offset, candidates, false);
 }
 
-/// One value per candidate.
 fn candidate_table(
     map: *Map,
     comptime name: []const u8,
@@ -1478,14 +1520,12 @@ fn candidate_table(
     try map.list_begin(name);
     for (shapes, 0..) |*shape, index| {
         const value = candidate_value(shape, table);
-        // The size-only opening table varies by rate otherwise.
         if (size_only) assert(value == candidate_value(&shapes[index % candidates.sizes], table));
         try map.item(value);
     }
     try map.list_end();
 }
 
-/// One row per candidate, its levels' values padded to the most levels with zeros.
 fn level_table(
     map: *Map,
     comptime name: []const u8,
@@ -1507,7 +1547,6 @@ fn level_table(
     try map.list_end();
 }
 
-/// A per-level value's most over every candidate.
 const Measure = enum {
     windows,
     message_columns,
@@ -1536,13 +1575,10 @@ fn opening_most(candidates: *const Candidates, measure: Measure) u32 {
     return result;
 }
 
-/// `decode_query_windows`: a squeezed word's positions, each its path bits `QW` at a time, then
-/// the cap leaf's index. `walk_path` takes one to four whole windows.
 fn opening_windows(shape: *const OpeningShape, level: u32) u32 {
     const depth = shape.tree_depth(level);
     const cap = shape.cap_depth(level);
-    assert(cap >= 2);
-    assert(cap <= 8);
+    assert(cap >= 2 and cap <= 8);
     const path = depth - cap;
     assert(path % child.query_window_bits == 0);
     const chunks = path / child.query_window_bits;
@@ -1551,29 +1587,19 @@ fn opening_windows(shape: *const OpeningShape, level: u32) u32 {
 }
 
 fn opening_caps(map: *Map, candidates: *const Candidates) Error!void {
-    // The guest rotates the terminal point by the lane-fold count to index it by witness
-    // coordinate, and the residual segment is what it rotates the last lane challenges past, so
-    // the residual may never be longer than that fold.
     for (candidates.shapes) |*shape| {
         assert(shape.yr_log_len() <= shape.folds(0));
         assert(shape.folds(0) == constants.folding_factor_initial);
         assert(shape.levels() > 1);
-        // A high part's index bits: the guest's `HIGH_BITS_CAP` is 3.
-        for (0..shape.levels()) |level| assert(shape.folds(@intCast(level)) <= 8);
     }
-    const windows = opening_most(candidates, .windows);
-    assert(windows <= child.query_windows_cap);
+    try map.scalar("QUERY_WINDOWS_CAP", opening_most(candidates, .windows));
     try map.scalar("LIG_POS_CAP", opening_most(candidates, .positions_total));
     try map.scalar("LIG_LOG_MSG_COLS_CAP", opening_most(candidates, .message_columns));
     try map.scalar("YR_LOG_CAP", opening_most(candidates, .yr_log_len));
-    // A deeper level's row, an E word a lane; level 0's is LANES_0.
     try map.scalar("LIG_ROW_CAP", opening_most(candidates, .row_words));
     try map.scalar("LIG_MAX_LEVELS", candidates.levels_max);
 }
 
-/// The first column of each column group: a maximal run of committed columns, in compact order,
-/// sharing one kappa source. Upstream: `col_groups` of `crates/aggregation/src/child.rs`, private
-/// in `src/aggregation/child.zig`.
 fn col_groups(sources: []const KappaSource, target: []u32) []const u32 {
     assert(target.len >= sources.len);
     var count: u32 = 0;
@@ -1586,7 +1612,6 @@ fn col_groups(sources: []const KappaSource, target: []u32) []const u32 {
     return target[0..count];
 }
 
-/// The committed columns' kappa sources and their groups.
 fn committed_column_placeholders(map: *Map, log_bytecode: u32) Error!void {
     var committed: [vm_layout.columns_count]KappaSource = undefined;
     var count: u32 = 0;
@@ -1604,7 +1629,7 @@ fn committed_column_placeholders(map: *Map, log_bytecode: u32) Error!void {
     for (sources) |source| try map.item(source.source);
     try map.list_end();
     try map.list_begin("COL_KAPPA_ADJ");
-    for (sources) |source| try map.item(source.adjustment);
+    for (sources) |source| try map.item(source.adj);
     try map.list_end();
     try map.scalar("N_COL_GROUPS", groups.len);
     try map.list_begin("COL_GROUP_START");
@@ -1613,8 +1638,6 @@ fn committed_column_placeholders(map: *Map, log_bytecode: u32) Error!void {
     try map.list_end();
 }
 
-/// The subspace-vanishing values of a level's message columns and their inverses, by the column
-/// count: block `n` at `n(n+1)/2`.
 fn vanish_placeholders(map: *Map, vanish: *[vanish_max]K, columns_max: u32) Error!void {
     assert(columns_max <= constants.whir_message_log_max);
     var count: u32 = 0;
@@ -1635,27 +1658,22 @@ fn vanish_placeholders(map: *Map, vanish: *[vanish_max]K, columns_max: u32) Erro
     try map.list_end();
 }
 
-/// The stacked bytecode's claim, the batch's seed, and the statement's layout. Upstream:
-/// `bytecode_placeholders`.
+/// The stacked bytecode's claim, the batch's label, and the statement's layout.
+/// Upstream: `bytecode_placeholders`.
 fn bytecode_placeholders(map: *Map, blocks: *const Blocks, log_bytecode: u32) Error!void {
     try map.scalar("BYTECODE_LOG", log_bytecode);
-    // The stacked bytecode: an encoding column per side for each two public coordinates, aligned
-    // with the bus tuple, so their slots span the fingerprint's own bits.
     var public: u32 = 0;
     for (blocks.coords[0..blocks.coords_count]) |*coord| {
         public += @intFromBool(!coord.sum and coord.atoms[0] == .public);
     }
     assert(public % 2 == 0);
     try map.scalar("BYTECODE_COLS", public / 2);
-    // The defer region is the claim's point (row, then slot) and its value.
     const defer_size = log_bytecode + constants.bus_bits + 1;
     try map.scalar("DEFER_SIZE", defer_size);
     try map.scalar("BYTECODE_VARS", log_bytecode + constants.bus_bits);
-    const seed = aggregation_seed();
-    inline for (seed, 0..) |cell, index| {
-        try map.scalar(std.fmt.comptimePrint("AGG_SEED_{d}", .{index}), literal(cell));
-    }
-    // A child's words: its statement's two, its fresh claim, and its carried claim's cells.
+    const label = keccak.keccak256(deferred.recursion_aggregation_label).halves();
+    try map.scalar("AGG_LABEL_0", literal(label[0]));
+    try map.scalar("AGG_LABEL_1", literal(label[1]));
     const child_words = 2 + 2 * defer_size;
     const rate = sponge.rate_scalars;
     const padded = stdx.div_ceil(child_words, rate) * rate;
@@ -1663,37 +1681,12 @@ fn bytecode_placeholders(map: *Map, blocks: *const Blocks, log_bytecode: u32) Er
     try map.scalar("AGG_CHILD_PAD", padded - child_words);
 }
 
-/// The capacity of the batch transcript's state, seeded from its label, as the five VM cells a
-/// permutation reads it from: lane 16 alone, then lanes 17 to 24 two to a cell. Upstream:
-/// `FiatShamirState::from_label(RECURSION_AGG_LABEL).capacity_cells()`, which no Zig file has:
-/// the sponge's state is read here.
-fn aggregation_seed() [5]E {
-    var state: sponge.Sponge = undefined;
-    state.init(.{
-        .fiat_shamir_iv = keccak.keccak256(deferred.recursion_aggregation_label),
-        .public_input = keccak.Digest.zero,
-    });
-    // Nothing waits: the capacity is the whole state.
-    assert(state.pending_count == 0);
-    const lanes = state.state;
-    var result: [5]E = undefined;
-    result[0] = .{ .c0 = lanes[16], .c1 = 0 };
-    for (result[1..], 1..) |*cell, index| {
-        cell.* = .{ .c0 = lanes[15 + 2 * index], .c1 = lanes[16 + 2 * index] };
-    }
-    assert(16 + 2 * (result.len - 1) == keccak.state_lanes - 1);
-    return result;
-}
-
-/// LeanDA (`doc/leanvm` sec:leanda). Upstream: `da_placeholders`.
+/// LeanDA. Upstream: `da_placeholders`.
 fn da_placeholders(map: *Map, ntt: *ntt_file.AdditiveNtt) Error!void {
     const root: keccak.Digest = .{ .bytes = da.root_of_padding_blob() };
     const pad = cells.hash_to_scalars(&root);
     try map.scalar("DA_PAD_BLOB_0", literal(pad[0]));
     try map.scalar("DA_PAD_BLOB_1", literal(pad[1]));
-    // `Vhat_j` at the domain point whose bits above `j` are `y`'s, `sum_l bit_l(y) beta_(j+1+l)`:
-    // the NTT's twiddles. `Vhat_j(beta_j) = 1` and the bits below `j` vanish, so `Vhat_j` at point
-    // `i` is `bit_j(i)` plus this at `i >> (j + 1)`: the factors the guest builds `L` from.
     ntt.standard(da.log_codeword_symbols);
     assert(ntt.dimension == da.log_blob_symbols + 1);
     const cell_bits = std.math.log2_int(u32, da.cells_per_row);
@@ -1702,8 +1695,6 @@ fn da_placeholders(map: *Map, ntt: *ntt_file.AdditiveNtt) Error!void {
     try vhat_tree(map, ntt, .{ .top = da.log_blob_symbols, .depth = cell_bits });
     try vhat_tree(map, ntt, .{ .top = da.log_cell_symbols - 1, .depth = da.log_cell_symbols });
     try map.list_end();
-    // `Vhat_j(beta_(log_cell_symbols + b))` for each factor `j` inside a cell and bit `b` of the
-    // cell index.
     try map.list_begin("DA_VHAT_COLUMN");
     for (0..cell_bits) |b| {
         for (0..da.log_cell_symbols) |j| {
@@ -1715,14 +1706,11 @@ fn da_placeholders(map: *Map, ntt: *ntt_file.AdditiveNtt) Error!void {
 }
 
 fn vhat(ntt: *const ntt_file.AdditiveNtt, at: struct { j: u32, y: u64 }) K {
-    // Bits above `j` only.
     assert(at.j <= da.log_blob_symbols);
     assert(at.y >> @intCast(da.log_blob_symbols - at.j) == 0);
     return ntt.twiddle(da.log_blob_symbols - at.j, at.y);
 }
 
-/// `Vhat_j` at each parent node `n` of a product tree over bits `top, top - 1, ...`, in heap
-/// order: `j` the bit `n` splits, the point its path's bits make.
 fn vhat_tree(
     map: *Map,
     ntt: *const ntt_file.AdditiveNtt,
@@ -1741,22 +1729,23 @@ fn vhat_tree(
     }
 }
 
-comptime {
-    // A leanSPHINCS chain step's address is WOTS_HASH's, the type the guest leaves zero.
-    assert(@backingInt(lean_sphincs.hash.AdrsType.wots_hash) == 0);
+/// Each address type where a hash's cell 1 holds it, byte 13: its high limb's bit 40.
+fn type_cell(typ: u8) u192 {
+    const value: E = .{ .c0 = 0, .c1 = @as(u64, typ) << 40, .c2 = 0 };
+    assert(value.c0 == 0 and value.c2 == 0);
+    return literal(value);
 }
 
 /// Both signature schemes' addresses and dispatch tables. Upstream: `signature_placeholders`.
 fn signature_placeholders(map: *Map) Error!void {
-    // Both schemes' WOTS+C: the digit sums of a dispatched group.
-    const widest = @max(signatures.lx_digit_group, signatures.digit_group);
     const chain_length = lean_xmss.chain_length;
-    assert(chain_length == lean_sphincs.chain_length);
+    const group = signatures.digit_group;
+    assert(chain_length == 4 and group == 4);
     try map.list_begin("DIGIT_SUMS");
-    for (0..std.math.pow(u32, chain_length, widest)) |k| {
+    for (0..std.math.pow(u32, chain_length, group)) |k| {
         var sum: u32 = 0;
         var rest: u32 = @intCast(k);
-        for (0..widest) |_| {
+        for (0..group) |_| {
             sum += rest % chain_length;
             rest /= chain_length;
         }
@@ -1764,60 +1753,19 @@ fn signature_placeholders(map: *Map) Error!void {
         try map.item(sum);
     }
     try map.list_end();
-    try xmss_placeholders(map);
-    try sphincs_placeholders(map);
-}
-
-fn xmss_address(tweak: lean_xmss.hash.Tweak) u128 {
-    const bytes = lean_xmss.hash.address(tweak);
-    assert(bytes.len == 16);
-    // The address's last eight bytes are zero, so it is one cell.
-    assert(std.mem.allEqual(u8, bytes[8..], 0));
-    return literal(cells.pack_16_bytes(&bytes));
-}
-
-/// leanXMSS: its hash types as its address lane holds them. Its addresses are derived per
-/// signature from the leaf index the signature carries.
-fn xmss_placeholders(map: *Map) Error!void {
-    const Tweak = lean_xmss.hash.Tweak;
-    try map.scalar("TW_CHAIN", xmss_address(Tweak{ .type = .chain, .lo = 0 }));
-    try map.scalar("TW_LEAF", xmss_address(Tweak{ .type = .leaf, .lo = 0 }));
-    try map.scalar("TW_NODE", xmss_address(Tweak{ .type = .node, .lo = 0 }));
-    try map.scalar("TW_MSG", xmss_address(Tweak{ .type = .message, .lo = 0 }));
-}
-
-/// An address's cell `half`: the first or the second sixteen bytes.
-fn sphincs_cell(adrs: lean_sphincs.hash.Adrs, half: u32) u128 {
-    assert(half < 2);
-    assert(adrs.bytes.len == 32);
-    return literal(cells.pack_16_bytes(adrs.bytes[16 * half ..][0..16]));
-}
-
-/// The leanSPHINCS instance: each address type as A1, the address's second cell, holds it, and
-/// the cell bit each address field's low bytes start at. The guest derives the rest of every
-/// address from the digest.
-fn sphincs_placeholders(map: *Map) Error!void {
-    const Adrs = lean_sphincs.hash.Adrs;
-    const at = Adrs.init(0, 0);
-    assert(std.mem.allEqual(u8, &at.bytes, 0));
-    assert(lean_sphincs.layer_heights.len == lean_sphincs.layers);
-    try map.scalar("SP_LAYER_MUL", sphincs_cell(Adrs.init(1, 0), 0));
-    try map.scalar("SP_TREE_MUL_0", sphincs_cell(Adrs.init(0, 1), 0));
-    try map.scalar("SP_TREE_MUL_1", sphincs_cell(Adrs.init(0, 1 << 8), 0));
-    try map.scalar("SP_TREE_MUL_2", sphincs_cell(Adrs.init(0, 1 << 16), 0));
-    try map.scalar("SP_KEY_MUL_0", sphincs_cell(at.with(.key_pair, 1), 1));
-    try map.scalar("SP_KEY_MUL_1", sphincs_cell(at.with(.key_pair, 1 << 8), 1));
-    try map.scalar("SP_WORD2_MUL", sphincs_cell(at.with(.chain, 1), 1));
-    try map.scalar("SP_WORD3_MUL_0", sphincs_cell(at.with(.tree_index, 1), 1));
-    try map.scalar("SP_WORD3_MUL_1", sphincs_cell(at.with(.tree_index, 1 << 8), 1));
-    inline for (lean_sphincs.layer_heights, 0..) |height, layer| {
-        try map.scalar(std.fmt.comptimePrint("SP_HEIGHT_{d}", .{layer}), height);
-    }
-    try map.scalar("SP_WOTS_PK", sphincs_cell(at.with_type(.wots_pk), 1));
-    try map.scalar("SP_TREE", sphincs_cell(at.with_type(.tree), 1));
-    try map.scalar("SP_FORS_TREE", sphincs_cell(at.with_type(.fors_tree), 1));
-    try map.scalar("SP_FORS_ROOTS", sphincs_cell(at.with_type(.fors_roots), 1));
-    try map.scalar("SP_WOTS_ENC", sphincs_cell(at.with_type(.wots_enc), 1));
+    const lx_frame = statement.frame_parts(&lean_xmss.wots.frame);
+    try map.scalar("LX_FRAME0", literal(lx_frame.first));
+    try map.scalar("LX_FRAME", literal(lx_frame.rest));
+    const sp_frame = statement.frame_parts(&lean_sphincs.hash.frame);
+    try map.scalar("SP_FRAME0", literal(sp_frame.first));
+    try map.scalar("SP_FRAME", literal(sp_frame.rest));
+    try map.scalar("LX_LEAF_TYPE", type_cell(lean_xmss.hash.adrs_wots_pk));
+    try map.scalar("LX_NODE_TYPE", type_cell(lean_xmss.hash.adrs_tree));
+    try map.scalar("SP_PK_TYPE", type_cell(lean_sphincs.hash.adrs_wots_pk));
+    try map.scalar("SP_TREE_TYPE", type_cell(lean_sphincs.hash.adrs_tree));
+    try map.scalar("SP_FORS_TYPE", type_cell(lean_sphincs.hash.adrs_fors_tree));
+    try map.scalar("SP_ROOTS_TYPE", type_cell(lean_sphincs.hash.adrs_fors_roots));
+    try map.scalar("SP_ENC_TYPE", type_cell(lean_sphincs.hash.adrs_encoding));
 }
 
 test {
@@ -1922,7 +1870,6 @@ test "zkdsl: placeholders at another bytecode size keep their shape" {
     try storage.init(gpa);
     defer storage.deinit(gpa);
     const log_bytecode = try test_log_bytecode(gpa);
-    // The names are constants, which outlive the storage's next map.
     var names: [entries_max][]const u8 = undefined;
     const guest = try placeholder_map(&storage.storage, log_bytecode);
     for (guest, names[0..guest.len]) |entry, *name| name.* = entry.name;
@@ -1937,7 +1884,6 @@ test "zkdsl: placeholders at another bytecode size keep their shape" {
         try test_expect_number(map, "BYTECODE_LOG_PLACEHOLDER", other);
         try test_expect_number(map, "DEFER_SIZE_PLACEHOLDER", other + constants.bus_bits + 1);
         try test_expect_number(map, "LIG_MIN_LOG_SIZE_PLACEHOLDER", size_min);
-        // A row per stacked size at every rate.
         const sizes = constants.stack_log_max - size_min + 1;
         const levels = test_value(map, "LIG_N_LEVELS_PLACEHOLDER");
         try std.testing.expectEqual(4 * sizes, test_items(levels));

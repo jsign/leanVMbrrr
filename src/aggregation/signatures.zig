@@ -1,14 +1,10 @@
 //! The raw signatures' witnesses: what the guest is handed to verify one leanXMSS or one
 //! leanSPHINCS signature, read off the signature by verifying it natively.
 //!
-//! Both schemes' one-time keys go through the guest's one WOTS+C walk: the same chain length and
-//! digits dispatched a group at a time. leanSPHINCS groups `digit_group` digits, the last chain
-//! alone; leanXMSS `lx_digit_group`, then the rest.
-//!
 //! A signature's witness has the same shape whatever the signature, so it is a fixed struct,
 //! which a worker fills and the node then pushes, entry by entry, in upstream's order.
 //!
-//! Upstream: `lean_xmss_hints` and `lean_sphincs_hints` of `crates/aggregation/src/hints.rs`.
+//! Upstream: `crates/aggregation/src/hints.rs`.
 
 const std = @import("std");
 const stdx = @import("../stdx.zig");
@@ -19,304 +15,482 @@ const lean_sphincs = @import("../schemes/lean_sphincs.zig");
 const aggregation = @import("aggregation.zig");
 const cells = @import("cells.zig");
 const hints_file = @import("hints.zig");
+const statement = @import("statement.zig");
 const assert = stdx.assert;
 const E = field.E;
 const Hints = hints_file.Hints;
 
+/// leanXMSS's digits are dispatched `digit_group` at a time, a byte of the digest.
 /// Upstream: `DIGIT_GROUP`.
-pub const digit_group = 3;
-/// The guest's `LX_DIGIT_GROUP`. Upstream: `LX_DIGIT_GROUP`.
-pub const lx_digit_group = 4;
+pub const digit_group = 4;
 /// The guest's `LX_WINDOW`: index bits a path dispatch covers. Upstream: `LX_WINDOW`.
 pub const lx_window = 8;
-/// The end of `H_msg`'s second call's low lane: its bytes past the digest are the guest's
-/// `SP_UNUSED_BYTES`, `8 - (digest_bytes - 32)`. Upstream: `SP_LANE_END`.
-const sp_lane_end = 32 + 8;
+/// The first cell of a key's stream the guest hints: block 0 reads the first two values from
+/// slots. Upstream: `GRID0`.
+pub const grid0 = 5;
+
+const prefix_bytes = lean_xmss.hash.prefix_bytes;
+const hash_bytes = lean_xmss.hash.hash_bytes;
+
+/// The last cell of a key's stream of `values_bytes` bytes of values. Upstream: `stream_last`.
+pub fn stream_last(values_bytes: u32) u32 {
+    assert(values_bytes > 0);
+    const result = (prefix_bytes + values_bytes - 1) / 16;
+    assert(result >= grid0);
+    return result;
+}
+
+const lx_ends_bytes = lean_xmss.chains * hash_bytes;
+/// leanXMSS's one-time public key's input: its last stream cell and its blocks, the last even.
+/// Upstream: `LX_LAST`, `WOTS_BLOCKS`.
+pub const lx_last = stream_last(lx_ends_bytes);
+pub const wots_blocks: u32 = @intCast(keccak.permutations(prefix_bytes + lx_ends_bytes));
+
+const sp_ends_bytes = lean_sphincs.chains * hash_bytes;
+const sp_fors_roots_bytes = lean_sphincs.fors_trees * hash_bytes;
+/// leanSPHINCS's one-time public key's input and the FORS key's: their last stream cells and
+/// blocks. Upstream: `SP_LAST`, `SP_WOTS_BLOCKS`, `SP_ROOTS_LAST`.
+pub const sp_last = stream_last(sp_ends_bytes);
+pub const sp_wots_blocks: u32 = @intCast(keccak.permutations(prefix_bytes + sp_ends_bytes));
+pub const sp_roots_last = stream_last(sp_fors_roots_bytes);
 
 const lx_windows_count = lean_xmss.lifetime_log / lx_window;
-const lx_digits_count = stdx.div_ceil(lean_xmss.chains, lx_digit_group);
-const sp_digits_count = stdx.div_ceil(lean_sphincs.chains, digit_group);
-const sp_unused_count = sp_lane_end - lean_sphincs.digest_bytes;
-const sp_height_max = @max(
+const lx_digits_count = lean_xmss.chains / digit_group;
+const lx_stream_len = lx_last - grid0;
+const lx_q_count = 8 + 16 + 24;
+
+const sp_roots_len = sp_roots_last - grid0;
+const sp_stream_len = sp_last - grid0;
+const sp_fors_q_len = lean_sphincs.fors_height / 2 + 1;
+const sp_top_windows = [3][2]u32{ .{ 0, 7 }, .{ 7, 7 }, .{ 14, 6 } };
+const sp_top_q_len = 7 + 14;
+const sp_height_max: u32 = @max(
     lean_sphincs.layer_heights[0],
     lean_sphincs.layer_heights[1],
     lean_sphincs.layer_heights[2],
 );
 
 comptime {
-    assert(lean_sphincs.digit_bits * lean_sphincs.chains == 128);
-    assert(lean_sphincs.chains % digit_group == 1);
-    assert(lean_xmss.digit_bits == lean_sphincs.digit_bits);
-    assert(lean_xmss.chains % lx_digit_group == 0);
-    // The guest dispatches on a leaf index a window at a time.
-    assert(lean_xmss.lifetime_log == 32);
-    assert(lean_xmss.lifetime_log % lx_window == 0);
-    // The guest reads the leanSPHINCS digest as this shape lays it out: the FORS leaves fill
-    // the first call's first 30 bytes, each byte in at most two of them, the tree index's three
-    // bytes follow, the last in the second call, then the bottom leaf.
-    assert(lean_sphincs.layer_heights[0] == 8);
-    assert(lean_sphincs.layer_heights[1] == 8);
-    assert(lean_sphincs.layer_heights[2] == 10);
+    assert(lean_xmss.digit_bits * digit_group == 8);
+    assert(lean_xmss.chains % digit_group == 0);
+    assert(lean_xmss.lifetime_log == 32 and lx_window == 8);
+    assert(prefix_bytes == lean_sphincs.hash.prefix_bytes and prefix_bytes == 42);
+    assert(hash_bytes == 20 and lean_sphincs.hash.hash_bytes == 20);
+    assert(grid0 == (prefix_bytes + 2 * hash_bytes) / 16 and grid0 - 1 == 4);
+    assert(wots_blocks % 2 == 1 and (prefix_bytes + lx_ends_bytes) % 16 == 10);
+    assert(sp_wots_blocks % 2 == 1 and (prefix_bytes + sp_ends_bytes) % 16 == 10);
+    assert(keccak.permutations(prefix_bytes + sp_fors_roots_bytes) == 3);
+    assert((prefix_bytes + sp_fors_roots_bytes) % 16 == 14);
     assert(lean_sphincs.layers == 3);
-    assert(lean_sphincs.md_bytes == 30);
-    assert(lean_sphincs.fors_trees * lean_sphincs.fors_height == 240);
-    assert(lean_sphincs.fors_height == 10);
-    assert(lean_sphincs.fors_trees << lean_sphincs.fors_height <= 1 << 16);
-    assert(lean_sphincs.tree_index_bytes == 3);
-    assert(lean_sphincs.leaf_index_bytes == 1);
-    assert(lean_sphincs.digest_calls == 2);
-    assert(8 % lean_sphincs.digit_bits == 0);
-    assert(lean_sphincs.digest_bytes > 32);
-    assert(lean_sphincs.digest_bytes <= sp_lane_end);
-    assert(lean_xmss.hash.hash_bytes == 16);
-    assert(lean_sphincs.hash.hash_bytes == 16);
+    assert(lean_sphincs.layer_heights[0] == 5);
+    assert(lean_sphincs.layer_heights[1] == 5);
+    assert(lean_sphincs.layer_heights[2] == 20);
+    assert(lean_sphincs.fors_height == 10 and lean_sphincs.fors_trees == 17);
+    assert(lean_sphincs.md_bytes == 22);
+    assert(lean_sphincs.digit_bits == 4 and lean_sphincs.chains == 40);
+    assert(lean_sphincs.chain_length == 16 and lean_sphincs.counter_bytes == 4);
+    assert(lean_sphincs.wots.encoding_input_bytes == 66);
 }
 
-/// The digits of a WOTS+C codeword as the guest dispatches on them: `size` at a time, then the
-/// rest, each group's index little endian in base `chain_length`, in the exponent. Upstream:
-/// `digit_hints`.
-fn digit_hints(codeword: []const u8, size: u32, target: []E) void {
-    assert(target.len == stdx.div_ceil(codeword.len, size));
-    assert(lean_xmss.chain_length == lean_sphincs.chain_length);
-    for (target, 0..) |*cell, group| {
-        const digits = codeword[group * size .. @min(codeword.len, (group + 1) * size)];
+/// The digits of a WOTS+C codeword as the guest dispatches on them, `group` at a time, each
+/// group's index in base `base`, most significant first, in the exponent. Upstream: `digit_hints`.
+fn digit_hints(
+    codeword: []const u8,
+    params: struct { group: u32, base: u32 },
+    target: []E,
+) void {
+    assert(codeword.len % params.group == 0);
+    assert(target.len == codeword.len / params.group);
+    for (target, 0..) |*cell, chunk| {
+        const digits = codeword[chunk * params.group ..][0..params.group];
         var index: u64 = 0;
-        var position = digits.len;
-        while (position > 0) {
-            position -= 1;
-            index = index * lean_xmss.chain_length + digits[position];
+        for (digits) |d| {
+            assert(d < params.base);
+            index = index * params.base + d;
         }
         cell.* = cells.count(index);
     }
 }
 
-/// One leanXMSS signature's witness: its leaf index shifted by each multiple of `lx_window` and
-/// those windows in the exponent, then the sibling of every node on the path, the randomizer, the
-/// codeword's digits, and the chain values they start from.
+/// A 20-byte value as a slot: two cells holding its bytes, zero past them.
+/// Upstream: `value_slot`.
+fn value_slot(value: *const [hash_bytes]u8) [2]E {
+    const result = [2]E{ cells.pack_16_bytes(value[0..16]), cells.low_limb(value[16..20]) };
+    assert(result[0].c2 == 0 and result[1].c1 == 0 and result[1].c2 == 0);
+    return result;
+}
+
+/// Slots in order: chain starts or a path's siblings from the leaf's level up.
+/// Upstream: `value_slots`.
+fn value_slots(values: []const [hash_bytes]u8, target: []E) void {
+    assert(target.len == 2 * values.len);
+    for (values, 0..) |*value, i| {
+        const slot = value_slot(value);
+        target[2 * i] = slot[0];
+        target[2 * i + 1] = slot[1];
+    }
+    if (values.len > 0) assert(target[0].c2 == 0);
+}
+
+/// `BE32(v)` where an address's `w3` sits in its cell 2: its first two bytes at bits 48 to 64,
+/// its last two at 64 to 80. Upstream: `index_word`.
+fn index_word(v: u64) E {
+    var b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b, @truncate(v), .big);
+    const result: E = .{
+        .c0 = (@as(u64, b[0]) << 48) | (@as(u64, b[1]) << 56),
+        .c1 = @as(u64, b[2]) | (@as(u64, b[3]) << 8),
+        .c2 = 0,
+    };
+    assert(result.c2 == 0);
+    assert(result.c1 >> 16 == 0);
+    return result;
+}
+
+/// `BE32(v)` where a hash's cell 1 holds a tree's last four bytes: bits 8 to 40 of its high limb,
+/// as a low limb. Upstream: `tree_word`.
+fn tree_word(v: u64) E {
+    var b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b, @truncate(v), .big);
+    const result: E = .{
+        .c0 = (@as(u64, b[0]) << 8) | (@as(u64, b[1]) << 16) |
+            (@as(u64, b[2]) << 24) | (@as(u64, b[3]) << 32),
+        .c1 = 0,
+        .c2 = 0,
+    };
+    assert(result.c1 == 0 and result.c2 == 0);
+    return result;
+}
+
+/// A key's stream as the guest hints it, the padded input `P | ADRSc | values` 16 bytes a cell:
+/// cells from `grid0` to before `last`, the bytes of the first two values zero; returns the edge
+/// (the last cell's low limb and the bytes of its high limb before padding).
+/// Upstream: `key_stream`.
+fn key_stream(values: []const u8, grid_out: []E) [2]E {
+    assert(values.len <= lx_ends_bytes);
+    assert(values.len >= 2 * hash_bytes);
+    var input: [prefix_bytes + lx_ends_bytes + 16]u8 = @splat(0);
+    const end: u32 = prefix_bytes + @as(u32, @intCast(values.len));
+    @memcpy(input[prefix_bytes + 2 * hash_bytes .. end], values[2 * hash_bytes ..]);
+    const last = (end - 1) / 16;
+    assert(end - 16 * last > 8);
+    assert(grid_out.len == last - grid0);
+    for (grid0..last, grid_out) |k, *cell| {
+        cell.* = cells.pack_16_bytes(input[16 * k ..][0..16]);
+    }
+    return .{
+        cells.low_limb(input[16 * last ..][0..8]),
+        cells.low_limb(input[16 * last + 8 .. end]),
+    };
+}
+
+/// Each leanXMSS path window `u` above the first's part of the address words of the nodes `z`
+/// below it. Upstream: `lean_xmss_q`.
+fn lean_xmss_q(index: u64, out: *[lx_q_count]E) void {
+    var at: u32 = 0;
+    for (1..lx_windows_count) |u_usize| {
+        const u: u32 = @intCast(u_usize);
+        const bits = index & (@as(u64, 255) << @intCast(lx_window * u));
+        for (1..lx_window * u + 1) |z| {
+            out[at] = index_word(bits >> @intCast(z));
+            at += 1;
+        }
+    }
+    assert(at == lx_q_count);
+    assert(out[0].c2 == 0);
+}
+
+/// One leanXMSS signature's witness. Upstream: `lean_xmss_hints`.
 pub const LeanXmssWitness = struct {
+    claim: [statement.claim_hint_len]E,
+    rand: [2]E,
+    stream_edge: [2]E,
     index: [lx_windows_count]E,
     windows: [lx_windows_count]E,
-    path: [lean_xmss.lifetime_log]E,
-    randomizer: E,
     digits: [lx_digits_count]E,
-    chain_starts: [lean_xmss.chains]E,
+    wots_chain: [2 * lean_xmss.chains]E,
+    stream: [lx_stream_len]E,
+    sibs: [2 * lean_xmss.lifetime_log]E,
+    q: [lx_q_count]E,
 
-    /// False if the signature's digest is not a codeword: an invalid signature.
+    /// False if the signature's digest is not a codeword or the path does not reach `pk.root`.
     /// Upstream: `lean_xmss_hints`.
     pub fn init(target: *LeanXmssWitness, raw: *const aggregation.RawLeanXmss) bool {
-        const index: u64 = raw.signature.leaf_index;
+        const pp = &raw.public_key.public_param;
+        const pk_root = &raw.public_key.merkle_root;
+        const e = raw.signature.leaf_index;
+        const index: u64 = e;
+        const digest = lean_xmss.wots.message_digest(.{
+            .randomizer = &raw.signature.randomizer,
+            .public_param = pp,
+            .root = pk_root,
+            .leaf_index = e,
+            .message = &raw.message,
+        });
+        const x = lean_xmss.wots.codeword(&digest) orelse return false;
+        var ends: [lean_xmss.chains]lean_xmss.Digest = undefined;
+        lean_xmss.wots.chain_ends(pp, e, &x, &raw.signature.chain_values, &ends);
+        const leaf = lean_xmss.wots.wots_pk(pp, e, &ends);
+        const root = lean_xmss.tree.tree_fold(pp, e, leaf, &raw.signature.path);
+        if (!std.mem.eql(u8, &root, pk_root)) return false;
+
+        const claim = raw.claim();
+        target.claim = statement.lean_xmss_claim_hint(&claim);
+        target.rand = value_slot(&raw.signature.randomizer);
+        target.stream_edge = key_stream(std.mem.sliceAsBytes(&ends), &target.stream);
         for (&target.index, &target.windows, 0..) |*shifted, *window, w| {
             const value = index >> @intCast(w * lx_window);
-            shifted.* = .{ .c0 = value, .c1 = 0 };
+            shifted.* = .{ .c0 = value, .c1 = 0, .c2 = 0 };
             window.* = cells.count(value % (1 << lx_window));
         }
-        // The root is the key's, which the guest checks against the claim: only the codeword is
-        // needed.
-        const digest = lean_xmss.wots.message_digest(
-            &raw.public_key.public_param,
-            raw.signature.leaf_index,
-            raw.signature.randomizer,
-            &raw.message,
-        );
-        const cw = lean_xmss.wots.codeword(&digest) orelse return false;
-        for (&target.path, &raw.signature.path) |*cell, *sibling| {
-            cell.* = cells.pack_16_bytes(sibling);
-        }
-        target.randomizer = cells.pack_16_bytes(&raw.signature.randomizer);
-        digit_hints(&cw, lx_digit_group, &target.digits);
-        for (&target.chain_starts, &raw.signature.chain_values) |*cell, *value| {
-            cell.* = cells.pack_16_bytes(value);
-        }
+        digit_hints(&x, .{ .group = digit_group, .base = lean_xmss.chain_length }, &target.digits);
+        value_slots(&raw.signature.chain_values, &target.wots_chain);
+        value_slots(&raw.signature.path, &target.sibs);
+        lean_xmss_q(index, &target.q);
         assert(target.digits.len == lx_digits_count);
+        assert(target.stream.len == lx_stream_len);
         return true;
     }
 
     /// The witness's entries, in upstream's order.
     pub fn push(witness: *const LeanXmssWitness, hints: *Hints) void {
+        hints.push(.lx_claim, &witness.claim);
+        hints.push(.lx_rand, &witness.rand);
+        hints.push(.lx_stream_edge, &witness.stream_edge);
         hints.push(.lx_index, &witness.index);
         hints.push(.lx_windows, &witness.windows);
-        for (witness.path) |cell| hints.push_one(.lx_path, cell);
-        hints.push_one(.randomizer, witness.randomizer);
         hints.push(.lx_digits, &witness.digits);
-        for (witness.chain_starts) |cell| hints.push_one(.chain_starts, cell);
-        assert(witness.path.len == lean_xmss.lifetime_log);
+        hints.push(.wots_chain, &witness.wots_chain);
+        hints.push(.lx_stream, &witness.stream);
+        hints.push(.lx_sibs, &witness.sibs);
+        hints.push(.lx_q, &witness.q);
+        assert(witness.sibs.len == 2 * lean_xmss.lifetime_log);
         assert(hints.entries_count >= entries_xmss);
     }
 };
 
 /// The entries and values a leanXMSS witness pushes.
-pub const entries_xmss = 2 + lean_xmss.lifetime_log + 2 + lean_xmss.chains;
-pub const values_xmss = 2 * lx_windows_count + lean_xmss.lifetime_log + 1 +
-    lx_digits_count + lean_xmss.chains;
+pub const entries_xmss = 10;
+pub const values_xmss = statement.claim_hint_len + 2 + 2 + 2 * lx_windows_count +
+    lx_digits_count + 2 * lean_xmss.chains + lx_stream_len +
+    2 * lean_xmss.lifetime_log + lx_q_count;
 
 /// One leanSPHINCS layer's witness.
 pub const LeanSphincsLayer = struct {
-    counter: [lean_sphincs.counter_bytes]E,
-    digits: [sp_digits_count]E,
-    chain_starts: [lean_sphincs.chains]E,
-    /// The two children of every node on the key's path, in order.
-    siblings: [sp_height_max][2]E,
+    sibs: [2 * sp_height_max]E,
+    ctr: [lean_sphincs.counter_bytes]E,
+    stream: [sp_stream_len]E,
+    digits: [lean_sphincs.chains]E,
+    wots_chain: [2 * lean_sphincs.chains]E,
 };
 
-/// One leanSPHINCS signature's witness: the randomizer, the bytes of `H_msg`'s second call's low
-/// lane past the digest, each FORS tree's secret and the ordered children of every node on its
-/// climb, then per layer, bottom first, the encoding counter's bytes, the codeword digits (three
-/// at a time, in the exponent), the chain values they start from, and the ordered children of
-/// every node on the key's path.
-///
-/// The guest derives the index and every FORS leaf from the digest itself, so nothing here
-/// carries them. The signer's message is not hinted either: it rides its slot in the coverage
-/// table.
+/// One leanSPHINCS signature's witness. Upstream: `lean_sphincs_hints`.
 pub const LeanSphincsWitness = struct {
-    randomizer: E,
-    unused: [sp_unused_count]E,
-    fors_secrets: [lean_sphincs.fors_trees]E,
-    fors_nodes: [lean_sphincs.fors_trees][lean_sphincs.fors_height][2]E,
+    claim: [statement.claim_hint_len]E,
+    rand: [2]E,
+    junk: [5]E,
+    edges: [2 * (1 + lean_sphincs.layers)]E,
+    index: [2 + 4 * sp_top_windows.len]E,
+    index_windows: [2 + sp_top_windows.len]E,
+    fors_windows: [2 * lean_sphincs.fors_trees]E,
+    roots: [sp_roots_len]E,
+    fors_secrets: [lean_sphincs.fors_trees][2]E,
+    fors_sibs: [lean_sphincs.fors_trees][2 * lean_sphincs.fors_height]E,
+    fors_q: [lean_sphincs.fors_trees][sp_fors_q_len]E,
     layers: [lean_sphincs.layers]LeanSphincsLayer,
+    top_q: [sp_top_q_len]E,
 
-    /// False if a layer's counter does not encode: an invalid signature. Upstream:
-    /// `lean_sphincs_hints`.
+    /// False if a layer's counter does not encode or the hypertree does not reach `pk.root`.
+    /// Upstream: `lean_sphincs_hints`.
     pub fn init(target: *LeanSphincsWitness, raw: *const aggregation.RawLeanSphincs) bool {
-        const signature = &raw.signature;
-        const pk_seed = &raw.public_key.pk_seed;
-        target.randomizer = cells.pack_16_bytes(&signature.randomizer);
-        var digest: [keccak.digest_bytes * lean_sphincs.digest_calls]u8 = undefined;
-        lean_sphincs.hash.h_msg(&signature.randomizer, &raw.public_key, &raw.message, &digest);
-        const fields = lean_sphincs.digest_fields(&digest);
-        cells.exponent_bytes(digest[lean_sphincs.digest_bytes..sp_lane_end], &target.unused);
-        for (&target.fors_secrets, &signature.fors) |*cell, *tree| {
-            cell.* = cells.pack_16_bytes(&tree.secret);
-        }
-        // On every path the guest does not order a node and its sibling: it is handed the two
-        // children in order and checks that the node it holds is the one its bit names.
-        var children: [lean_sphincs.fors_trees][lean_sphincs.fors_height][2]lean_sphincs.Digest =
-            undefined;
-        var signed = lean_sphincs.fors.fors_recover(
-            pk_seed,
-            fields.index,
-            &fields.leaves,
-            &signature.fors,
-            &children,
+        const digest = lean_sphincs.hash.message_digest(
+            &raw.signature.randomizer,
+            &raw.public_key,
+            &raw.message,
         );
-        for (&target.fors_nodes, &children) |*tree_cells, *tree_children| {
-            for (tree_cells, tree_children) |*pair_cells, *pair| pair_cells.* = ordered(pair);
-        }
-        for (&target.layers, &signature.layers, 0..) |*layer, *layer_signature, layer_index| {
-            const key = lean_sphincs.OtsKey.of_index(@intCast(layer_index), fields.index);
-            var codeword: [lean_sphincs.chains]u8 = undefined;
-            const leaf = lean_sphincs.wots.wots_leaf(
-                pk_seed,
-                key,
-                signed,
-                layer_signature,
-                &codeword,
-            ) orelse return false;
-            signed = layer_init(layer, .{ .pk_seed = pk_seed, .key = key, .leaf = leaf }, .{
-                .codeword = &codeword,
-                .layer_signature = layer_signature,
-                .path = signature.path(@intCast(layer_index)),
+        const fields = lean_sphincs.digest_fields(&digest);
+        return target.init_at(raw, &digest, fields);
+    }
+
+    /// Witness at `(fields.index, fields.leaves)`, and whether the signature verifies there.
+    /// Upstream: `lean_sphincs_hints_at`.
+    pub fn init_at(
+        target: *LeanSphincsWitness,
+        raw: *const aggregation.RawLeanSphincs,
+        digest: *const keccak.Digest,
+        fields: lean_sphincs.DigestFields,
+    ) bool {
+        const claim = raw.claim();
+        target.claim = statement.lean_sphincs_claim_hint(&claim);
+        target.rand = value_slot(&raw.signature.randomizer);
+        fill_sphincs_header(target, digest, fields.index);
+        var signed = fill_sphincs_fors(target, raw, fields);
+        var valid = true;
+        for (&target.layers, &raw.signature.layers, 0..) |*layer, *layer_sig, layer_index| {
+            const layer_u32: u32 = @intCast(layer_index);
+            const result = fill_sphincs_layer(layer, .{
+                .pk_seed = &raw.public_key.pk_seed,
+                .key = lean_sphincs.OtsKey.of_index(layer_u32, fields.index),
+                .signed = &signed,
+                .layer_sig = layer_sig,
+                .path = raw.signature.path(layer_u32),
             });
+            valid = valid and result.valid;
+            signed = result.next_root;
+            target.edges[2 * (1 + layer_index) ..][0..2].* = result.edge;
         }
-        return true;
-    }
-
-    fn layer_init(layer: *LeanSphincsLayer, at: struct {
-        pk_seed: *const lean_sphincs.PkSeed,
-        key: lean_sphincs.OtsKey,
-        leaf: lean_sphincs.Digest,
-    }, opened: struct {
-        codeword: *const [lean_sphincs.chains]u8,
-        layer_signature: *const lean_sphincs.LayerSignature,
-        path: []const lean_sphincs.Digest,
-    }) lean_sphincs.Digest {
-        assert(opened.path.len <= sp_height_max);
-        var counter: [lean_sphincs.counter_bytes]u8 = undefined;
-        std.mem.writeInt(u32, &counter, opened.layer_signature.counter, .big);
-        cells.exponent_bytes(&counter, &layer.counter);
-        digit_hints(opened.codeword, digit_group, &layer.digits);
-        for (&layer.chain_starts, &opened.layer_signature.wots) |*cell, *value| {
-            cell.* = cells.pack_16_bytes(value);
-        }
-        var pairs: [sp_height_max][2]lean_sphincs.Digest = undefined;
-        const height = opened.path.len;
-        const children = pairs[0..height];
-        const root = lean_sphincs.tree_fold(at.pk_seed, at.key, at.leaf, opened.path, children);
-        for (layer.siblings[0..height], pairs[0..height]) |*pair_cells, *pair| {
-            pair_cells.* = ordered(pair);
-        }
-        assert(height == lean_sphincs.layer_heights[at.key.layer]);
-        return root;
-    }
-
-    fn ordered(pair: *const [2]lean_sphincs.Digest) [2]E {
-        return .{ cells.pack_16_bytes(&pair[0]), cells.pack_16_bytes(&pair[1]) };
+        assert(target.top_q.len == sp_top_q_len);
+        return valid and std.mem.eql(u8, &signed, &raw.public_key.root);
     }
 
     /// The witness's entries, in upstream's order.
     pub fn push(witness: *const LeanSphincsWitness, hints: *Hints) void {
-        hints.push_one(.sp_rand, witness.randomizer);
-        hints.push(.sp_unused, &witness.unused);
-        for (witness.fors_secrets) |cell| hints.push_one(.sp_fors_secrets, cell);
-        for (&witness.fors_nodes) |*tree| {
-            for (tree) |*pair| hints.push(.sp_fors_nodes, pair);
+        hints.push(.sp_claim, &witness.claim);
+        hints.push(.sp_rand, &witness.rand);
+        hints.push(.sp_junk, &witness.junk);
+        hints.push(.sp_edges, &witness.edges);
+        hints.push(.sp_index, &witness.index);
+        hints.push(.sp_index_windows, &witness.index_windows);
+        hints.push(.sp_fors_windows, &witness.fors_windows);
+        hints.push(.sp_roots, &witness.roots);
+        for (0..lean_sphincs.fors_trees) |c| {
+            hints.push(.sp_fors, &witness.fors_secrets[c]);
+            hints.push(.sp_fors_sibs, &witness.fors_sibs[c]);
+            hints.push(.sp_fors_q, &witness.fors_q[c]);
         }
         for (&witness.layers, lean_sphincs.layer_heights) |*layer, height| {
-            hints.push(.sp_counter, &layer.counter);
-            for (layer.digits) |cell| hints.push_one(.digits, cell);
-            for (layer.chain_starts) |cell| hints.push_one(.chain_starts, cell);
-            for (layer.siblings[0..height]) |*pair| hints.push(.siblings, pair);
+            hints.push(.sp_sibs, layer.sibs[0 .. 2 * height]);
+            hints.push(.sp_ctr, &layer.ctr);
+            hints.push(.sp_stream, &layer.stream);
+            hints.push(.sp_digits, &layer.digits);
+            hints.push(.wots_chain, &layer.wots_chain);
         }
+        hints.push(.sp_top_q, &witness.top_q);
         assert(witness.layers.len == lean_sphincs.layers);
         assert(hints.entries_count >= entries_sphincs);
     }
 };
 
-const sp_heights_total = lean_sphincs.height_total;
-/// The entries and values a leanSPHINCS witness pushes.
-pub const entries_sphincs = 2 + lean_sphincs.fors_trees * (1 + lean_sphincs.fors_height) +
-    lean_sphincs.layers * (1 + sp_digits_count + lean_sphincs.chains) + sp_heights_total;
-pub const values_sphincs = 1 + sp_unused_count +
-    lean_sphincs.fors_trees * (1 + 2 * lean_sphincs.fors_height) +
-    lean_sphincs.layers * (lean_sphincs.counter_bytes + sp_digits_count + lean_sphincs.chains) +
-    2 * sp_heights_total;
-
-comptime {
-    assert(entries_xmss == 100);
-    assert(values_xmss == 121);
-    assert(entries_sphincs == 553);
-    assert(values_sphincs == 833);
-}
-
-/// A leanXMSS address as the cell the guest holds it in.
-fn test_address_cell(tweak: lean_xmss.hash.Tweak) E {
-    const address = lean_xmss.hash.address(tweak);
-    assert(address.len == 16);
-    assert(address[7] & 31 == @backingInt(tweak.type));
-    return cells.pack_16_bytes(&address);
-}
-
-// Upstream: `guest_addresses_are_the_native_ones`, `tests.rs:137`. The guest builds a leanXMSS
-// address as its type's cell plus `lo`, `hi * 2^32` and `step * 2^61` in the low lane, which
-// must be the native address's bytes.
-test "aggregation: the guest's leanXMSS addresses are the native ones" {
-    const tags = [_]lean_xmss.hash.TweakType{ .chain, .leaf, .node, .message };
-    const cases = [_][3]u32{
-        .{ 0, 0, 0 },
-        .{ 5, 0x1234_5678, 2 },
-        .{ 16, std.math.maxInt(u32), 0 },
+fn fill_sphincs_header(target: *LeanSphincsWitness, digest: *const keccak.Digest, idx: u64) void {
+    const d = &digest.bytes;
+    target.junk = .{
+        cells.low_limb(d[27..31]),
+        cells.count(d[31]),
+        cells.count(d[21] & 63),
+        cells.count(d[22] >> 1),
+        cells.count(d[26] >> 5),
     };
-    for (tags) |tag| {
-        for (cases) |case| {
-            const hi, const lo, const step = case;
-            const native = test_address_cell(.{
-                .type = tag,
-                .step = @intCast(step),
-                .hi = hi,
-                .lo = lo,
-            });
-            const low: E = .{ .c0 = lo | @as(u64, hi) << 32 | @as(u64, step) << 61, .c1 = 0 };
-            const guest = test_address_cell(.{ .type = tag, .lo = 0 }).add(low);
-            try std.testing.expect(guest.equal(native));
+    const l0 = idx % 32;
+    const l1 = (idx >> 5) % 32;
+    const top = idx >> 10;
+    target.index[0] = .{ .c0 = l0, .c1 = 0, .c2 = 0 };
+    target.index[1] = .{ .c0 = l1, .c1 = 0, .c2 = 0 };
+    target.index_windows[0] = cells.count(l0);
+    target.index_windows[1] = cells.count(l1);
+    for (sp_top_windows, 0..) |win, w| {
+        const lo = win[0];
+        const n = win[1];
+        const v = top & (((@as(u64, 1) << @intCast(n)) - 1) << @intCast(lo));
+        var kp: [4]u8 = undefined;
+        std.mem.writeInt(u32, &kp, @truncate(v), .big);
+        target.index[2 + 4 * w + 0] = tree_word(v << 5);
+        target.index[2 + 4 * w + 1] = tree_word(v);
+        target.index[2 + 4 * w + 2] = .{ .c0 = @as(u64, kp[1]) << 56, .c1 = 0, .c2 = 0 };
+        target.index[2 + 4 * w + 3] = .{
+            .c0 = @as(u64, kp[2]) | (@as(u64, kp[3]) << 8),
+            .c1 = 0,
+            .c2 = 0,
+        };
+        target.index_windows[2 + w] = cells.count(v >> @intCast(lo));
+    }
+    var at: u32 = 0;
+    for (sp_top_windows[1..]) |win| {
+        const lo = win[0];
+        const n = win[1];
+        const v = top & (((@as(u64, 1) << @intCast(n)) - 1) << @intCast(lo));
+        for (1..lo + 1) |z| {
+            target.top_q[at] = index_word(v >> @intCast(z));
+            at += 1;
         }
     }
+    assert(at == sp_top_q_len);
+    assert(idx < 1 << lean_sphincs.height_total);
+}
+
+fn fill_sphincs_fors(
+    target: *LeanSphincsWitness,
+    raw: *const aggregation.RawLeanSphincs,
+    fields: lean_sphincs.DigestFields,
+) lean_sphincs.Digest {
+    const half: u32 = 1 << (lean_sphincs.fors_height / 2);
+    const key = lean_sphincs.OtsKey.of_index(0, fields.index);
+    var roots: [lean_sphincs.fors_trees]lean_sphincs.Digest = undefined;
+    lean_sphincs.fors.fors_roots(
+        &raw.public_key.pk_seed,
+        key,
+        &fields.leaves,
+        &raw.signature.fors,
+        &roots,
+    );
+    target.edges[0..2].* = key_stream(std.mem.sliceAsBytes(&roots), &target.roots);
+    for (fields.leaves, &raw.signature.fors, 0..) |s, *tree, c| {
+        target.fors_windows[2 * c] = cells.count(s % half);
+        target.fors_windows[2 * c + 1] = cells.count(s / half);
+        target.fors_secrets[c] = value_slot(&tree.secret);
+        value_slots(&tree.path, &target.fors_sibs[c]);
+        const high: u64 = (@as(u32, s) / half) * half;
+        for (0..sp_fors_q_len) |z| target.fors_q[c][z] = index_word(high >> @intCast(z));
+    }
+    assert(target.roots.len == sp_roots_len);
+    assert(target.fors_windows.len == 2 * lean_sphincs.fors_trees);
+    return lean_sphincs.fors.fors_pk(&raw.public_key.pk_seed, key, &roots);
+}
+
+fn fill_sphincs_layer(layer: *LeanSphincsLayer, input: struct {
+    pk_seed: *const lean_sphincs.PkSeed,
+    key: lean_sphincs.OtsKey,
+    signed: *const lean_sphincs.Digest,
+    layer_sig: *const lean_sphincs.LayerSignature,
+    path: []const lean_sphincs.Digest,
+}) struct { valid: bool, next_root: lean_sphincs.Digest, edge: [2]E } {
+    assert(input.path.len == lean_sphincs.layer_heights[input.key.layer]);
+    const enc = lean_sphincs.wots.encoding(
+        input.pk_seed,
+        input.key,
+        input.signed,
+        input.layer_sig.counter,
+    );
+    const valid = lean_sphincs.wots.codeword(&enc) != null;
+    const x = lean_sphincs.wots.digits(&enc);
+    var ends: [lean_sphincs.chains]lean_sphincs.Digest = undefined;
+    lean_sphincs.wots.chain_ends(input.pk_seed, input.key, &x, &input.layer_sig.wots, &ends);
+    const leaf = lean_sphincs.wots.wots_pk(input.pk_seed, input.key, &ends);
+    const next_root = lean_sphincs.tree_fold(input.pk_seed, input.key, leaf, input.path);
+    const edge = key_stream(std.mem.sliceAsBytes(&ends), &layer.stream);
+    value_slots(input.path, layer.sibs[0 .. 2 * input.path.len]);
+    var ctr_bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &ctr_bytes, input.layer_sig.counter, .big);
+    for (ctr_bytes, &layer.ctr) |byte, *cell| cell.* = cells.count(byte);
+    digit_hints(&x, .{ .group = 1, .base = lean_sphincs.chain_length }, &layer.digits);
+    value_slots(&input.layer_sig.wots, &layer.wots_chain);
+    assert(layer.digits.len == lean_sphincs.chains);
+    return .{ .valid = valid, .next_root = next_root, .edge = edge };
+}
+
+/// The entries and values a leanSPHINCS witness pushes.
+pub const entries_sphincs = 8 + 3 * lean_sphincs.fors_trees + 5 * lean_sphincs.layers + 1;
+pub const values_sphincs = statement.claim_hint_len + 2 + 5 + 2 * (1 + lean_sphincs.layers) +
+    (2 + 4 * sp_top_windows.len) + (2 + sp_top_windows.len) + 2 * lean_sphincs.fors_trees +
+    sp_roots_len +
+    lean_sphincs.fors_trees * (2 + 2 * lean_sphincs.fors_height + sp_fors_q_len) +
+    2 * lean_sphincs.height_total +
+    lean_sphincs.layers * (lean_sphincs.counter_bytes + sp_stream_len +
+        lean_sphincs.chains + 2 * lean_sphincs.chains) +
+    sp_top_q_len;
+
+comptime {
+    assert(entries_xmss == 10);
+    assert(values_xmss == 414);
+    assert(entries_sphincs == 75);
+    assert(values_sphincs == 1169);
 }

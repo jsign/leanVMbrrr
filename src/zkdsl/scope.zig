@@ -71,7 +71,7 @@ pub const Scope = struct {
     names: map_file.Journaled(u64, Bound),
     pure_cells: map_file.Journaled(u128, Off),
     load_cells: map_file.Journaled(u64, Off),
-    const_cells: map_file.Journaled(u128, Off),
+    const_cells: map_file.Journaled(E, Off),
     /// A shifted pointer's base cell to the newest of its materialized steps, which chain back.
     mat_heads: map_file.Journaled(u64, u32),
     mat_entries: ast.Stack(MatEntry),
@@ -195,10 +195,10 @@ pub const Scope = struct {
         return @as(u128, @backingInt(op)) << 64 | @as(u128, low) << 32 | high;
     }
 
-    pub fn const_key(value: E) u128 {
-        const result = @as(u128, value.c1) << 64 | value.c0;
-        assert(@as(u64, @truncate(result)) == value.c0);
-        return result;
+    pub fn const_key(value: E) E {
+        assert(@sizeOf(E) == 24);
+        assert(value.equal(value));
+        return value;
     }
 
     pub fn load_key(o1: Off, o2: u32) u64 {

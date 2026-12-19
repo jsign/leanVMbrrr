@@ -31,9 +31,9 @@ const limits = &vm.Limits.workloads;
 const max_recursions = aggregation.max_recursions;
 /// What a node builds its witness in: its streams, their log and its scratch.
 const arena_bytes_build = 1 << 30;
-/// What a node is proved in besides. `blobs32` keeps its L0 codeword up to 4 GiB, so the largest
-/// proof takes a bit over 4 GiB of proving arena, and the whole arena still maps on 16 GiB.
-const arena_bytes_prove = 4 << 30;
+/// What a node is proved in besides. The largest workload (`sphincs500`) takes a bit under 8 GiB
+/// of proving arena, and the whole arena still maps on 16 GiB.
+const arena_bytes_prove = 9 << 30;
 
 /// Everything a test runs in, taken once, from an allocator arena the harness frees whole.
 pub const Harness = struct {
@@ -45,7 +45,7 @@ pub const Harness = struct {
     verifier_memory: *verifier.Memory,
     storage: vm.Storage,
     gpow: vm.GPow,
-    stream: []E,
+    stream: []u8,
     openings: *pcs.Openings,
     node: *aggregation.Aggregate,
     vm_proof: []u8,
@@ -80,7 +80,7 @@ pub const Harness = struct {
             .pow = try allocator.alloc(u64, counts.pow),
             .slots = try allocator.alloc(u32, counts.slots),
         });
-        target.stream = try allocator.alloc(E, verifier.stream_scalars_max);
+        target.stream = try allocator.alloc(u8, verifier.stream_bytes_max);
         target.openings = try allocator.create(pcs.Openings);
         target.node = try allocator.create(aggregation.Aggregate);
         target.vm_proof = try allocator.alloc(u8, 1 << 22);
@@ -306,15 +306,18 @@ pub fn inputs_read(
     target.log_inv_rate = try reader.word();
     target.lean_xmss = try gpa.alloc(aggregation.RawLeanXmss, try reader.word());
     for (target.lean_xmss) |*raw| {
-        raw.public_key = .from_bytes((try reader.take(lean_xmss.public_key_bytes))[0..32]);
-        raw.message = (try reader.take(lean_xmss.message_bytes))[0..32].*;
+        const pk = try reader.take(lean_xmss.public_key_bytes);
+        raw.public_key = .from_bytes(pk[0..lean_xmss.public_key_bytes]);
+        raw.message = (try reader.take(lean_xmss.message_bytes))[0..lean_xmss.message_bytes].*;
         const signature = try reader.take(lean_xmss.signature_bytes);
         raw.signature.from_bytes(signature[0..lean_xmss.signature_bytes]);
     }
     target.lean_sphincs = try gpa.alloc(aggregation.RawLeanSphincs, try reader.word());
     for (target.lean_sphincs) |*raw| {
-        raw.public_key = .from_bytes((try reader.take(lean_sphincs.public_key_bytes))[0..32]);
-        raw.message = (try reader.take(lean_sphincs.message_bytes))[0..32].*;
+        const pk = try reader.take(lean_sphincs.public_key_bytes);
+        raw.public_key = .from_bytes(pk[0..lean_sphincs.public_key_bytes]);
+        const msg = try reader.take(lean_sphincs.message_bytes);
+        raw.message = msg[0..lean_sphincs.message_bytes].*;
         const signature = try reader.take(lean_sphincs.signature_bytes);
         raw.signature.from_bytes(signature[0..lean_sphincs.signature_bytes]);
     }

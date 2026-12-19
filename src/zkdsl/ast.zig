@@ -52,6 +52,7 @@ pub const Pair = struct { a: ExprId, b: ExprId };
 /// Upstream: `Expr`. Arithmetic is the field's: `+` is XOR and `*` is `MUL`.
 pub const Expr = union(enum) {
     lit: Wide,
+    wide_lit: E,
     gen,
     gpow: Wide,
     gen_pow: ExprId,

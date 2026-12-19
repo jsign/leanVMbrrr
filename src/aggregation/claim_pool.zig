@@ -1,25 +1,19 @@
 //! The guest's claim pool and its coordinate terms, over the bus blocks' coordinates.
 //!
-//! The guest's bus arrays follow the stable prover's coordinates term by term. The verifier's
-//! tables (`src/verifier/layout.zig`) hold the same tuples only as forms over their monomials,
-//! which merge two terms of one monomial and do not tell a sum of one term from the term. So the
-//! tables' flushes are written here again, each coordinate as upstream builds it, and a test holds
-//! them to the verifier's forms.
+//! Each table's push and pull tuples come straight from `src/verifier/layout.zig`'s tables,
+//! turned into `Coord`s over local columns in monomial order.
 //!
-//! Upstream: `crates/aggregation/src/claim_pool.rs`. The coordinates: `Coord`, `Block` and
-//! `coord_at` of `crates/stable_prover/lean_vm_core/src/leaf.rs`, and `FlushBuilder`, the tables'
-//! `flushes`, `arith_result`, `deref_store`, `layout_limb` and `KECCAK_CELLS` of
-//! `crates/stable_prover/lean_vm_core/src/tables.rs`.
+//! Upstream: `crates/aggregation/src/claim_pool.rs`, `Coord` and `Block` of
+//! `crates/prover/lean_vm_core/src/leaf.rs`, and `flushes` of
+//! `crates/prover/lean_vm_core/src/tables.rs`.
 
 const std = @import("std");
 const stdx = @import("../stdx.zig");
 const constants = @import("../constants.zig");
 const field = @import("../field.zig");
-const primitives_field = @import("../primitives/field.zig");
 const verifier_layout = @import("../verifier/layout.zig");
 const vm_layout = @import("../vm/layout.zig");
 const leaf = @import("../prover/leaf.zig");
-const cells = @import("cells.zig");
 const assert = stdx.assert;
 const K = field.K;
 const E = field.E;
@@ -29,18 +23,17 @@ const bus_slots = constants.bus_slots;
 const tables_count = verifier_layout.tables_count;
 const global_column_bases = verifier_layout.global_column_bases;
 const table_widths = verifier_layout.table_widths;
-const keccak_cells = verifier_layout.keccak_cells;
 
-/// The most atoms a sum has: DEREF's stored low limb.
-pub const sum_atoms_max = 5;
+/// The most atoms a sum has: a KECCAK placed write limb combines up to 8 modes (25 terms).
+pub const sum_atoms_max = 32;
 /// The bus blocks: the three sides' (push, pull, count).
 pub const blocks_max = vm_layout.blocks_max;
 /// The most coordinates every bus block has together.
-pub const coords_max = 768;
+pub const coords_max = 1024;
 /// The framework claims the boundary blocks raise at most, one per committed column they name.
 pub const framework_claims_max = leaf.claims_max;
-/// The pool: the framework claims, every table column, and the two memory limbs.
-pub const pool_max = framework_claims_max + verifier_layout.table_columns_count + 2;
+/// The pool: the framework claims, every table column, and the three memory limbs.
+pub const pool_max = framework_claims_max + verifier_layout.table_columns_count + 3;
 /// The most terms a coordinate's difference from another has: a constant, then a term per atom.
 pub const difference_terms_max = 1 + 2 * sum_atoms_max;
 
@@ -49,7 +42,7 @@ pub const difference_terms_max = 1 + 2 * sum_atoms_max;
 pub const Kind = enum(u32) {
     constant = 0, // Upstream: Const.
     column = 1, // Upstream: Col.
-    column_scaled = 2, // Upstream: GCol.
+    column_scaled = 2, // Upstream: Scaled.
     index = 3,
     public = 4,
     product = 5, // Upstream: Prod.
@@ -62,20 +55,20 @@ pub const Atom = union(enum) {
     constant: K,
     /// A committed column, `col[z]`. Upstream: `Col`.
     column: u32,
-    /// `g^exponent col[z]`: a count's increment, the fall-through pc. Upstream: `GCol`.
+    /// `scale * col[z]`: a count's increment, the fall-through pc. Upstream: `Scaled`.
     column_scaled: Scaled,
-    /// `g^exponent col_a[z] col_b[z]`: an address `fp g^o`. Upstream: `Prod`.
+    /// `scale * col_a[z] * col_b[z]`: an address `fp * g^o`. Upstream: `Prod`.
     product: Product,
     /// The index column `g^z`. Upstream: `Index`.
     index,
     /// Column `slot` of the stacked bytecode. Upstream: `Public`.
     public: u32,
 
-    pub const Scaled = struct { column: u32, exponent: u32 };
-    pub const Product = struct { a: u32, b: u32, exponent: u32 };
+    pub const Scaled = struct { column: u32, scale: K };
+    pub const Product = struct { a: u32, b: u32, scale: K };
 };
 
-/// One coordinate of a bus tuple: an atom, or a sum of atoms, which is a sum even of one atom.
+/// One coordinate of a bus tuple: an atom, or a sum of atoms (including the empty sum, zero).
 /// Upstream: `Coord`, whose `Sum` holds only atoms.
 pub const Coord = struct {
     atoms: [sum_atoms_max]Atom,
@@ -91,15 +84,14 @@ pub const Coord = struct {
     }
 
     pub fn sum_of(atoms: []const Atom) Coord {
-        assert(atoms.len >= 1);
         assert(atoms.len <= sum_atoms_max);
         var result: Coord = .{ .atoms = undefined, .count = @intCast(atoms.len), .sum = true };
         @memcpy(result.atoms[0..atoms.len], atoms);
+        assert(result.sum);
         return result;
     }
 
     pub fn slice(coord: *const Coord) []const Atom {
-        assert(coord.count >= 1);
         assert(coord.count <= sum_atoms_max);
         if (!coord.sum) assert(coord.count == 1);
         return coord.atoms[0..coord.count];
@@ -119,38 +111,39 @@ fn atom_kind(atom: Atom) Kind {
 
 /// Upstream: `coord_kind`.
 pub fn coord_kind(coord: *const Coord) Kind {
-    const atoms = coord.slice();
-    assert(atoms.len >= 1);
     if (coord.sum) return .sum;
+    const atoms = coord.slice();
+    assert(atoms.len == 1);
     const result = atom_kind(atoms[0]);
     assert(result != .sum);
     return result;
 }
 
-/// The scalar an atom carries beside its columns: the constant itself, or the `g^k` a scaled
-/// column or a product takes. Zero for every other kind.
-fn atom_scale(atom: Atom) E {
+/// The `K` scalar an atom carries beside its columns: the constant itself, or the scale a
+/// `Scaled`/`Prod` carries. Zero for every other kind.
+fn atom_scale(atom: Atom) u64 {
     return switch (atom) {
-        .constant => |value| E.from_k(value),
-        .column_scaled => |scaled| cells.count(scaled.exponent),
-        .product => |product| cells.count(product.exponent),
-        .column, .index, .public => E.zero,
+        .constant => |value| value.word,
+        .column_scaled => |scaled| scaled.scale.word,
+        .product => |product| product.scale.word,
+        .column, .index, .public => 0,
     };
 }
 
-/// The scalar a coordinate carries beside its columns, zero for a sum. Upstream: `coord_scale`.
-pub fn coord_scale(coord: *const Coord) E {
+/// The `K` scalar a coordinate carries beside its columns, zero for a sum.
+/// Upstream: `coord_scale`.
+pub fn coord_scale(coord: *const Coord) u64 {
+    if (coord.sum) return 0;
     const atoms = coord.slice();
-    assert(atoms.len >= 1);
-    if (coord.sum) return E.zero;
+    assert(atoms.len == 1);
     const result = atom_scale(atoms[0]);
-    if (atoms[0] == .column) assert(result.equal(E.zero));
+    if (atoms[0] == .column) assert(result == 0);
     return result;
 }
 
 /// One term of the guest's `TERM_*` arrays: its kind, its constant, and its columns local to its
 /// table. Upstream: `Term`.
-pub const Term = struct { kind: Kind, constant: u128, column_a: u32, column_b: u32 };
+pub const Term = struct { kind: Kind, constant: u64, column_a: u32, column_b: u32 };
 
 /// One table-block coordinate flattened into the guest's terms, in local column indices: a sum's
 /// atoms are its terms, and every other kind is one term. Returns how many it wrote. Upstream:
@@ -171,7 +164,7 @@ pub fn coord_terms(coord: *const Coord, base: u32, target: []Term) u32 {
         };
         term.* = .{
             .kind = atom_kind(atom),
-            .constant = primitives_field.to_u128(atom_scale(atom)),
+            .constant = atom_scale(atom),
             .column_a = columns[0],
             .column_b = columns[1],
         };
@@ -180,7 +173,7 @@ pub fn coord_terms(coord: *const Coord, base: u32, target: []Term) u32 {
 }
 
 /// A term of a merged difference, keyed as upstream's map orders it: by kind, then columns.
-const Merged = struct { kind: Kind, column_a: u32, column_b: u32, constant: u128 };
+const Merged = struct { kind: Kind, column_a: u32, column_b: u32, constant: u64 };
 
 fn merged_less(_: void, a: Merged, b: Merged) bool {
     assert(a.kind != .sum);
@@ -196,8 +189,7 @@ fn merged_less(_: void, a: Merged, b: Merged) bool {
 pub fn coord_difference(terms: struct { a: []const Term, b: []const Term }, target: []Term) u32 {
     assert(terms.a.len + terms.b.len <= 2 * sum_atoms_max);
     assert(target.len >= difference_terms_max);
-    const one = primitives_field.to_u128(E.one);
-    var constant: u128 = 0;
+    var constant: u64 = 0;
     var scaled: [2 * sum_atoms_max]Merged = undefined;
     var scaled_count: u32 = 0;
     for ([2][]const Term{ terms.a, terms.b }) |side| {
@@ -211,7 +203,7 @@ pub fn coord_difference(terms: struct { a: []const Term, b: []const Term }, targ
                     .kind = .column_scaled,
                     .column_a = term.column_a,
                     .column_b = 0,
-                    .constant = one,
+                    .constant = 1,
                 },
                 .column_scaled => .{
                     .kind = .column_scaled,
@@ -237,7 +229,7 @@ pub fn coord_difference(terms: struct { a: []const Term, b: []const Term }, targ
     }
     for (scaled[0..scaled_count]) |entry| {
         if (entry.constant == 0) continue;
-        const merged_one = entry.kind == .column_scaled and entry.constant == one;
+        const merged_one = entry.kind == .column_scaled and entry.constant == 1;
         target[count] = .{
             .kind = if (merged_one) .column else entry.kind,
             .constant = entry.constant,
@@ -284,8 +276,8 @@ pub const Blocks = struct {
     padding: [coords_max]u64,
     coords_count: u32,
 
-    /// The blocks of `layout`, whose kappas they take: a table's flushes as `tables.rs` writes
-    /// them, the boundary blocks as the layout has them.
+    /// The blocks of `layout`, whose kappas they take: each table's flushes from the verifier's
+    /// tables, the boundary blocks as the layout has them.
     pub fn init(target: *Blocks, layout: *const vm_layout.Layout) void {
         target.blocks_count = 0;
         target.coords_count = 0;
@@ -336,13 +328,16 @@ pub const Blocks = struct {
             target.boundary_append(block.tuple.boundary.slice());
         }
         const first = target.blocks_count;
-        for (0..tables_count) |owner| {
-            const builder: FlushBuilder = .{
-                .blocks = target,
-                .side = side,
-                .owner = @intCast(owner),
-            };
-            builder.flushes();
+        for (&verifier_layout.tables, 0..) |*table, owner| {
+            const tuples = if (side == .push) table.push else table.pull;
+            for (tuples) |tuple| {
+                assert(tuple.len <= bus_slots);
+                var coords: [bus_slots]Coord = undefined;
+                for (tuple, coords[0..tuple.len]) |terms, *coord| {
+                    coord.* = coord_from_form(table.monomials, terms);
+                }
+                target.table_append(@intCast(owner), coords[0..tuple.len]);
+            }
         }
         assert(target.blocks_count - first == verifier_layout.push_blocks_count);
         assert(target.blocks_count % vm_layout.side_blocks_count == 0);
@@ -415,7 +410,48 @@ pub const Blocks = struct {
     }
 };
 
-/// A table coordinate's value on a row whose local columns are `row`. Upstream: `coord_at`.
+const Side = enum { push, pull };
+
+fn term_monomial_less(_: void, a: verifier_layout.Term, b: verifier_layout.Term) bool {
+    return a.monomial < b.monomial;
+}
+
+/// A form of degree at most two with coefficients in `K` as a coordinate, its nonzero terms in
+/// monomial order (the verifier's `MonomialIndex` orders monomials lexicographically, matching
+/// upstream's `BTreeMap<Vec<usize>, E>`). Upstream: `coord` of `tables.rs`.
+fn coord_from_form(
+    monomials: []const verifier_layout.Monomial,
+    terms: []const verifier_layout.Term,
+) Coord {
+    var nonzero: [sum_atoms_max]verifier_layout.Term = undefined;
+    var count: u32 = 0;
+    for (terms) |term| {
+        if (term.coefficient.equal(E.zero)) continue;
+        // A flush's coefficients lie in K.
+        assert(term.coefficient.c1 == 0 and term.coefficient.c2 == 0);
+        assert(count < sum_atoms_max);
+        nonzero[count] = term;
+        count += 1;
+    }
+    std.mem.sort(verifier_layout.Term, nonzero[0..count], {}, term_monomial_less);
+    var atoms: [sum_atoms_max]Atom = undefined;
+    for (nonzero[0..count], atoms[0..count], 0..) |term, *atom, index| {
+        if (index > 0) assert(nonzero[index - 1].monomial < term.monomial);
+        const monomial = monomials[term.monomial];
+        const scale: K = .{ .word = term.coefficient.c0 };
+        atom.* = if (monomial.a == verifier_layout.Monomial.none)
+            .{ .constant = scale }
+        else if (monomial.b == verifier_layout.Monomial.none and scale.word == 1)
+            .{ .column = monomial.a }
+        else if (monomial.b == verifier_layout.Monomial.none)
+            .{ .column_scaled = .{ .column = monomial.a, .scale = scale } }
+        else
+            .{ .product = .{ .a = monomial.a, .b = monomial.b, .scale = scale } };
+    }
+    return if (count == 1) Coord.of(atoms[0]) else Coord.sum_of(atoms[0..count]);
+}
+
+/// A table coordinate's value on a row whose local columns are `row`. Upstream: `Coord::value`.
 fn coord_at(coord: *const Coord, row: []const E) K {
     assert(row.len >= 1);
     assert(row.len <= verifier_layout.table_width_max);
@@ -424,9 +460,8 @@ fn coord_at(coord: *const Coord, row: []const E) K {
         const value: K = switch (atom) {
             .constant => |value| value,
             .column => |column| row_value(row, column),
-            .column_scaled => |scaled| primitives_field.g_pow(scaled.exponent)
-                .multiply(row_value(row, scaled.column)),
-            .product => |product| primitives_field.g_pow(product.exponent)
+            .column_scaled => |scaled| scaled.scale.multiply(row_value(row, scaled.column)),
+            .product => |product| product.scale
                 .multiply(row_value(row, product.a)).multiply(row_value(row, product.b)),
             .index, .public => unreachable,
         };
@@ -438,12 +473,11 @@ fn coord_at(coord: *const Coord, row: []const E) K {
 fn row_value(row: []const E, column: u32) K {
     assert(column < row.len);
     // A padding row lies in K.
-    assert(row[column].c1 == 0);
+    assert(row[column].c1 == 0 and row[column].c2 == 0);
     return .{ .word = row[column].c0 };
 }
 
-/// A table's coordinate over its local columns, offset to the global ones. Upstream:
-/// `offset_coord`.
+/// A table's coordinate over its local columns, offset to the global ones.
 fn offset_coord(coord: *const Coord, base: u32) Coord {
     assert(base >= verifier_layout.global_columns_count);
     var result = coord.*;
@@ -462,575 +496,6 @@ fn offset_coord(coord: *const Coord, base: u32) Coord {
     return result;
 }
 
-const Side = enum { push, pull };
-
-fn constant_coord(word: u64) Coord {
-    const result: Coord = .of(.{ .constant = .{ .word = word } });
-    assert(result.atoms[0].constant.word == word);
-    return result;
-}
-
-fn column_coord(column: u32) Coord {
-    assert(column < verifier_layout.table_width_max);
-    return .of(.{ .column = column });
-}
-
-fn scaled_coord(scaled: Atom.Scaled) Coord {
-    assert(scaled.column < verifier_layout.table_width_max);
-    return .of(.{ .column_scaled = scaled });
-}
-
-fn product_coord(product: Atom.Product) Coord {
-    assert(product.a < verifier_layout.table_width_max);
-    assert(product.b < verifier_layout.table_width_max);
-    return .of(.{ .product = product });
-}
-
-/// One side of a table's bus flushes, in the table's local columns, appended to `blocks`. The
-/// push and pull of a memory-checked entry differ only by the count: the push carries `g count`.
-/// Upstream: `FlushBuilder`, which collects both sides at once.
-const FlushBuilder = struct {
-    blocks: *Blocks,
-    side: Side,
-    owner: u32,
-
-    fn flushes(builder: *const FlushBuilder) void {
-        assert(builder.owner < tables_count);
-        const first = builder.blocks.blocks_count;
-        switch (builder.owner) {
-            verifier_layout.op_xor => flushes_arith(builder, true),
-            verifier_layout.op_mul => flushes_arith(builder, false),
-            verifier_layout.op_set => flushes_set(builder),
-            verifier_layout.op_deref => flushes_deref(builder),
-            verifier_layout.op_jump => flushes_jump(builder),
-            verifier_layout.op_keccak => flushes_keccak(builder),
-            else => unreachable,
-        }
-        const count = builder.blocks.blocks_count - first;
-        assert(count == verifier_layout.tables[builder.owner].push.len);
-    }
-
-    fn pair(builder: *const FlushBuilder, tuples: struct {
-        push: []const Coord,
-        pull: []const Coord,
-    }) void {
-        assert(tuples.push.len == tuples.pull.len);
-        assert(tuples.push.len <= bus_slots);
-        const tuple = if (builder.side == .push) tuples.push else tuples.pull;
-        builder.blocks.table_append(builder.owner, tuple);
-    }
-
-    /// Fall-through state step: the next pc is `g pc`, fp unchanged. Upstream: `state_step`.
-    fn state_step(builder: *const FlushBuilder, state: struct { pc: u32, fp: u32 }) void {
-        assert(state.pc != state.fp);
-        assert(state.fp < verifier_layout.table_width_max);
-        builder.state_derived(.{
-            .pc = state.pc,
-            .fp = state.fp,
-            .next_pc = scaled_coord(.{ .column = state.pc, .exponent = 1 }),
-            .next_fp = column_coord(state.fp),
-        });
-    }
-
-    /// A state transition the row derives: push the next state, pull `(pc, fp)`. Upstream:
-    /// `state_derived`.
-    fn state_derived(builder: *const FlushBuilder, state: struct {
-        pc: u32,
-        fp: u32,
-        next_pc: Coord,
-        next_fp: Coord,
-    }) void {
-        assert(state.pc != state.fp);
-        const separator = constant_coord(verifier_layout.sep_state.c0);
-        assert(verifier_layout.sep_state.c1 == 0);
-        builder.pair(.{
-            .push = &.{ separator, state.next_pc, state.next_fp },
-            .pull = &.{ separator, column_coord(state.pc), column_coord(state.fp) },
-        });
-    }
-
-    /// A bytecode read at `pc`: the program tuple, the execution count advanced by `g` on the push
-    /// side. Upstream: `bytecode`.
-    fn bytecode(builder: *const FlushBuilder, read: struct {
-        pc: u32,
-        count: u32,
-        opcode: u32,
-        operands: []const Coord,
-    }) void {
-        assert(read.operands.len <= bus_slots - 4);
-        assert(read.opcode < tables_count);
-        var push: [bus_slots]Coord = undefined;
-        var pull: [bus_slots]Coord = undefined;
-        push[0..4].* = .{
-            constant_coord(verifier_layout.sep_bytecode.c0),
-            column_coord(read.pc),
-            scaled_coord(.{ .column = read.count, .exponent = 1 }),
-            constant_coord(primitives_field.g_pow(read.opcode).word),
-        };
-        pull[0..4].* = push[0..4].*;
-        pull[2] = column_coord(read.count);
-        @memcpy(push[4..][0..read.operands.len], read.operands);
-        @memcpy(pull[4..][0..read.operands.len], read.operands);
-        const length = 4 + read.operands.len;
-        builder.pair(.{ .push = push[0..length], .pull = pull[0..length] });
-    }
-
-    /// The word at `address`, two value coordinates, the cell's count advanced by `g` on the
-    /// push side. Upstream: `memory_coords`.
-    fn memory_coords(builder: *const FlushBuilder, access: struct {
-        address: Coord,
-        count: u32,
-        values: [2]Coord,
-    }) void {
-        assert(access.count < verifier_layout.table_width_max);
-        assert(access.address.count == 1);
-        builder.memory_pushing(.{
-            .counter = scaled_coord(.{ .column = access.count, .exponent = 1 }),
-            .address = access.address,
-            .count = access.count,
-            .values = access.values,
-        });
-    }
-
-    /// `memory_coords` when the column `flag` is 1: the push's counter is
-    /// `count (1 + flag (g + 1))`. Upstream: `memory_coords_if`.
-    fn memory_coords_if(builder: *const FlushBuilder, access: struct {
-        flag: u32,
-        address: Coord,
-        count: u32,
-        values: [2]Coord,
-    }) void {
-        assert(access.flag != access.count);
-        assert(access.address.count == 1);
-        const counter = Coord.sum_of(&.{
-            .{ .column = access.count },
-            .{ .product = .{ .a = access.flag, .b = access.count, .exponent = 1 } },
-            .{ .product = .{ .a = access.flag, .b = access.count, .exponent = 0 } },
-        });
-        builder.memory_pushing(.{
-            .counter = counter,
-            .address = access.address,
-            .count = access.count,
-            .values = access.values,
-        });
-    }
-
-    /// Upstream: `memory_pushing`.
-    fn memory_pushing(builder: *const FlushBuilder, access: struct {
-        counter: Coord,
-        address: Coord,
-        count: u32,
-        values: [2]Coord,
-    }) void {
-        assert(access.count < verifier_layout.table_width_max);
-        const separator = constant_coord(verifier_layout.sep_mem.c0);
-        assert(verifier_layout.sep_mem.c1 == 0);
-        const values = access.values;
-        builder.pair(.{
-            .push = &.{ separator, access.address, access.counter, values[0], values[1] },
-            .pull = &.{
-                separator,
-                access.address,
-                column_coord(access.count),
-                values[0],
-                values[1],
-            },
-        });
-    }
-
-    /// The two-limb word at `address`. Upstream: `memory`.
-    fn memory(builder: *const FlushBuilder, access: struct {
-        address: Coord,
-        count: u32,
-        low: u32,
-        high: u32,
-    }) void {
-        assert(access.low != access.high);
-        assert(access.low != access.count);
-        builder.memory_coords(.{
-            .address = access.address,
-            .count = access.count,
-            .values = .{ column_coord(access.low), column_coord(access.high) },
-        });
-    }
-
-    /// A word a single K column carries: its high limb is zero. Upstream: `memory_k`.
-    fn memory_k(builder: *const FlushBuilder, access: struct {
-        address: Coord,
-        count: u32,
-        value: u32,
-    }) void {
-        assert(access.value != access.count);
-        assert(access.address.count == 1);
-        builder.memory_coords(.{
-            .address = access.address,
-            .count = access.count,
-            .values = .{ column_coord(access.value), constant_coord(0) },
-        });
-    }
-};
-
-/// The local columns of `XOR` and `MUL`. Upstream: `mod arith`.
-const arith = struct {
-    const pc = 0;
-    const fp = 1;
-    const oa = 2;
-    const ob = 3;
-    const oc = 4;
-    const va_lo = 5;
-    const va_hi = 6;
-    const vb_lo = 7;
-    const vb_hi = 8;
-    const ra = 9;
-    const rb = 10;
-    const rc = 11;
-    const rbc = 12;
-    const n = 13;
-};
-
-/// The tower product in `E`, lane `i` the sum of `g^e x_j y_k` over `(j, k, e)` in
-/// `tower_lanes[i]`. Upstream: `TOWER_LANES`.
-const tower_lanes = [2][]const [3]u32{
-    &.{ .{ 0, 0, 0 }, .{ 1, 1, 0 } },
-    &.{ .{ 0, 1, 0 }, .{ 1, 0, 0 }, .{ 1, 1, 1 } },
-};
-
-/// The result an `XOR` or `MUL` row writes, as the forms that carry it. Upstream: `arith_result`.
-fn arith_result(is_xor: bool) [2]Coord {
-    if (is_xor) return .{
-        Coord.sum_of(&.{ .{ .column = arith.va_lo }, .{ .column = arith.vb_lo } }),
-        Coord.sum_of(&.{ .{ .column = arith.va_hi }, .{ .column = arith.vb_hi } }),
-    };
-    const x = [2]u32{ arith.va_lo, arith.va_hi };
-    const y = [2]u32{ arith.vb_lo, arith.vb_hi };
-    var lanes: [2]Coord = undefined;
-    for (&lanes, tower_lanes) |*lane, terms| {
-        var atoms: [3]Atom = undefined;
-        for (atoms[0..terms.len], terms) |*atom, term| {
-            atom.* = .{ .product = .{ .a = x[term[0]], .b = y[term[1]], .exponent = term[2] } };
-        }
-        lane.* = Coord.sum_of(atoms[0..terms.len]);
-    }
-    assert(lanes[0].count == 2);
-    assert(lanes[1].count == 3);
-    return lanes;
-}
-
-fn flushes_arith(builder: *const FlushBuilder, is_xor: bool) void {
-    const a = arith;
-    assert(a.n == table_widths[verifier_layout.op_xor]);
-    assert(a.n == table_widths[verifier_layout.op_mul]);
-    const zero = constant_coord(0);
-    builder.state_step(.{ .pc = a.pc, .fp = a.fp });
-    builder.bytecode(.{
-        .pc = a.pc,
-        .count = a.rbc,
-        .opcode = if (is_xor) verifier_layout.op_xor else verifier_layout.op_mul,
-        .operands = &.{ column_coord(a.oa), column_coord(a.ob), column_coord(a.oc), zero, zero },
-    });
-    builder.memory(.{
-        .address = product_coord(.{ .a = a.fp, .b = a.oa, .exponent = 0 }),
-        .count = a.ra,
-        .low = a.va_lo,
-        .high = a.va_hi,
-    });
-    builder.memory(.{
-        .address = product_coord(.{ .a = a.fp, .b = a.ob, .exponent = 0 }),
-        .count = a.rb,
-        .low = a.vb_lo,
-        .high = a.vb_hi,
-    });
-    builder.memory_coords(.{
-        .address = product_coord(.{ .a = a.fp, .b = a.oc, .exponent = 0 }),
-        .count = a.rc,
-        .values = arith_result(is_xor),
-    });
-}
-
-/// The local columns of `SET`. Upstream: `mod set`.
-const set = struct {
-    const pc = 0;
-    const fp = 1;
-    const o = 2;
-    const k_lo = 3;
-    const k_hi = 4;
-    const r = 5;
-    const rbc = 6;
-    const n = 7;
-};
-
-fn flushes_set(builder: *const FlushBuilder) void {
-    const s = set;
-    assert(s.n == table_widths[verifier_layout.op_set]);
-    assert(builder.owner == verifier_layout.op_set);
-    const zero = constant_coord(0);
-    builder.state_step(.{ .pc = s.pc, .fp = s.fp });
-    builder.bytecode(.{
-        .pc = s.pc,
-        .count = s.rbc,
-        .opcode = verifier_layout.op_set,
-        .operands = &.{ column_coord(s.o), column_coord(s.k_lo), column_coord(s.k_hi), zero, zero },
-    });
-    builder.memory(.{
-        .address = product_coord(.{ .a = s.fp, .b = s.o, .exponent = 0 }),
-        .count = s.r,
-        .low = s.k_lo,
-        .high = s.k_hi,
-    });
-}
-
-/// The local columns of `DEREF`. Upstream: `mod deref`.
-const deref = struct {
-    const pc = 0;
-    const fp = 1;
-    const o1 = 2;
-    const o2 = 3;
-    const o3 = 4;
-    const fpc = 5;
-    const ffp = 6;
-    const p = 7;
-    const v3_lo = 8;
-    const v3_hi = 9;
-    const r1 = 10;
-    const r2 = 11;
-    const r3 = 12;
-    const rbc = 13;
-    const n = 14;
-};
-
-/// The word `DEREF` stores, `(1 + f_pc + f_fp) v3 + f_pc g^2 pc + f_fp fp` lane by lane: only the
-/// low lane takes the two K-valued sources. Upstream: `deref_store`.
-fn deref_store() [2]Coord {
-    const d = deref;
-    var lanes: [2]Coord = undefined;
-    for (&lanes, [2]u32{ d.v3_lo, d.v3_hi }) |*lane, value| {
-        lane.* = Coord.sum_of(&.{
-            .{ .column = value },
-            .{ .product = .{ .a = d.fpc, .b = value, .exponent = 0 } },
-            .{ .product = .{ .a = d.ffp, .b = value, .exponent = 0 } },
-        });
-    }
-    lanes[0].atoms[3] = .{ .product = .{ .a = d.fpc, .b = d.pc, .exponent = 2 } };
-    lanes[0].atoms[4] = .{ .product = .{ .a = d.ffp, .b = d.fp, .exponent = 0 } };
-    lanes[0].count = 5;
-    assert(lanes[0].count == sum_atoms_max);
-    assert(lanes[1].count == 3);
-    return lanes;
-}
-
-fn flushes_deref(builder: *const FlushBuilder) void {
-    const d = deref;
-    assert(d.n == table_widths[verifier_layout.op_deref]);
-    assert(builder.owner == verifier_layout.op_deref);
-    builder.state_step(.{ .pc = d.pc, .fp = d.fp });
-    builder.bytecode(.{
-        .pc = d.pc,
-        .count = d.rbc,
-        .opcode = verifier_layout.op_deref,
-        .operands = &.{
-            column_coord(d.o1),  column_coord(d.o2),  column_coord(d.o3),
-            column_coord(d.fpc), column_coord(d.ffp),
-        },
-    });
-    builder.memory_k(.{
-        .address = product_coord(.{ .a = d.fp, .b = d.o1, .exponent = 0 }),
-        .count = d.r1,
-        .value = d.p,
-    });
-    builder.memory_coords(.{
-        .address = product_coord(.{ .a = d.p, .b = d.o2, .exponent = 0 }),
-        .count = d.r2,
-        .values = deref_store(),
-    });
-    builder.memory(.{
-        .address = product_coord(.{ .a = d.fp, .b = d.o3, .exponent = 0 }),
-        .count = d.r3,
-        .low = d.v3_lo,
-        .high = d.v3_hi,
-    });
-}
-
-/// The local columns of `JUMP`. Upstream: `mod jump`.
-const jump = struct {
-    const pc = 0;
-    const fp = 1;
-    const oc = 2;
-    const od = 3;
-    const of = 4;
-    const v_cond = 5;
-    const v_pc = 6;
-    const v_fp = 7;
-    const rc = 8;
-    const rd = 9;
-    const rf = 10;
-    const rbc = 11;
-    const w = 12;
-    const b = 13;
-    const n = 14;
-};
-
-fn flushes_jump(builder: *const FlushBuilder) void {
-    const j = jump;
-    assert(j.n == table_widths[verifier_layout.op_jump]);
-    assert(builder.owner == verifier_layout.op_jump);
-    const zero = constant_coord(0);
-    builder.state_derived(.{
-        .pc = j.pc,
-        .fp = j.fp,
-        .next_pc = Coord.sum_of(&.{
-            .{ .product = .{ .a = j.b, .b = j.v_pc, .exponent = 0 } },
-            .{ .product = .{ .a = j.b, .b = j.pc, .exponent = 1 } },
-            .{ .column_scaled = .{ .column = j.pc, .exponent = 1 } },
-        }),
-        .next_fp = Coord.sum_of(&.{
-            .{ .product = .{ .a = j.b, .b = j.v_fp, .exponent = 0 } },
-            .{ .product = .{ .a = j.b, .b = j.fp, .exponent = 0 } },
-            .{ .column = j.fp },
-        }),
-    });
-    builder.bytecode(.{
-        .pc = j.pc,
-        .count = j.rbc,
-        .opcode = verifier_layout.op_jump,
-        .operands = &.{ column_coord(j.oc), column_coord(j.od), column_coord(j.of), zero, zero },
-    });
-    const reads = [3][3]u32{
-        .{ j.oc, j.rc, j.v_cond },
-        .{ j.od, j.rd, j.v_pc },
-        .{ j.of, j.rf, j.v_fp },
-    };
-    for (reads) |read| {
-        builder.memory_k(.{
-            .address = product_coord(.{ .a = j.fp, .b = read[0], .exponent = 0 }),
-            .count = read[1],
-            .value = read[2],
-        });
-    }
-}
-
-/// The local columns of `KECCAK`. Upstream: `mod keccakt`.
-const keccakt = struct {
-    const pc = 0;
-    const fp = 1;
-    /// The g-powers of the eight offset operands, as `KeccakOp` orders them.
-    const o_m0 = 2;
-    const in_odd = o_m0 + 8;
-    const out_odd = in_odd + 1;
-    const out_two = out_odd + 1;
-    const out_all = out_two + 1;
-    const free = out_all + 1;
-    const v_in = free + 1;
-    const v_out = v_in + verifier_layout.keccak_out - verifier_layout.keccak_in;
-    const r0 = v_out + verifier_layout.keccak_cnt - verifier_layout.keccak_out;
-    const rbc = r0 + 2 * keccak_cells;
-    const n = rbc + 1;
-};
-
-comptime {
-    assert(keccakt.v_in == verifier_layout.keccak_in);
-    assert(keccakt.v_out == verifier_layout.keccak_out);
-    assert(keccakt.r0 == verifier_layout.keccak_cnt);
-    assert(keccakt.n == table_widths[verifier_layout.op_keccak]);
-}
-
-/// What a cell a `KECCAK` row touches is addressed by, in flush order (the four `m` cells, the
-/// four `tail` cells, `b8`, the four `cap` cells, then the thirteen output cells): the offset
-/// operand it follows and how far. Upstream: `KECCAK_CELLS`.
-fn keccak_cell(cell: u32) struct { operand: u32, step: u32 } {
-    assert(cell < 2 * keccak_cells);
-    assert(keccak_cells == 13);
-    if (cell < 4) return .{ .operand = cell, .step = 0 };
-    if (cell < 8) return .{ .operand = 4, .step = cell - 4 };
-    if (cell == 8) return .{ .operand = 5, .step = 0 };
-    if (cell < 13) return .{ .operand = 6, .step = cell - 9 };
-    return .{ .operand = 7, .step = cell - 13 };
-}
-
-/// A cell limb holding lane `even` in the even layout and `odd` in the odd one, as `flag`
-/// selects: `a + flag (a + b)`, a missing lane being the column `missing`, or zero. Upstream:
-/// `layout_limb`.
-fn layout_limb(limb: struct {
-    even: ?u32,
-    odd: ?u32,
-    values: u32,
-    flag: u32,
-    missing: ?u32,
-}) Coord {
-    assert(limb.flag < limb.values);
-    const a: ?u32 = if (limb.even) |lane| limb.values + lane else limb.missing;
-    const b: ?u32 = if (limb.odd) |lane| limb.values + lane else limb.missing;
-    const same = if (a) |x| (if (b) |y| x == y else false) else b == null;
-    if (same) return if (a) |column| column_coord(column) else constant_coord(0);
-    var atoms: [3]Atom = undefined;
-    var count: u32 = 0;
-    if (a) |column| {
-        atoms[0] = .{ .column = column };
-        atoms[1] = .{ .product = .{ .a = limb.flag, .b = column, .exponent = 0 } };
-        count = 2;
-    }
-    if (b) |column| {
-        atoms[count] = .{ .product = .{ .a = limb.flag, .b = column, .exponent = 0 } };
-        count += 1;
-    }
-    assert(count >= 1);
-    return Coord.sum_of(atoms[0..count]);
-}
-
-fn flushes_keccak(builder: *const FlushBuilder) void {
-    const k = keccakt;
-    assert(builder.owner == verifier_layout.op_keccak);
-    assert(k.n == table_widths[verifier_layout.op_keccak]);
-    builder.state_step(.{ .pc = k.pc, .fp = k.fp });
-    var operands: [k.out_all + 1 - k.o_m0]Coord = undefined;
-    for (&operands, k.o_m0..) |*operand, column| operand.* = column_coord(@intCast(column));
-    builder.bytecode(.{
-        .pc = k.pc,
-        .count = k.rbc,
-        .opcode = verifier_layout.op_keccak,
-        .operands = &operands,
-    });
-    const even = verifier_layout.keccak_cell_lanes(false);
-    const odd = verifier_layout.keccak_cell_lanes(true);
-    for (0..2 * keccak_cells) |cell_index| {
-        const cell: u32 = @intCast(cell_index);
-        const read = cell < keccak_cells;
-        const s = if (read) cell else cell - keccak_cells;
-        const values: u32 = if (read) k.v_in else k.v_out;
-        const flag: u32 = if (read) k.in_odd else k.out_odd;
-        const missing: ?u32 = if (read) k.free else null;
-        var limbs: [2]Coord = undefined;
-        for (&limbs, [2]?u32{ even[s].low, even[s].high }, [2]?u32{ odd[s].low, odd[s].high }) |
-            *limb,
-            lane_even,
-            lane_odd,
-        | {
-            limb.* = layout_limb(.{
-                .even = lane_even,
-                .odd = lane_odd,
-                .values = values,
-                .flag = flag,
-                .missing = missing,
-            });
-        }
-        const at = keccak_cell(cell);
-        const address = product_coord(.{
-            .a = k.fp,
-            .b = k.o_m0 + at.operand,
-            .exponent = at.step,
-        });
-        if (cell <= keccak_cells) {
-            builder.memory_coords(.{ .address = address, .count = k.r0 + cell, .values = limbs });
-        } else {
-            builder.memory_coords_if(.{
-                .flag = if (cell == keccak_cells + 1) k.out_two else k.out_all,
-                .address = address,
-                .count = k.r0 + cell,
-                .values = limbs,
-            });
-        }
-    }
-}
-
 /// One entry of the guest's claim pool. Upstream: `ClaimSite`.
 pub const ClaimSite = union(enum) {
     /// A committed column a boundary block reads, of kappa source `source`. Upstream:
@@ -1038,7 +503,7 @@ pub const ClaimSite = union(enum) {
     framework: struct { column: u32, source: KappaSource },
     /// A table column, a KECCAK value lane's included. Upstream: `TableColumn`.
     table_column: struct { column: u32, table: u32 },
-    /// One of the two memory limbs of the public input, by its column. Upstream: `MemoryLimb`.
+    /// One of the three memory limbs of the public input, by its column. Upstream: `MemoryLimb`.
     memory_limb: u32,
 };
 
@@ -1091,9 +556,8 @@ const FrameworkKeys = struct {
 };
 
 /// The claim pool in the exact order the guest indexes it: the framework bus claims (deduped by
-/// `(column, kappa)`, as `leaf.rs` pools them), then every table's committed columns, then the
-/// public input's memory limbs. With it, for every coordinate of every block in order, its
-/// framework claim. Upstream: `claim_pool`.
+/// `(column, kappa)`, as `leaf.rs` pools them), then every table's columns, virtual ones
+/// included, then the public input's three memory limbs. Upstream: `claim_pool`.
 pub fn claim_pool(target: *Pool, blocks: *const Blocks, log_bytecode: u32) void {
     var sources: [blocks_max]KappaSource = undefined;
     vm_layout.block_kappa_sources(log_bytecode, &sources);
@@ -1122,7 +586,8 @@ pub fn claim_pool(target: *Pool, blocks: *const Blocks, log_bytecode: u32) void 
     }
     target.site_append(.{ .memory_limb = verifier_layout.memory_0 });
     target.site_append(.{ .memory_limb = verifier_layout.memory_1 });
-    assert(target.sites_count == keys.count + verifier_layout.table_columns_count + 2);
+    target.site_append(.{ .memory_limb = verifier_layout.memory_2 });
+    assert(target.sites_count == keys.count + verifier_layout.table_columns_count + 3);
 }
 
 /// Only the framework blocks raise claims: a table's coordinates are settled inside the table
@@ -1132,8 +597,8 @@ fn framework_claim(pool: *Pool, keys: *FrameworkKeys, at: struct {
     source: KappaSource,
     kappa: u32,
 }) CoordClaim {
-    const atoms = at.coord.slice();
     if (at.coord.sum or at.source.source >= 2) return .{ .fresh = 0, .slot = 0 };
+    const atoms = at.coord.slice();
     const column = switch (atoms[0]) {
         .column => |column| column,
         .column_scaled => |scaled| scaled.column,
@@ -1144,7 +609,7 @@ fn framework_claim(pool: *Pool, keys: *FrameworkKeys, at: struct {
     }
     // Why the guest reads every `q_keccak` slot claim's instance point off `chi`: a virtual value
     // column is referenced only by its own table's bus blocks, which the table sumcheck settles.
-    assert(vm_layout.keccak_value(column) == null);
+    assert(verifier_layout.keccak_column(column) == null);
     assert(keys.count < framework_claims_max);
     const slot = pool.sites_count;
     keys.columns[keys.count] = column;
@@ -1167,7 +632,7 @@ fn form_at(
     var result = K.zero;
     for (terms) |term| {
         const monomial = table.monomials[term.monomial];
-        assert(term.coefficient.c1 == 0);
+        assert(term.coefficient.c1 == 0 and term.coefficient.c2 == 0);
         var value: K = .{ .word = term.coefficient.c0 };
         if (monomial.a != verifier_layout.Monomial.none) value = value.multiply(row[monomial.a]);
         if (monomial.b != verifier_layout.Monomial.none) value = value.multiply(row[monomial.b]);
@@ -1184,8 +649,6 @@ test "zkdsl: placeholders' coordinates are the verifier's tuples" {
     const blocks = try gpa.create(Blocks);
     defer gpa.destroy(blocks);
     blocks.init(layout);
-    // Every coordinate a table's block has, at a row of arbitrary values, is the verifier's form
-    // for that slot of the tuple there.
     var prng = std.Random.DefaultPrng.init(0x5eed);
     const sides = [3][]const vm_layout.Block{ &layout.push, &layout.pull, &layout.count };
     var index: u32 = 0;

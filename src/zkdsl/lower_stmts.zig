@@ -203,6 +203,9 @@ fn stmt_start(l: *Lowerer, f: *Stmt) Error!void {
         .store => |s| {
             // A frame write places the value in the cell; a heap write lowers the value first.
             if (try l.frame_cell(s.arr, s.idx)) |c| {
+                if (try eval_file.try_field_const(l, s.value)) |v| {
+                    if (v.equal(E.zero)) try l.zero_cells.put(c, {});
+                }
                 return frames.replace(l, .{ .expr_into = .{ .e = s.value, .dst = c } });
             }
             f.state = .store_value;
@@ -376,13 +379,14 @@ fn if_start(l: *Lowerer, f: *If) Error!void {
                 const d = known.diverging_readings() orelse continue;
                 return l.fail("`{s}` reads as the integer {d} where a condition folds, and as " ++
                     "the field element " ++
-                    "0x{x}:0x{x} where a value is wanted, so this branch would be decided by " ++
-                    "one reading and " ++
+                    "0x{x}:0x{x}:0x{x} where a value is wanted, so this branch would be decided " ++
+                    "by one reading and " ++
                     "its body run under the other. Write `if const(...)` to decide it " ++
                     "with integer " ++
                     "arithmetic, or spell the operand so the two agree.", .{
                     try l.debug(0, e),
                     d.n,
+                    d.f.c2,
                     d.f.c1,
                     d.f.c0,
                 });

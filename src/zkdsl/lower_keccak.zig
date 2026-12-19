@@ -1,14 +1,16 @@
-//! `keccak(a, b, out, ...)` and `keccak_cells(cells, out, ...)`: the Keccak-256 of a message laid
-//! out in cells, one `KECCAK` instruction per block, or a duplex step of the transcript (`cap=`).
+//! `keccak(a, b, out, ...)`, `keccak_cells(cells, out, ...)` and `keccak_row(cells, out, ...)`:
+//! the Keccak-256 of a message laid out in cells, one `KECCAK` instruction per block, a duplex
+//! step of the transcript (`state=`), or a raw `KECCAK` row with every operand and flag named.
 //!
-//! Upstream: `lower_keccak`, `lower_keccak_cells`, `pad_tail_in_place`, `keccak_kwargs`,
-//! `keccak_len`, `emit_keccak_message` and the sponge helpers of
+//! Upstream: `lower_keccak`, `lower_keccak_row`, `lower_keccak_cells`, `keccak_kwargs`,
+//! `keccak_len`, `emit_keccak_message`, `emit_keccak` and the sponge helpers of
 //! `crates/zkdsl_compiler/src/lower/builtins.rs`.
 
 const std = @import("std");
 const stdx = @import("../stdx.zig");
 const field = @import("../field.zig");
 const isa = @import("../isa/isa.zig");
+const verifier_keccak = @import("../verifier/keccak_gkr.zig");
 const ast = @import("ast.zig");
 const ir = @import("ir.zig");
 const lower = @import("lower.zig");
@@ -21,21 +23,31 @@ const E = field.E;
 const Error = lower.Error;
 const Lowerer = lower.Lowerer;
 const ExprId = ast.ExprId;
-const Sym = ast.Sym;
 const List = ast.List;
 const Off = ir.Off;
 const SpongeCell = lower.SpongeCell;
 const KeccakOut = lower.KeccakOut;
 
 const state_cells = isa.state_cells;
+const cap_cells = isa.cap_cells;
 const block_cells = isa.rate_cells;
 const rate = 136;
 const pad_first: u8 = 0x01;
 const pad_last: u8 = 0x80;
-const pad_value: E = .{ .c0 = pad_first, .c1 = 0 };
+const pad_value: E = .{ .c0 = pad_first, .c1 = 0, .c2 = 0 };
+
+/// Message cells that hold only value bytes under `val`. Upstream: `VALUE_CELLS`.
+const value_cells_start: u32 = stdx.div_ceil(verifier_keccak.value_at[0], 16);
+const value_cells_end: u32 = (verifier_keccak.value_at[1] + verifier_keccak.value_bytes) / 16;
+
+comptime {
+    assert(value_cells_start == 3);
+    assert(value_cells_end == 5);
+}
 
 /// The keyword arguments, by their index in the builtin's list of allowed keywords.
-const Kwargs = [4]?ExprId;
+const kwargs_max = 9;
+const Kwargs = [kwargs_max]?ExprId;
 
 /// The keywords after builtin `f`'s positional arguments, checked. Upstream: `keccak_kwargs`.
 fn keccak_kwargs(
@@ -45,6 +57,7 @@ fn keccak_kwargs(
     comptime positional: []const []const u8,
     comptime allowed: []const []const u8,
 ) Error!Kwargs {
+    comptime assert(allowed.len <= kwargs_max);
     assert(args.start + args.len <= l.context.nodes.items.count);
     const all = l.list(args);
     var first_kw: u32 = @intCast(all.len);
@@ -62,10 +75,7 @@ fn keccak_kwargs(
     }
     const kws = all[first_kw..];
     for (kws) |kw| {
-        const key = keyword_of(
-            l,
-            kw,
-        ) orelse return l.fail(
+        const key = keyword_of(l, kw) orelse return l.fail(
             "keyword arguments must follow the positional keccak arguments",
             .{},
         );
@@ -78,15 +88,13 @@ fn keccak_kwargs(
     for (kws, 0..) |kw, i| {
         const key = keyword_of(l, kw).?;
         for (kws[0..i]) |earlier| {
-            if (std.mem.eql(
-                u8,
-                keyword_of(l, earlier).?,
-                key,
-            )) return l.fail("duplicate keccak keyword `{s}`", .{key});
+            if (std.mem.eql(u8, keyword_of(l, earlier).?, key)) {
+                return l.fail("duplicate keccak keyword `{s}`", .{key});
+            }
         }
     }
     var result: Kwargs = @splat(null);
-    var bad: [8][]const u8 = undefined;
+    var bad: [16][]const u8 = undefined;
     var bad_count: u32 = 0;
     for (kws) |kw| {
         const key = keyword_of(l, kw).?;
@@ -137,7 +145,7 @@ fn join(comptime names: []const []const u8) []const u8 {
 
 fn debug_list(comptime names: []const []const u8) []const u8 {
     comptime assert(names.len > 0);
-    comptime assert(names.len < 8);
+    comptime assert(names.len <= 16);
     comptime var result: []const u8 = "[";
     inline for (names, 0..) |name, i| {
         result = result ++ (if (i > 0) ", " else "") ++ "\"" ++ name ++ "\"";
@@ -156,17 +164,25 @@ fn keyword_of(l: *const Lowerer, e: ExprId) ?[]const u8 {
     return name["__kw_".len..];
 }
 
+/// The compile-time integer keyword `key`, at most `max`, if given. Upstream: `keccak_int`.
+fn keccak_int(l: *Lowerer, kw: ?ExprId, key: []const u8, max: u128) Error!?u128 {
+    assert(l.code.count >= l.code_start);
+    const e = kw orelse return null;
+    const v = try eval_file.try_const_int(l, e) orelse return l.fail(
+        "keccak `{s}` must be a compile-time integer, got `{s}`",
+        .{ key, try l.debug(0, e) },
+    );
+    if (v > max) return l.fail("keccak `{s}` is at most {d}, got {d}", .{ key, max, v });
+    return v;
+}
+
 /// The message length `len=` names, at most the `n` cells' bytes, and below `2^32`.
 /// Upstream: `keccak_len`.
 fn keccak_len(l: *Lowerer, len_kw: ?ExprId, n: u32) Error!u32 {
     assert(l.code.count >= l.code_start);
     assert(l.frames.count <= lower.lower_depth_max);
     const bytes: u128 = 16 * @as(u128, n);
-    const len = if (len_kw) |e| try eval_file.try_const_int(l, e) orelse
-        return l.fail(
-            "keccak `len` must be a compile-time integer, got `{s}`",
-            .{try l.debug(0, e)},
-        ) else bytes;
+    const len = (try keccak_int(l, len_kw, "len", std.math.maxInt(u128))) orelse bytes;
     if (len > bytes) return l.fail(
         "keccak len= {d} is past the {d} bytes of its {d} cells",
         .{ len, bytes, n },
@@ -175,17 +191,34 @@ fn keccak_len(l: *Lowerer, len_kw: ?ExprId, n: u32) Error!u32 {
         l.fail("a keccak message of {d} bytes is not below 2^32", .{len});
 }
 
-/// `keccak(a, b, out, tail=, len=, cap=, pad_tail=)`. Upstream: `lower_keccak`.
+/// Rust's `{:?}` of `isa.KeccakFlags`.
+fn format_flags(flags: isa.KeccakFlags, buffer: *[160]u8) []const u8 {
+    assert(buffer.len == 160);
+    var writer: std.Io.Writer = .fixed(buffer);
+    writer.print(
+        "KeccakFlags {{ in_odd: {}, out_odd: {}, val: {}, state: {}, two: {}, place: ",
+        .{ flags.in_odd, flags.out_odd, flags.val, flags.state, flags.two },
+    ) catch unreachable;
+    if (flags.place) |p| {
+        writer.print("Some({d}) }}", .{p}) catch unreachable;
+    } else {
+        writer.writeAll("None }") catch unreachable;
+    }
+    assert(writer.end > 0);
+    return writer.buffered();
+}
+
+/// `keccak(a, b, out, tail=, len=, state=)`. Upstream: `lower_keccak`.
 pub const Keccak = struct {
     args: List,
-    state: enum { start, a, b, tail, cap, cap_out, padded, out } = .start,
+    state: enum { start, a, b, tail, kept, state_out, out } = .start,
     kwargs: Kwargs = @splat(null),
     cells_start: u32 = 0,
-    cap: Off = 0,
+    kept: Off = 0,
     len: u32 = 0,
 };
 
-const keccak_allowed = [_][]const u8{ "tail", "len", "cap", "pad_tail" };
+const keccak_allowed = [_][]const u8{ "tail", "len", "state" };
 
 pub fn keccak_step(l: *Lowerer, f: *Keccak) Error!void {
     assert(l.frames.count > 0);
@@ -213,20 +246,14 @@ pub fn keccak_step(l: *Lowerer, f: *Keccak) Error!void {
             return frames.push(l, .{ .sponge_cells = .{ .e = tail, .expect = 4 } });
         },
         .tail => {},
-        .cap => {
-            f.cap = l.r_opt orelse return l.fail(
-                "keccak cap= must be a previous 13-cell output or its last five cells",
-                .{},
-            );
-            while (l.cells.count - f.cells_start < 8) try l.cells.push(.zero);
-            f.state = .cap_out;
-            return frames.push(l, .{ .keccak_out = .{ .e = args[2] } });
+        .kept => {
+            f.kept = l.r_off;
+            while (l.cells.count - f.cells_start < block_cells - 1) try l.cells.push(.zero);
+            try l.cells.push(.{ .cell = f.kept });
+            f.state = .state_out;
+            return frames.push(l, .{ .keccak_out = .{ .e = args[2], .state = true } });
         },
-        .cap_out => return keccak_cap_emit(l, f),
-        .padded => {
-            f.state = .out;
-            return frames.push(l, .{ .keccak_out = .{ .e = args[2] } });
-        },
+        .state_out => return keccak_state_emit(l, f),
         .out => {
             const count = l.cells.count - f.cells_start;
             try emit_keccak_message(
@@ -235,7 +262,6 @@ pub fn keccak_step(l: *Lowerer, f: *Keccak) Error!void {
                 f.len,
                 null,
                 l.r_out,
-                f.kwargs[3] != null,
             );
             try builtins.keccak_finish(l, l.r_out);
             l.cells.truncate(f.cells_start);
@@ -248,106 +274,247 @@ pub fn keccak_step(l: *Lowerer, f: *Keccak) Error!void {
 fn keccak_after_tail(l: *Lowerer, f: *Keccak) Error!void {
     assert(l.frames.count > 0);
     assert(l.code.count >= l.code_start);
-    if (f.kwargs[2]) |cap| {
-        if (f.kwargs[1] != null or f.kwargs[3] != null) {
-            return l.fail(
-                "keccak cap= is an overwrite duplex step: it takes no len= or pad_tail=",
-                .{},
-            );
+    if (f.kwargs[2]) |state| {
+        if (f.kwargs[1] != null) {
+            return l.fail("keccak state= is a duplex step: it takes no len=", .{});
         }
-        f.state = .cap;
-        return frames.push(l, .{ .prev_state = .{ .e = cap, .n = 5 } });
+        f.state = .kept;
+        return frames.push(l, .{ .state_run = .{ .e = state, .from = block_cells - 1 } });
     }
     f.len = try keccak_len(l, f.kwargs[1], l.cells.count - f.cells_start);
-    if (f.kwargs[3] != null) {
-        f.state = .padded;
-        return frames.push(l, .{ .pad_tail = .{
-            .pad = f.kwargs[3].?,
-            .tail = f.kwargs[0],
-            .cells = .{ .start = f.cells_start, .len = l.cells.count - f.cells_start },
-            .len = f.len,
-        } });
-    }
     f.state = .out;
-    return frames.push(l, .{ .keccak_out = .{ .e = l.list(f.args)[2] } });
+    return frames.push(l, .{ .keccak_out = .{ .e = l.list(f.args)[2], .state = false } });
 }
 
-fn keccak_cap_emit(l: *Lowerer, f: *Keccak) Error!void {
+fn keccak_state_emit(l: *Lowerer, f: *Keccak) Error!void {
     assert(l.frames.count > 0);
     assert(l.code.count >= l.code_start);
     const out = l.r_out;
-    const cells = l.cells.slice(f.cells_start, 8);
-    const rate_cells = try keccak_rate(l, cells, null);
-    try l.emit(.{ .keccak = .{
-        .m = rate_cells.m,
-        .tail = rate_cells.tail,
-        .b8 = f.cap,
-        .cap = f.cap + 1,
-        .out = out.state,
-        .in_odd = false,
-        .out_odd = false,
-        .out_cells = out.cells,
-    } });
+    const ops = try block_operands(l, l.cells.slice(f.cells_start, block_cells));
+    const zero = try builtins.keccak_zero_run(l);
+    try emit_keccak(l, .{
+        .m = ops.m,
+        .tail = ops.tail,
+        .b8 = ops.b8,
+        .cap = f.kept + 1,
+        .out = out.run,
+        .x = .{ zero, zero },
+        .flags = .{ .state = true },
+    });
     try builtins.keccak_finish(l, out);
     l.cells.truncate(f.cells_start);
     return frames.finish(l);
 }
 
-/// `pad_tail=1`: set the `tail` slice's cells from `len` on to the padding. Upstream:
-/// `pad_tail_in_place`.
-pub const PadTail = struct {
-    pad: ExprId,
-    tail: ?ExprId,
-    cells: List,
-    len: u32,
-    started: bool = false,
+/// `keccak_row(cells, out, cap=, x0=, x1=, place=, odd=, out_odd=, val=, state=, two=)`.
+/// Upstream: `lower_keccak_row`.
+pub const KeccakRow = struct {
+    args: List,
+    state: enum { start, cells, cap, x0, x1, out } = .start,
+    kwargs: Kwargs = @splat(null),
+    flags: isa.KeccakFlags = .{},
+    cells_start: u32 = 0,
+    m: [4]Off = undefined,
+    tail: Off = 0,
+    b8: Off = 0,
+    cap: Off = 0,
+    x: [2]Off = .{ 0, 0 },
 };
 
-pub fn pad_tail_step(l: *Lowerer, f: *PadTail) Error!void {
+const row_allowed = [_][]const u8{
+    "cap", "x0", "x1", "place", "odd", "out_odd", "val", "state", "two",
+};
+
+pub fn keccak_row_step(l: *Lowerer, f: *KeccakRow) Error!void {
     assert(l.frames.count > 0);
     assert(l.code.count >= l.code_start);
-    const tail_count = 4;
-    if (!f.started) {
-        f.started = true;
-        if (try eval_file.try_const_int(
-            l,
-            f.pad,
-        ) != @as(?u128, 1)) return l.fail("keccak pad_tail= takes 1", .{});
-        const tail = f.tail orelse return l.fail(
-            "keccak pad_tail=1 needs tail= a StackBuf slice",
-            .{},
-        );
-        const node = l.expr(tail);
-        if (node != .variable and node != .slice) return l.fail(
-            "keccak pad_tail=1 needs tail= a StackBuf slice",
-            .{},
-        );
-        return frames.push(l, .{ .cell_run = .{ .e = tail } });
-    }
-    const base = switch (l.r_run) {
-        .stack => |s| s.base,
-        .heap => return l.fail("keccak pad_tail=1 needs tail= a StackBuf slice", .{}),
-    };
-    const past = f.len / 16;
-    if (f.len % 16 != 0 or past < tail_count or past >= f.cells.len) {
-        return l.fail(
-            "keccak pad_tail=1 needs len= ending a tail cell (64, 80, 96 or 112), got {d}",
-            .{f.len},
-        );
-    }
-    const set_start = base + (past - tail_count);
-    const set_end = base + (f.cells.len - tail_count);
-    for (l.cells.slice(f.cells.start, tail_count)) |cell| {
-        if (cell == .cell and cell.cell >= set_start and cell.cell < set_end) {
-            return l.fail(
-                "keccak pad_tail=1: a or b reads a cell past len, which the padding sets",
-                .{},
+    switch (f.state) {
+        .start => return keccak_row_start(l, f),
+        .cells => return keccak_row_cells(l, f),
+        .cap => {
+            f.cap = try builtins.exact_run(
+                l,
+                l.r_run,
+                cap_cells,
+                0,
+                "keccak_row cap= is a run of 4 cells",
             );
-        }
+            f.state = .x0;
+            return frames.push(l, .{ .value_slot = .{ .e = f.kwargs[1] } });
+        },
+        .x0 => {
+            f.x[0] = l.r_off;
+            f.state = .x1;
+            return frames.push(l, .{ .value_slot = .{ .e = f.kwargs[2] } });
+        },
+        .x1 => {
+            f.x[1] = l.r_off;
+            f.state = .out;
+            return frames.push(l, .{ .cell_run = .{ .e = l.list(f.args)[1] } });
+        },
+        .out => return keccak_row_finish(l, f),
     }
-    var o = set_start;
-    while (o < set_end) : (o += 1) try l.set_const(o, if (o == set_start) pad_value else E.zero);
+}
+
+fn keccak_row_start(l: *Lowerer, f: *KeccakRow) Error!void {
+    assert(l.frames.count > 0);
+    assert(l.code.count >= l.code_start);
+    f.kwargs = try keccak_kwargs(l, f.args, "keccak_row", &.{ "cells", "out" }, &row_allowed);
+    const in_odd = (try keccak_int(l, f.kwargs[4], "odd", 1)) == @as(?u128, 1);
+    const out_odd = (try keccak_int(l, f.kwargs[5], "out_odd", 1)) == @as(?u128, 1);
+    const val = (try keccak_int(l, f.kwargs[6], "val", 1)) == @as(?u128, 1);
+    const state = (try keccak_int(l, f.kwargs[7], "state", 1)) == @as(?u128, 1);
+    const two = (try keccak_int(l, f.kwargs[8], "two", 1)) == @as(?u128, 1);
+    const place_int = try keccak_int(l, f.kwargs[3], "place", std.math.maxInt(u8));
+    f.flags = .{
+        .in_odd = in_odd,
+        .out_odd = out_odd,
+        .val = val,
+        .state = state,
+        .two = two,
+        .place = if (place_int) |p| @intCast(p) else null,
+    };
+    if (f.flags.word() == null) {
+        var buffer: [160]u8 = undefined;
+        return l.fail(
+            "keccak_row's flags {s} combine as no bytecode word may " ++
+                "(`verifier::keccak_flags_are_valid`)",
+            .{format_flags(f.flags, &buffer)},
+        );
+    }
+    f.cells_start = l.cells.count;
+    f.state = .cells;
+    return frames.push(l, .{ .sponge_cells = .{ .e = l.list(f.args)[0], .expect = null } });
+}
+
+fn keccak_row_cells(l: *Lowerer, f: *KeccakRow) Error!void {
+    assert(l.frames.count > 0);
+    assert(l.code.count >= l.code_start);
+    const count = l.cells.count - f.cells_start;
+    if (count != block_cells) {
+        return l.fail("keccak_row reads {d} message cells, got {d}", .{ block_cells, count });
+    }
+    const cells = l.cells.slice(f.cells_start, block_cells);
+    if (f.flags.val) {
+        for (value_cells_start..value_cells_end) |c| {
+            if (cells[c] == .cell and !l.zero_cells.contains(cells[c].cell)) {
+                return l.fail(
+                    "keccak_row val=1 reads message cell {d} as value bytes, so it must hold " ++
+                        "zero: a literal 0 or a frame cell a literal 0 was stored into",
+                    .{c},
+                );
+            }
+        }
+    } else if (f.kwargs[1] != null) {
+        return l.fail(
+            "keccak_row x0= is read only under val=1: without it both value slots must hold zero",
+            .{},
+        );
+    } else if (f.kwargs[2] != null) {
+        return l.fail(
+            "keccak_row x1= is read only under val=1: without it both value slots must hold zero",
+            .{},
+        );
+    }
+    const ops = try block_operands(l, cells);
+    l.cells.truncate(f.cells_start);
+    f.m = ops.m;
+    f.tail = ops.tail;
+    f.b8 = ops.b8;
+    if (f.kwargs[0]) |cap_e| {
+        f.state = .cap;
+        return frames.push(l, .{ .cell_run = .{ .e = cap_e } });
+    }
+    f.cap = try builtins.keccak_zero_run(l);
+    f.state = .x0;
+    return frames.push(l, .{ .value_slot = .{ .e = f.kwargs[1] } });
+}
+
+fn keccak_row_finish(l: *Lowerer, f: *KeccakRow) Error!void {
+    assert(l.frames.count > 0);
+    assert(l.code.count >= l.code_start);
+    const written = f.flags.written();
+    const c = switch (l.r_run) {
+        .stack => |s| if (s.len == written)
+            s.base
+        else
+            return l.fail(
+                "keccak_row's flags write a {d}-cell out, got {d} cells",
+                .{ written, s.len },
+            ),
+        .heap => return l.fail("keccak_row writes a stack run", .{}),
+    };
+    try emit_keccak(l, .{
+        .m = f.m,
+        .tail = f.tail,
+        .b8 = f.b8,
+        .cap = f.cap,
+        .out = c,
+        .x = f.x,
+        .flags = f.flags,
+    });
     return frames.finish(l);
+}
+
+/// A `keccak_row` value slot's two consecutive cells. Upstream: `value_slot`.
+pub const ValueSlot = struct {
+    e: ?ExprId,
+    state: enum { start, list_word, run } = .start,
+    cells: [2]SpongeCell = .{ .zero, .zero },
+    index: u32 = 0,
+};
+
+pub fn value_slot_step(l: *Lowerer, f: *ValueSlot) Error!void {
+    assert(l.frames.count > 0);
+    assert(l.code.count >= l.code_start);
+    const e = f.e orelse return frames.ret_off(l, try builtins.keccak_zero_run(l));
+    switch (f.state) {
+        .start => {
+            if (l.expr(e) == .list_lit) {
+                const words = l.list(l.expr(e).list_lit);
+                if (words.len != 2) {
+                    return l.fail(
+                        "a keccak_row value slot is 2 cells, got {d} words",
+                        .{words.len},
+                    );
+                }
+                return value_slot_list(l, f, words);
+            }
+            f.state = .run;
+            return frames.push(l, .{ .cell_run = .{ .e = e } });
+        },
+        .list_word => {
+            f.cells[f.index] = .{ .cell = l.r_off };
+            f.index += 1;
+            return value_slot_list(l, f, l.list(l.expr(e).list_lit));
+        },
+        .run => {
+            const base = try builtins.exact_run(
+                l,
+                l.r_run,
+                2,
+                0,
+                "a keccak_row value slot is a run of 2 cells or a list of 2 words",
+            );
+            return frames.ret_off(l, base);
+        },
+    }
+}
+
+fn value_slot_list(l: *Lowerer, f: *ValueSlot, words: []const u32) Error!void {
+    assert(words.len == 2);
+    assert(f.index <= 2);
+    while (f.index < 2) {
+        const w = words[f.index];
+        if (try eval_file.try_field_const(l, w)) |v| {
+            f.cells[f.index] = if (v.equal(E.zero)) .zero else .{ .constant = v };
+            f.index += 1;
+            continue;
+        }
+        f.state = .list_word;
+        return frames.push(l, .{ .expr = .{ .e = w } });
+    }
+    return frames.ret_off(l, try sponge_run(l, &f.cells));
 }
 
 /// `keccak_cells(cells, out, state=, len=, final=)`. Upstream: `lower_keccak_cells`.
@@ -357,6 +524,7 @@ pub const KeccakCells = struct {
     kwargs: Kwargs = @splat(null),
     cells_start: u32 = 0,
     final_len: ?u32 = null,
+    is_final: bool = true,
     previous: ?Off = null,
 };
 
@@ -381,16 +549,15 @@ pub fn keccak_cells_step(l: *Lowerer, f: *KeccakCells) Error!void {
         },
         .cells => return keccak_cells_after(l, f),
         .previous => {
-            f.previous = l.r_opt orelse return l.fail(
-                "keccak_cells state= must be the 13-cell run a previous keccak wrote",
-                .{},
-            );
+            f.previous = l.r_off;
             f.state = .out;
-            return frames.push(l, .{ .keccak_out = .{ .e = l.list(f.args)[1] } });
+            return frames.push(l, .{
+                .keccak_out = .{ .e = l.list(f.args)[1], .state = !f.is_final },
+            });
         },
         .out => {
             const cells: List = .{ .start = f.cells_start, .len = l.cells.count - f.cells_start };
-            try emit_keccak_message(l, cells, f.final_len, f.previous, l.r_out, false);
+            try emit_keccak_message(l, cells, f.final_len, f.previous, l.r_out);
             try builtins.keccak_finish(l, l.r_out);
             l.cells.truncate(f.cells_start);
             return frames.finish(l);
@@ -408,16 +575,14 @@ fn comprehension(l: *Lowerer, e: ExprId) Error!ExprId {
     const node = l.expr(e);
     if (node != .list_comp) return e;
     const comp = node.list_comp;
-    const lo = try eval_file.try_const_int(
-        l,
-        comp.lo,
-    ) orelse return l.fail("a list comprehension's bounds must be " ++
-        "compile-time integers, got `{s}`", .{try l.debug(0, comp.lo)});
-    const hi = try eval_file.try_const_int(
-        l,
-        comp.hi,
-    ) orelse return l.fail("a list comprehension's bounds must be " ++
-        "compile-time integers, got `{s}`", .{try l.debug(0, comp.hi)});
+    const lo = try eval_file.try_const_int(l, comp.lo) orelse return l.fail(
+        "a list comprehension's bounds must be compile-time integers, got `{s}`",
+        .{try l.debug(0, comp.lo)},
+    );
+    const hi = try eval_file.try_const_int(l, comp.hi) orelse return l.fail(
+        "a list comprehension's bounds must be compile-time integers, got `{s}`",
+        .{try l.debug(0, comp.hi)},
+    );
     if (hi > lo and hi - lo > comprehension_words_max) {
         return l.fail(
             "a list comprehension expands to at most {d} words",
@@ -429,14 +594,12 @@ fn comprehension(l: *Lowerer, e: ExprId) Error!ExprId {
     var i = lo;
     while (i < hi) : (i += 1) {
         const literal = try l.context.nodes.lit(i);
-        try l.syms.push(
-            try subst_file.subst_expr(
-                l.context,
-                l.subst,
-                comp.body,
-                &.{.{ .name = comp.variable, .to = literal }},
-            ),
-        );
+        try l.syms.push(try subst_file.subst_expr(
+            l.context,
+            l.subst,
+            comp.body,
+            &.{.{ .name = comp.variable, .to = literal }},
+        ));
     }
     const words = try l.context.nodes.add_list(l.syms.slice(start, l.syms.count - start));
     return l.context.nodes.add_expr(.{ .list_lit = words });
@@ -447,37 +610,29 @@ fn keccak_cells_after(l: *Lowerer, f: *KeccakCells) Error!void {
     assert(l.code.count >= l.code_start);
     const count = l.cells.count - f.cells_start;
     if (count == 0) return l.fail("keccak_cells hashes at least one cell", .{});
-    var is_final = true;
-    if (f.kwargs[2]) |e| {
-        const value = try eval_file.try_const_int(l, e) orelse
-            return l.fail(
-                "keccak `final` must be a compile-time integer, got `{s}`",
-                .{try l.debug(0, e)},
-            );
-        is_final = value != 0;
-    }
-    if (is_final) {
+    const final_val = try keccak_int(l, f.kwargs[2], "final", std.math.maxInt(u128));
+    f.is_final = if (final_val) |v| v != 0 else true;
+    if (f.is_final) {
         f.final_len = try keccak_len(l, f.kwargs[1], count);
     } else if (f.kwargs[1] != null) {
         return l.fail("keccak_cells final=0 absorbs whole cells: it takes no len=", .{});
     }
     if (f.kwargs[0]) |state| {
         f.state = .previous;
-        return frames.push(l, .{ .prev_state = .{ .e = state, .n = state_cells } });
+        return frames.push(l, .{ .state_run = .{ .e = state, .from = 0 } });
     }
     f.state = .out;
-    return frames.push(l, .{ .keccak_out = .{ .e = l.list(f.args)[1] } });
+    return frames.push(l, .{ .keccak_out = .{ .e = l.list(f.args)[1], .state = !f.is_final } });
 }
 
-/// The `KECCAK` blocks absorbing `cells` (a run of the lowerer's `cells`, which may grow) into
-/// `state`, the last writing `out`. Upstream: `emit_keccak_message`.
+/// The `KECCAK` blocks absorbing `cells` into `state`, the last writing `out`.
+/// Upstream: `emit_keccak_message`.
 fn emit_keccak_message(
     l: *Lowerer,
     cells_first: List,
     final_len: ?u32,
     state_first: ?Off,
     out: KeccakOut,
-    padded: bool,
 ) Error!void {
     assert(l.code.count >= l.code_start);
     var cells = cells_first;
@@ -489,50 +644,73 @@ fn emit_keccak_message(
     const read = 17 * (blocks - 1) / 2 + block_cells;
     while (cells.len < read) : (cells.len += 1) try l.cells.push(.zero);
     if (final_len) |len| {
-        if (!padded) {
-            const past = stdx.div_ceil(len, 16);
-            for (past..cells.len) |k| {
-                if (l.cells.items[cells.start + k] != .zero) {
-                    return l.fail(
-                        "keccak len= {d} ends before message cell {d}, which is not a literal 0",
-                        .{ len, k },
-                    );
-                }
+        const past = stdx.div_ceil(len, 16);
+        for (past..cells.len) |k| {
+            if (l.cells.items[cells.start + k] != .zero) {
+                return l.fail(
+                    "keccak len= {d} ends before message cell {d}, which is not a literal 0",
+                    .{ len, k },
+                );
             }
-            try xor_byte(l, cells, len, pad_first);
         }
+        try xor_byte(l, cells, len, pad_first);
         try xor_byte(l, cells, blocks * rate - 1, pad_last);
     }
     var state = state_first;
     for (0..blocks) |k| {
         const last = k + 1 == blocks;
-        const c: Off, const written: isa.OutCells = if (last) .{
-            out.state,
-            out.cells,
-        } else .{ try l.alloc_stack(state_cells), .all };
         const block = l.cells.slice(cells.start + @as(u32, @intCast(17 * k / 2)), block_cells);
         var copy: [block_cells]SpongeCell = undefined;
         @memcpy(&copy, block);
-        const rate_cells = try keccak_rate(l, copy[0..8], state);
-        const b8 = if (state) |st| try sponge_xor(
-            l,
-            st + 8,
-            copy[8],
-            null,
-        ) else try sponge_cell(l, copy[8]);
-        const cap = if (state) |st| st + 9 else try builtins.keccak_pad_run(l) + 1;
-        try l.emit(.{ .keccak = .{
-            .m = rate_cells.m,
-            .tail = rate_cells.tail,
-            .b8 = b8,
-            .cap = cap,
-            .out = c,
+        const ops = if (state) |st|
+            try block_operands_into(l, &copy, st)
+        else
+            try block_operands(l, &copy);
+        const cap = if (state) |st| st + block_cells else try builtins.keccak_zero_run(l);
+        const state_out = !last or out.cells == state_cells;
+        const flags: isa.KeccakFlags = .{
             .in_odd = k % 2 == 1,
             .out_odd = !last and k % 2 == 0,
-            .out_cells = written,
-        } });
+            .state = state_out,
+            .two = !state_out,
+        };
+        const c = if (last) out.run else try l.alloc_stack(state_cells);
+        const zero = try builtins.keccak_zero_run(l);
+        try emit_keccak(l, .{
+            .m = ops.m,
+            .tail = ops.tail,
+            .b8 = ops.b8,
+            .cap = cap,
+            .out = c,
+            .x = .{ zero, zero },
+            .flags = flags,
+        });
         state = c;
     }
+}
+
+/// Emit a `KECCAK`, rejecting one that writes a cell it reads. Upstream: `emit_keccak`.
+fn emit_keccak(l: *Lowerer, op: isa.Op.Keccak) Error!void {
+    assert(l.code.count >= l.code_start);
+    const written = op.flags.written();
+    assert(written > 0 and written <= state_cells);
+    var offset: u32 = 0;
+    while (offset < written) : (offset += 1) {
+        const o = op.out + offset;
+        const read_m = o == op.m[0] or o == op.m[1] or o == op.m[2] or o == op.m[3];
+        const read_tail = o >= op.tail and o < op.tail + 4;
+        const read_cap = o >= op.cap and o < op.cap + cap_cells;
+        const read_x0 = o >= op.x[0] and o < op.x[0] + 2;
+        const read_x1 = o >= op.x[1] and o < op.x[1] + 2;
+        if (read_m or o == op.b8 or read_tail or read_cap or read_x0 or read_x1) {
+            return l.fail(
+                "a keccak writes a cell it reads: its out overlaps its message, state, cap or " ++
+                    "a value slot",
+                .{},
+            );
+        }
+    }
+    try l.emit(.{ .keccak = op });
 }
 
 /// XOR the byte `v` into byte `at` of the message cells. Upstream: `xor_byte`.
@@ -542,7 +720,10 @@ fn xor_byte(l: *Lowerer, cells: List, at: u32, v: u8) Error!void {
     const byte = at % 16;
     assert(cell < cells.len);
     const w = @as(u64, v) << @intCast(8 * (byte % 8));
-    const value: E = if (byte < 8) .{ .c0 = w, .c1 = 0 } else .{ .c0 = 0, .c1 = w };
+    const value: E = if (byte < 8)
+        .{ .c0 = w, .c1 = 0, .c2 = 0 }
+    else
+        .{ .c0 = 0, .c1 = w, .c2 = 0 };
     const slot = &l.cells.items[cells.start + cell];
     slot.* = switch (slot.*) {
         .zero => .{ .constant = value },
@@ -556,28 +737,36 @@ fn xor_byte(l: *Lowerer, cells: List, at: u32, v: u8) Error!void {
     };
 }
 
-const Rate = struct { m: [4]Off, tail: Off };
+const BlockOps = struct { m: [4]Off, tail: Off, b8: Off };
 
-/// The `m` and `tail` cells reading a block's first eight cells. Upstream: `keccak_rate`.
-fn keccak_rate(l: *Lowerer, block: []const SpongeCell, previous: ?Off) Error!Rate {
+/// A block's nine cells as a `KECCAK`'s operands. Upstream: `block_operands`.
+fn block_operands(l: *Lowerer, block: []const SpongeCell) Error!BlockOps {
     assert(l.code.count >= l.code_start);
-    assert(block.len >= 8);
+    assert(block.len == block_cells);
     var m: [4]Off = undefined;
-    const st = previous orelse {
-        for (&m, 0..) |*slot, i| slot.* = try sponge_cell(l, block[i]);
-        return .{ .m = m, .tail = try sponge_run(l, block[4..8]) };
-    };
+    for (&m, 0..) |*slot, i| slot.* = try sponge_cell(l, block[i]);
+    const tail = try sponge_run(l, block[4..8]);
+    return .{ .m = m, .tail = tail, .b8 = try sponge_cell(l, block[8]) };
+}
+
+/// A block's nine cells XORed into the rate cells of state `st`. Upstream: `block_operands_into`.
+fn block_operands_into(l: *Lowerer, block: []const SpongeCell, st: Off) Error!BlockOps {
+    assert(l.code.count >= l.code_start);
+    assert(block.len == block_cells);
+    var m: [4]Off = undefined;
     for (&m, 0..) |*slot, i| slot.* = try sponge_xor(l, st + @as(u32, @intCast(i)), block[i], null);
     const all_zero = for (block[4..8]) |cell| {
         if (cell != .zero) break false;
     } else true;
-    if (all_zero) return .{ .m = m, .tail = st + 4 };
-    const tail = try l.alloc_stack(4);
-    for (0..4) |j| {
-        const offset: u32 = @intCast(j);
-        _ = try sponge_xor(l, st + 4 + offset, block[4 + j], tail + offset);
-    }
-    return .{ .m = m, .tail = tail };
+    const tail = if (all_zero) st + 4 else blk: {
+        const t = try l.alloc_stack(4);
+        for (0..4) |j| {
+            const offset: u32 = @intCast(j);
+            _ = try sponge_xor(l, st + 4 + offset, block[4 + j], t + offset);
+        }
+        break :blk t;
+    };
+    return .{ .m = m, .tail = tail, .b8 = try sponge_xor(l, st + 8, block[8], null) };
 }
 
 /// `state ^ c`, into `dst` if given. Upstream: `sponge_xor`.
@@ -595,10 +784,11 @@ fn sponge_xor(l: *Lowerer, state: Off, c: SpongeCell, dst: ?Off) Error!Off {
     return d;
 }
 
-/// Four consecutive frame cells holding `cells`. Upstream: `sponge_run`.
+/// Consecutive frame cells holding `cells` (four `tail` cells, or two value-slot cells).
+/// Upstream: `sponge_run`.
 fn sponge_run(l: *Lowerer, cells: []const SpongeCell) Error!Off {
     assert(l.code.count >= l.code_start);
-    assert(cells.len == 4);
+    assert(cells.len == 2 or cells.len == 4);
     if (cells[0] == .cell) {
         const base = cells[0].cell;
         const contiguous = for (cells[1..], 1..) |cell, k| {
@@ -612,7 +802,7 @@ fn sponge_run(l: *Lowerer, cells: []const SpongeCell) Error!Off {
     const all_zero = for (cells) |cell| {
         if (cell != .zero) break false;
     } else true;
-    if (all_zero) return try builtins.keccak_pad_run(l) + 1;
+    if (all_zero) return builtins.keccak_zero_run(l);
     const rest_zero = for (cells[1..]) |cell| {
         if (cell != .zero) break false;
     } else true;
@@ -635,7 +825,7 @@ fn sponge_cell(l: *Lowerer, c: SpongeCell) Error!Off {
     assert(l.code.count >= l.code_start);
     assert(l.frames.count <= lower.lower_depth_max);
     return switch (c) {
-        .zero => try builtins.keccak_pad_run(l) + 1,
+        .zero => builtins.keccak_zero_run(l),
         .constant => |v| if (v.equal(pad_value)) builtins.keccak_pad_run(l) else l.const_cell(v),
         .cell => |o| o,
     };

@@ -78,7 +78,7 @@ pub const Options = struct {
     /// scalars and Merkle paths go, which the proof reads.
     storage: *vm.Storage,
     gpow: *vm.GPow,
-    stream: []E,
+    stream: []u8,
     openings: *pcs.Openings,
     proof_buffer: []u8,
     low_memory: bool = false,
@@ -401,6 +401,11 @@ fn replay_children(scratch: *Scratch, options: *const Options) Error!void {
         const point = child.proof.point_slice();
         deferred.bytecode_sums(resources, guest, point, &scratch.carried_sums[index]);
         scratch.carried[index].from_sums(point, &scratch.carried_sums[index]);
+        // A child's carried value is recomputed from its point: a proof whose value bytes differ
+        // is invalid.
+        if (!child.proof.defer_claim.value.equal(scratch.carried[index].value)) {
+            return error.InvalidChild;
+        }
         scratch.public_inputs[index] = statement.statement_digest(
             &guest.fiat_shamir_iv,
             &child.claims,
@@ -501,7 +506,7 @@ fn witness_bound(options: *const Options) Bound {
     var writes: u64 = options.raw_lean_xmss.len + options.raw_lean_sphincs.len;
     for (options.children) |child| writes += child.claims.signature_claims_count();
     // A declared or duplicate claim per write.
-    bound.add(.{ .entries = writes, .values = 4 * writes });
+    bound.add(.{ .entries = writes, .values = statement.claim_cells_count * writes });
     const xmss = options.raw_lean_xmss.len;
     bound.add(.{
         .entries = xmss * (1 + signatures.entries_xmss),
@@ -535,10 +540,11 @@ fn child_bound(child: *const Child) Bound {
             child_file.stream_cap + 1 + vm.layout.tables_count + vm.layout.columns_count +
             vm.layout.blocks_max,
     };
-    const per_level_entries: u64 = 3 + constants.queries_max * (2 + constants.height_max);
-    const per_level_values: u64 = 2 + (4 << child_file.cap_depth_max) +
+    const per_level_entries: u64 = 2 + constants.queries_max * (2 + constants.height_max);
+    const leaf_cells_max: u64 = (3 * constants.leaf_words_max) / 2;
+    const per_level_values: u64 = (4 << child_file.cap_depth_max) +
         (2 << child_file.cap_depth_max) +
-        constants.queries_max * (2 + constants.leaf_words_max + 2 * constants.height_max);
+        constants.queries_max * (2 + leaf_cells_max + 2 * constants.height_max);
     bound.add(.{
         .entries = constants.whir_levels_max * per_level_entries,
         .values = constants.whir_levels_max * per_level_values,
@@ -615,28 +621,32 @@ fn push_header(hints: *Hints, scratch: *const Scratch, options: *const Options) 
     const slot = hints.reserve(.meta, meta.len);
     for (slot, meta) |*cell, value| cell.* = cells.count(value);
     hints.push(.fiat_shamir_iv, &options.guest.fiat_shamir_iv);
-    const lists = [2][]const u8{
-        std.mem.sliceAsBytes(xmss.signers),
-        std.mem.sliceAsBytes(sphincs.signers),
-    };
-    for (lists) |list| {
-        const count = list.len / statement.claim_bytes;
-        if (count > 0) hints.push(.signers_split, &statement.list_split(count));
-        push_claims(hints, .claims, list);
+    if (xmss.signers.len > 0) hints.push(.signers_split, &statement.list_split(xmss.signers.len));
+    push_claims(LeanXmssClaim, hints, .claims, xmss.signers);
+    if (sphincs.signers.len > 0) {
+        hints.push(.signers_split, &statement.list_split(sphincs.signers.len));
     }
-    push_claims(hints, .dup_claims, std.mem.sliceAsBytes(xmss.dups));
-    push_claims(hints, .dup_claims, std.mem.sliceAsBytes(sphincs.dups));
+    push_claims(LeanSphincsClaim, hints, .claims, sphincs.signers);
+    push_claims(LeanXmssClaim, hints, .dup_claims, xmss.dups);
+    push_claims(LeanSphincsClaim, hints, .dup_claims, sphincs.dups);
     assert(hints.order_count >= 2);
 }
 
-fn push_claims(hints: *Hints, name: hints_file.Name, claims: []const u8) void {
-    assert(claims.len % statement.claim_bytes == 0);
-    const count = claims.len / statement.claim_bytes;
-    for (0..count) |index| {
-        const claim = claims[index * statement.claim_bytes ..][0..statement.claim_bytes];
-        hints.push(name, &statement.claim_cells(claim));
+fn push_claims(
+    comptime Claim: type,
+    hints: *Hints,
+    name: hints_file.Name,
+    claims: []const Claim,
+) void {
+    comptime assert(Claim == LeanXmssClaim or Claim == LeanSphincsClaim);
+    for (claims) |*claim| {
+        const encoded = if (Claim == LeanXmssClaim)
+            statement.lean_xmss_claim_cells(claim)
+        else
+            statement.lean_sphincs_claim_cells(claim);
+        hints.push(name, &encoded);
     }
-    assert(hints.entries_count >= count);
+    assert(hints.entries_count >= claims.len);
 }
 
 /// One scheme's raw signatures, in their sorted order: each one's slot, then its witness. The
@@ -795,7 +805,7 @@ fn push_blobs(hints: *Hints, matrix: *const da.BlobMatrix) void {
             const cell = matrix.cell(@intCast(blob), @intCast(column)).?;
             const slot = hints.reserve(.da_symbols, da.cell_symbols);
             for (slot, cell) |*value, symbol| {
-                value.* = .{ .c0 = @truncate(symbol), .c1 = @intCast(symbol >> 64) };
+                value.* = cells.symbol(symbol);
             }
         }
     }

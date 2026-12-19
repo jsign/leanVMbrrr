@@ -567,9 +567,11 @@ fn visit_keccak(
     for (&k.m) |*x| try cb(ctx, x, .use);
     try cb(ctx, &k.tail, .{ .run = 4 });
     try cb(ctx, &k.b8, .use);
-    try cb(ctx, &k.cap, .{ .run = 4 });
-    try cb(ctx, &k.out, .{ .out_run = k.out_cells.cells() });
-    assert(k.out_cells.cells() <= isa.state_cells);
+    try cb(ctx, &k.cap, .{ .run = isa.cap_cells });
+    for (&k.x) |*slot| try cb(ctx, slot, .{ .run = 2 });
+    const written = k.flags.written();
+    try cb(ctx, &k.out, .{ .out_run = written });
+    assert(written <= isa.state_cells);
 }
 
 fn visit_bits(

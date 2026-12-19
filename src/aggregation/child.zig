@@ -22,13 +22,11 @@ const KappaSource = vm_layout.KappaSource;
 /// The path bits a query's Merkle walk dispatches on at a time, the guest's `QW` (`walk_path`).
 /// Upstream: `QUERY_WINDOW_BITS`.
 pub const query_window_bits = 6;
-/// The cells `decode_query_windows` holds a squeezed word's windows in, the guest's
-/// `QUERY_WINDOWS_CAP`. Upstream: `QUERY_WINDOWS_CAP`.
-pub const query_windows_cap = 27;
-/// The guest's baked buffer caps, which the recorded guest is compiled with and `gen_verify`
-/// admits against: a hinted shape can never outgrow the buffer the guest was compiled with.
-/// Upstream: `MU_CAP`, `STREAM_CAP`.
+/// The cells of a bus GKR point row in the guest, above any bus depth: a depth is at most the
+/// stack's log. Upstream: `MU_CAP`.
 pub const mu_cap = 40;
+/// The scalars of a child's proof the guest reads, zero-padded to it: one definition, which
+/// `placeholder_map` compiles in and `gen_verify` admits against. Upstream: `STREAM_CAP`.
 pub const stream_cap = 8192;
 
 /// The deepest cap a level's paths are walked into: at most five levels below the near depth,
@@ -37,6 +35,7 @@ pub const cap_depth_max = 3 + query_window_bits - 1;
 
 comptime {
     assert(query_window_bits == 6);
+    assert(constants.stack_log_max < mu_cap);
     assert(std.math.log2_int(u32, constants.queries_max) - (query_window_bits - 1) <= 3);
     assert(stream_cap >= verifier.stream_scalars_max);
 }
@@ -99,12 +98,11 @@ pub fn gen_verify(
         .log_mem = summary.log_memory,
         .rows = summary.table_rows,
     });
-    // The guest's buffers have fixed capacities, so its constants do not depend on a child's
-    // shape. A child that verifies fits them.
-    if (!fits(&layout, summary)) return false;
+    // The guest's stream has a fixed capacity, so its constants do not depend on a child's
+    // shape. A child that verifies fits it.
+    if (summary.read.scalars.len > stream_cap) return false;
     const mu = layout.shape.mu;
     const scalars = summary.read.scalars;
-    assert(scalars.len <= stream_cap);
     const stream = hints.reserve(.stream, stream_cap);
     for (stream[0..scalars.len], scalars) |*cell, scalar| cell.* = scalar;
     @memset(stream[scalars.len..], E.zero);
@@ -124,25 +122,8 @@ pub fn gen_verify(
     return merkle_hints(hints, &levels, zeros, summary.read.openings);
 }
 
-/// Whether each bus side stacks within `mu_cap` and the stream within `stream_cap`.
-fn fits(layout: *const Layout, summary: *const verifier.Summary) bool {
-    var kappas: [vm_layout.blocks_max]u32 = undefined;
-    var offsets: [vm_layout.blocks_max]u64 = undefined;
-    const sides = [3][]const vm_layout.Block{ &layout.push, &layout.pull, &layout.count };
-    for (sides) |blocks| {
-        for (blocks, kappas[0..blocks.len]) |*block, *kappa| kappa.* = block.kappa;
-        const mu = verifier.stack_offsets(kappas[0..blocks.len], offsets[0..blocks.len]);
-        if (mu > mu_cap) return false;
-    }
-    assert(sides[0].len == sides[1].len);
-    assert(sides[2].len == vm_layout.count_blocks_count);
-    return summary.read.scalars.len <= stream_cap;
-}
-
 /// The first column of each column group: a maximal run of committed columns, in compact order,
-/// sharing one kappa source. The stacked order (descending kappa, then index) keeps a group's
-/// columns consecutive, since any other column of equal kappa lies outside it. Upstream:
-/// `col_groups`.
+/// sharing one kappa source. Upstream: `col_groups`.
 fn col_groups(sources: []const KappaSource, target: []u32) []const u32 {
     var count: u32 = 0;
     for (sources, 0..) |source, column| {
@@ -156,11 +137,10 @@ fn col_groups(sources: []const KappaSource, target: []u32) []const u32 {
 }
 
 fn source_equal(a: KappaSource, b: KappaSource) bool {
-    return a.source == b.source and a.adjustment == b.adjustment;
+    return a.source == b.source and a.adj == b.adj;
 }
 
-/// The group of `index`: the last group whose start is at most `index`. Upstream:
-/// `partition_point(|&start| start <= index) - 1`.
+/// The group of `index`: the last group whose start is at most `index`.
 fn group_of(groups: []const u32, index: u32) u32 {
     assert(groups.len > 0);
     assert(groups[0] <= index);
@@ -173,7 +153,7 @@ fn group_of(groups: []const u32, index: u32) u32 {
 }
 
 /// `count(g)` for each run of one group `g` in `groups`, in order, into the stream `name`: each
-/// group must be one run. Upstream: `group_runs`, and the count check of its callers.
+/// group must be one run. Upstream: `group_runs`.
 fn group_runs(hints: *Hints, name: hints_file.Name, input: struct {
     sequence: []const u32,
     groups_count: u32,
@@ -183,7 +163,6 @@ fn group_runs(hints: *Hints, name: hints_file.Name, input: struct {
         if (index > 0 and input.sequence[index - 1] == group) continue;
         runs += 1;
     }
-    // A group that came back after another would be named twice.
     assert(runs == input.groups_count);
     const slot = hints.reserve(name, runs);
     var count: u32 = 0;
@@ -195,9 +174,8 @@ fn group_runs(hints: *Hints, name: hints_file.Name, input: struct {
     assert(count == runs);
 }
 
-/// The committed columns in their stacking order (from `placements_of`: descending kappa, then
-/// index), each run of a column group named once. The guest certifies the order before it reads
-/// claims by it. Upstream: `col_group_order`.
+/// The committed columns in their stacking order (descending kappa, then index), each run of a
+/// column group named once. Upstream: `col_group_order`.
 fn col_group_order(hints: *Hints, log_bytecode: u32, layout: *const Layout) void {
     const sources = vm_layout.col_kappa_sources(log_bytecode);
     var committed: [vm_layout.columns_count]u32 = undefined;
@@ -217,6 +195,7 @@ fn col_group_order(hints: *Hints, log_bytecode: u32, layout: *const Layout) void
     for (stacked[0..count], 0..) |*index, position| index.* = @intCast(position);
     var offsets: [vm_layout.columns_count]u64 = undefined;
     for (offsets[0..count], committed[0..count]) |*offset, column| {
+        assert(!layout.placements[column].is_virtual());
         offset.* = layout.placements[column].offset;
     }
     std.mem.sort(u32, stacked[0..count], offsets[0..count], offset_less);
@@ -234,11 +213,8 @@ fn offset_less(offsets: []const u64, a: u32, b: u32) bool {
     return offsets[a] < offsets[b];
 }
 
-/// Per bus side, its blocks in their stacking order (`leaf::layout`'s offsets), each run of a
-/// block group named once: a group starts at a side's first block or where the kappa source
-/// changes, so it never crosses a side. The guest certifies the native verifier's order
-/// (descending kappa, then index) before it derives offsets from it. Upstream:
-/// `block_group_order`.
+/// Per bus side, its blocks in their stacking order, each run of a block group named once.
+/// Upstream: `block_group_order`.
 fn block_group_order(hints: *Hints, log_bytecode: u32, layout: *const Layout) void {
     const blocks_max = vm_layout.blocks_max;
     const sides = [3][]const vm_layout.Block{ &layout.push, &layout.pull, &layout.count };
@@ -258,7 +234,6 @@ fn block_group_order(hints: *Hints, log_bytecode: u32, layout: *const Layout) vo
         starts[groups_count] = @intCast(block);
         groups_count += 1;
     }
-    // Each side starts a group of its own.
     assert(groups_count >= sides.len);
     var sequence: [blocks_max]u32 = undefined;
     for (sides, side_starts[0..3]) |blocks, side_start| {
@@ -280,11 +255,9 @@ fn block_group_order(hints: *Hints, log_bytecode: u32, layout: *const Layout) vo
 }
 
 /// The stacked WHIR opening's Merkle witness, per level, as the guest walks it (`opening_queries`):
-/// the distinct query positions in increasing order, each with the first query sampling it, its
-/// path's tie to the one before, its row (at level 0 past its `zeros`) and its siblings below the
-/// cap. Then each other query with the one that opened its position, the cap's nodes and which of
-/// them the queries reach. False for a path of another height or position than its tree's.
-/// Upstream: `merkle_hints`.
+/// every query in the order of its position and then of its index, with its path's tie to the one
+/// before, its row (at level 0 past its `zeros`) and its siblings below the cap; then the cap's
+/// nodes and which of them the queries reach. Upstream: `merkle_hints`.
 fn merkle_hints(
     hints: *Hints,
     levels: *const WhirLevels,
@@ -335,7 +308,6 @@ fn merkle_level(
     };
     const order = by_position[0..paths.len];
     std.mem.sort(u32, order, SortCtx{ .paths = paths }, SortCtx.less);
-    push_merkle_distinct(hints, tree.level, order, paths);
     var nodes: [2 << cap_depth_max]merkle.Node = undefined;
     var active: [2 << cap_depth_max]E = undefined;
     const cap_len = @as(u32, 2) << @intCast(cap_depth);
@@ -343,19 +315,14 @@ fn merkle_level(
     @memset(active[0..cap_len], E.zero);
     const cap: Cap = .{ .nodes = &nodes, .active = &active, .depth = cap_depth };
     var before: ?u64 = null;
-    var run_start: u32 = 0;
-    while (run_start < order.len) {
-        const position = paths[order[run_start]].leaf_index;
-        var run_end = run_start + 1;
-        while (run_end < order.len and paths[order[run_end]].leaf_index == position) run_end += 1;
-        const ok = merkle_run(
+    for (order) |query| {
+        const ok = merkle_query(
             hints,
             .{ .level = tree.level, .depth = tree.depth },
             zeros,
-            .{ .cap = &cap, .before = &before, .paths = paths, .run = order[run_start..run_end] },
+            .{ .cap = &cap, .before = &before, .opening = &paths[query], .query = query },
         );
         if (!ok) return false;
-        run_start = run_end;
     }
     const cap_nodes = hints.reserve(.merkle_caps, @as(u64, 4) << @intCast(cap_depth));
     for (nodes[0..cap_len], 0..) |*node, index| {
@@ -366,61 +333,36 @@ fn merkle_level(
     return true;
 }
 
-fn push_merkle_distinct(
-    hints: *Hints,
-    level: u32,
-    order: []const u32,
-    paths: []const verifier.MerklePath,
-) void {
-    assert(order.len <= paths.len);
-    var runs: u32 = 0;
-    var start: u32 = 0;
-    while (start < order.len) {
-        const position = paths[order[start]].leaf_index;
-        start += 1;
-        while (start < order.len and paths[order[start]].leaf_index == position) start += 1;
-        runs += 1;
-    }
-    assert(runs <= order.len);
-    if (level == 0) {
-        hints.push(.merkle_distinct, &.{ cells.count(runs / 2), cells.count(runs % 2) });
-    } else {
-        hints.push_one(.merkle_distinct, cells.count(runs));
-    }
-}
-
-fn merkle_run(
+fn merkle_query(
     hints: *Hints,
     tree: struct { level: u32, depth: u32 },
     zeros: u32,
     input: struct {
         cap: *const Cap,
         before: *?u64,
-        paths: []const verifier.MerklePath,
-        run: []const u32,
+        opening: *const verifier.MerklePath,
+        query: u32,
     },
 ) bool {
-    const first = input.run[0];
-    const opening = &input.paths[first];
+    const opening = input.opening;
     if (opening.siblings.len != tree.depth) return false;
     if (opening.leaf_index >> @intCast(tree.depth) != 0) return false;
     if (tree.level == 0 and zeros > opening.leaf.len) return false;
     const path_depth = tree.depth - input.cap.depth;
+    // The highest bit this position and the one before differ in: a walked level or one in the
+    // cap, or none at the same position.
     const tie: u32 = if (input.before.*) |prev| blk: {
         const diff = opening.leaf_index ^ prev;
-        assert(diff != 0);
+        if (diff == 0) break :blk path_depth + 2;
         const parting: u32 = @intCast(std.math.log2_int(u64, diff));
         break :blk if (parting < path_depth) 2 + parting else 1;
     } else 0;
     input.before.* = opening.leaf_index;
-    hints.push(.merkle_slots, &.{ cells.count(first), cells.count(tie) });
+    hints.push(.merkle_slots, &.{ cells.count(input.query), cells.count(tie) });
     push_leaf_row(hints, tree.level, zeros, opening.leaf);
     for (opening.siblings[0..path_depth]) |*sibling| {
         const digest: keccak.Digest = .{ .bytes = sibling.* };
         hints.push(.merkle_children, &cells.hash_to_scalars(&digest));
-    }
-    for (input.run[1..]) |repeat| {
-        hints.push(.merkle_repeats, &.{ cells.count(repeat), cells.count(first) });
     }
     climb_cap(.{ .depth = tree.depth, .path_depth = path_depth }, input.cap, opening);
     return true;
@@ -436,13 +378,13 @@ fn push_leaf_row(
         assert(zeros <= leaf.len);
         const words = leaf[zeros..];
         const row = hints.reserve(.merkle_leaf_rows, words.len);
-        for (row, words) |*cell, word| cell.* = .{ .c0 = word.word, .c1 = 0 };
+        for (row, words) |*cell, word| cell.* = .{ .c0 = word.word, .c1 = 0, .c2 = 0 };
         return;
     }
     assert(leaf.len % 2 == 0);
     const row = hints.reserve(.merkle_leaf_rows, leaf.len / 2);
     for (row, 0..) |*cell, index| {
-        cell.* = .{ .c0 = leaf[2 * index].word, .c1 = leaf[2 * index + 1].word };
+        cell.* = .{ .c0 = leaf[2 * index].word, .c1 = leaf[2 * index + 1].word, .c2 = 0 };
     }
 }
 

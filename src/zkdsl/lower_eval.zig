@@ -74,17 +74,18 @@ pub const Stacks = struct {
 };
 
 fn of_int(n: u128) Known {
-    assert(lower.int_of(lower.word(n)) == n);
-    assert(@sizeOf(Known) >= 16);
+    assert(lower.int_of(lower.word(n)).? == n);
+    assert(@sizeOf(Known) >= 24);
     return .{ .int = n, .field = lower.word(n), .addr = null };
 }
 
 fn of_gpow(exp: u128) Known {
-    assert(@sizeOf(Known) >= 16);
-    assert(lower.gpow_e(exp).c1 == 0);
+    assert(@sizeOf(Known) >= 24);
+    const g = lower.gpow_e(exp);
+    assert(g.c1 == 0 and g.c2 == 0);
     return .{
         .int = null,
-        .field = lower.gpow_e(exp),
+        .field = g,
         .addr = .{ .base = null, .exp = exp, .run = null },
     };
 }
@@ -130,6 +131,7 @@ fn expand(l: *Lowerer, id: ExprId) Error!void {
             }
             try stacks.values.push(known);
         },
+        .wide_lit => |w| try stacks.values.push(.{ .int = null, .field = w, .addr = null }),
         .gen => try stacks.values.push(of_gpow(1)),
         .gpow => |wide| try stacks.values.push(of_gpow(wide.get())),
         .variable => |name| try stacks.values.push(variable(l, name)),
@@ -212,7 +214,7 @@ fn gmul(a: GAddr, b: GAddr) ?GAddr {
 /// `b^k` by square-and-multiply. Upstream: `field_pow`.
 pub fn field_pow(b: E, k: u32) E {
     assert(k <= std.math.maxInt(u32));
-    assert(@sizeOf(E) == 16);
+    assert(@sizeOf(E) == 24);
     return b.power(k);
 }
 
@@ -333,11 +335,12 @@ fn check_leaf(l: *Lowerer, id: ExprId) Error!void {
     const diverging = known.diverging_readings() orelse return;
     return l.fail("const(...) reads its operators as integer arithmetic, but it " ++
         "cannot reinterpret " ++
-        "`{s}`, which is the integer {d} and the value 0x{x}:0x{x}: two different " ++
+        "`{s}`, which is the integer {d} and the value 0x{x}:0x{x}:0x{x}: two different " ++
         "numbers. Bind it " ++
         "in one regime and name that one", .{
         try l.debug(0, id),
         diverging.n,
+        diverging.f.c2,
         diverging.f.c1,
         diverging.f.c0,
     });
@@ -442,7 +445,7 @@ pub fn const_gpow(l: *Lowerer, e: ExprId) Error!?u32 {
 /// The `k <= fold_max` with `g^k == c`. Upstream: `small_gpow`.
 pub fn small_gpow(l: *const Lowerer, c: E) ?u128 {
     assert(l.code.count >= l.code_start);
-    if (c.c1 != 0) return null;
+    if (c.c1 != 0 or c.c2 != 0) return null;
     const k = l.small_gpows.get(c.c0) orelse return null;
     assert(k <= lower.fold_max);
     return k;
