@@ -815,20 +815,39 @@ pub fn arena_bytes(layout: *const Layout, sizes: Sizes) u64 {
     const keccak_claim = eq.bytes_of([verifier_keccak.bits]E, 1) +
         eq.bytes_of([64 * qkeccak_slots_total]E, 1);
     stages = @max(stages, keccak_claim + prover_keccak.arena_bytes(reduction, workers));
-    // Distinct point-claim patterns: OOD (1), bus boundary claims (at most `leaf.claims_max`),
-    // one shared point per table (`tables_count`), and the public-input point (1).
-    const stack_patterns_max = 1 + leaf.claims_max + tables_count + 1;
     stages = @max(stages, prover_pcs.open_arena_bytes(.{
         .log_n = layout.shape.mu,
         .log_inv_rate = sizes.log_inv_rate,
         .lanes_count = layout.shape.n_lanes,
         .claims_count = stack_claims_max,
-        .patterns_count_max = stack_patterns_max,
+        .patterns_count_max = stack_patterns_max(layout),
         .rings_count = 1,
         .low_memory = sizes.low_memory,
     }, workers));
     assert(stages >= virt);
     return base + stages;
+}
+
+/// Upper bound on distinct low-point patterns among the opening's point claims (OOD included).
+/// Claims sharing a point of at least `low_vars` coordinates produce identical low-bit factors
+/// and collapse to one pattern; shorter tables also encode offset bits below `low_vars`.
+fn stack_patterns_max(layout: *const Layout) u32 {
+    assert(layout.shape.mu > prover_pcs.log_batch);
+    const low_vars: u32 = @min(pcs.basis.low_vars_max, layout.shape.mu - prover_pcs.log_batch);
+    const pi_vars = layout.placements[verifier_layout.memory_0].n_vars;
+    var count: u32 = 1 + leaf.claims_max + @as(u32, if (pi_vars >= low_vars) 1 else 3);
+    for (layout.taus, verifier_layout.table_widths, 0..) |tau, width, table| {
+        if (tau >= low_vars) {
+            count += 1;
+        } else if (table == op_keccak) {
+            count += width - vm.layout.virtual_columns;
+        } else {
+            count += width;
+        }
+    }
+    const result = @min(count, stack_claims_max + 1);
+    assert(result >= 1 and result <= stack_claims_max + 1);
+    return result;
 }
 
 /// The most g-powers the witness build looks up: past every cell, every instruction, and every

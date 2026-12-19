@@ -90,14 +90,8 @@ fn workload(harness: *Harness, inputs: *const Inputs, case: Workload) !void {
     assert(inputs.log_inv_rate >= 1);
     const options = harness.options(inputs);
     const node = harness.node;
-    const mark = harness.arena.mark();
-    defer harness.arena.release(mark);
-    aggregation.build_witness(node, &options) catch |err| {
-        std.debug.print("{s}: {t} {s}\n", .{ case.name, err, node.reason });
-        return err;
-    };
-    try expect_witness(harness, case);
-    // The witness does not depend on the worker count.
+    // The witness does not depend on the worker count: verify single-worker first and release its
+    // arena allocation before building the witness that `prove_witness` reads.
     var single: Pool = undefined;
     try single.init(.{ .worker_count = 1 });
     defer single.deinit();
@@ -107,6 +101,14 @@ fn workload(harness: *Harness, inputs: *const Inputs, case: Workload) !void {
     try aggregation.build_witness(node, &options_single);
     try expect_witness(harness, case);
     harness.arena.release(single_mark);
+
+    const mark = harness.arena.mark();
+    defer harness.arena.release(mark);
+    aggregation.build_witness(node, &options) catch |err| {
+        std.debug.print("{s}: {t} {s}\n", .{ case.name, err, node.reason });
+        return err;
+    };
+    try expect_witness(harness, case);
     if (proving) {
         aggregation.prove_witness(node, &options) catch |err| {
             std.debug.print("{s}: {t} {any}\n", .{ case.name, err, node.proved.failure });
