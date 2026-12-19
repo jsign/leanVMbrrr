@@ -49,48 +49,52 @@ pub fn hash_words(words: []const u64) Digest {
     return keccak.keccak256(bytes);
 }
 
-/// Hashes rows into leaf digests, a leaf being `zeros(leaf_words - row_words) ++ row`, four at a
-/// time.
+/// Hashes rows into leaf digests, a leaf being `zeros(leaf_words - row_words) ++ row`, where only
+/// the last `data_words` of each row may be nonzero, four at a time.
 ///
-/// The leaves' whole blocks of leading zeros are one sponge state, absorbed once for every leaf.
-/// Past it, a row that is its leaf's whole image is hashed where it lies; otherwise the rows are
-/// laid at the end of their images' slots in a tile, whose leading bytes stay zero.
+/// The leaves' whole blocks of leading zeros (up to `leaf_words - data_words` words) are one
+/// sponge state, absorbed once for every leaf. Past it, remaining leading zeros or skipped row
+/// padding are handled directly in `hash_many_padded` with no staging copy.
 /// Upstream: `LeafHasher`.
 pub const LeafHasher = struct {
     state: hash.State,
     row_bytes: u32,
-    /// The bytes each leaf hashes past the shared prefix: its row, behind the zeros left over.
-    /// Upstream: `image`.
-    image_bytes: u32,
+    /// Leading zero bytes of each row already covered by the shared prefix blocks.
+    row_skip_bytes: u32,
+    /// Remaining leading zero bytes prepended to each row past the shared prefix blocks.
+    zero_prefix_bytes: u32,
 
-    pub const Shape = struct { row_words: u32, leaf_words: u32 };
+    pub const Shape = struct { row_words: u32, data_words: u32, leaf_words: u32 };
 
     pub fn init(target: *LeafHasher, shape: Shape) void {
-        // A leaf holds its row.
-        assert(shape.row_words > 0);
+        assert(shape.data_words > 0);
+        assert(shape.data_words <= shape.row_words);
         assert(shape.row_words <= shape.leaf_words);
         assert(shape.leaf_words <= constants.leaf_words_max);
         const row_bytes = 8 * shape.row_words;
+        const data_bytes = 8 * shape.data_words;
         const leaf_bytes = 8 * shape.leaf_words;
-        const zero_blocks: u32 = @intCast((leaf_bytes - row_bytes) / hash.rate_bytes);
+        const zero_blocks: u32 = @intCast((leaf_bytes - data_bytes) / hash.rate_bytes);
         hash.zero_prefix_state(&target.state, zero_blocks);
+        const image_bytes = leaf_bytes - zero_blocks * hash.rate_bytes;
+        assert(image_bytes >= data_bytes);
         target.row_bytes = row_bytes;
-        target.image_bytes = leaf_bytes - zero_blocks * hash.rate_bytes;
-        assert(target.image_bytes >= row_bytes);
+        target.row_skip_bytes = row_bytes -| image_bytes;
+        target.zero_prefix_bytes = image_bytes -| row_bytes;
+        assert(target.row_skip_bytes <= row_bytes - data_bytes);
+        assert(target.zero_prefix_bytes < hash.rate_bytes);
     }
 
     /// The leaf digests of `rows`, one per row, into `out`.
     pub fn hash_rows(hasher: *const LeafHasher, rows: []const u64, out: []Digest) void {
         const bytes = std.mem.sliceAsBytes(rows);
         assert(bytes.len == out.len * hasher.row_bytes);
-        assert(hasher.image_bytes >= hasher.row_bytes);
-        const zeros = hasher.image_bytes - hasher.row_bytes;
-        assert(zeros < hash.rate_bytes);
-        assert(zeros % 8 == 0);
+        assert(hasher.row_skip_bytes == 0 or hasher.zero_prefix_bytes == 0);
         kernels_hash.hash_many_padded(.{
             .data = bytes,
             .row_bytes = hasher.row_bytes,
-            .zero_prefix_bytes = zeros,
+            .row_skip_bytes = hasher.row_skip_bytes,
+            .zero_prefix_bytes = hasher.zero_prefix_bytes,
             .state = &hasher.state,
             .target = out,
         });
@@ -193,7 +197,7 @@ pub const Builder = struct {
 
     const block_log_unset = std.math.maxInt(u32);
 
-    pub const Shape = struct { height: u32, row_words: u32, leaf_words: u32 };
+    pub const Shape = struct { height: u32, row_words: u32, data_words: u32, leaf_words: u32 };
 
     pub fn init(target: *Builder, nodes: []Digest, shape: Shape) void {
         assert(nodes.len == CutTree.nodes_count(shape.height));
@@ -208,7 +212,11 @@ pub const Builder = struct {
             .block_log = .init(block_log_unset),
             .leaves_done = .init(0),
         };
-        target.hasher.init(.{ .row_words = shape.row_words, .leaf_words = shape.leaf_words });
+        target.hasher.init(.{
+            .row_words = shape.row_words,
+            .data_words = shape.data_words,
+            .leaf_words = shape.leaf_words,
+        });
         assert(target.tree.cut <= target.tree.height);
     }
 
@@ -337,7 +345,11 @@ pub const CutOpening = struct {
         assert(opening.local.len == local_count(n, cut));
         if (cut == 0 or n == 0) return;
         var hasher: LeafHasher = undefined;
-        hasher.init(.{ .row_words = opening.row_words, .leaf_words = opening.leaf_words });
+        hasher.init(.{
+            .row_words = opening.row_words,
+            .data_words = opening.image_words,
+            .leaf_words = opening.leaf_words,
+        });
         hasher.hash_rows(opening.rows, opening.local[0..n]);
         // The levels below the cut: the tree keeps the cut's own.
         for (0..cut - 1) |j| {
@@ -607,21 +619,30 @@ test "pcs: the cut tree matches the tree hashed one node at a time" {
     const gpa = std.testing.allocator;
     const openings = try gpa.create(Openings);
     defer gpa.destroy(openings);
-    const shapes = [_][4]u32{
-        .{ 0, 4, 4, 0 },    .{ 3, 64, 64, 1 }, .{ 11, 37, 64, 5 }, .{ 8, 30, 64, 8 },
-        .{ 6, 1, 64, 0 },   .{ 5, 5, 8, 2 },   .{ 4, 3, 5, 4 },    .{ 12, 6, 6, 4 },
-        .{ 13, 48, 64, 9 }, .{ 12, 8, 8, 12 },
+    const shapes = [_][5]u32{
+        .{ 0, 4, 4, 4, 0 },     .{ 3, 64, 64, 64, 1 }, .{ 11, 37, 37, 64, 5 },
+        .{ 8, 30, 30, 64, 8 },  .{ 6, 1, 1, 64, 0 },   .{ 5, 5, 5, 8, 2 },
+        .{ 4, 3, 3, 5, 4 },     .{ 12, 6, 6, 6, 4 },   .{ 13, 48, 48, 64, 9 },
+        .{ 13, 48, 46, 64, 9 }, .{ 12, 8, 8, 8, 12 },
     };
     for (shapes) |values| {
         const shape: Builder.Shape = .{
             .height = values[0],
             .row_words = values[1],
-            .leaf_words = values[2],
+            .data_words = values[2],
+            .leaf_words = values[3],
         };
         const leaves = @as(u64, 1) << @intCast(shape.height);
         const rows = try gpa.alloc(u64, shape.row_words * leaves);
         defer gpa.free(rows);
-        for (rows, 0..) |*word, i| word.* = i *% 0x9E37_79B9_7F4A_7C15 | 1;
+        const pad = shape.row_words - shape.data_words;
+        for (0..leaves) |q| {
+            const row = rows[q * shape.row_words ..][0..shape.row_words];
+            @memset(row[0..pad], 0);
+            for (row[pad..], 0..) |*word, j| {
+                word.* = (q * shape.row_words + pad + j) *% 0x9E37_79B9_7F4A_7C15 | 1;
+            }
+        }
         const full = try test_full_tree(gpa, rows, shape);
         defer gpa.free(full);
         const nodes = try gpa.alloc(Digest, CutTree.nodes_count(shape.height));
@@ -629,7 +650,7 @@ test "pcs: the cut tree matches the tree hashed one node at a time" {
         var builder: Builder = undefined;
         builder.init(nodes, shape);
         // Blocks arrive out of order, as the encode's tasks finish.
-        const log_block = @max(@min(values[3], shape.height), builder.tree.cut);
+        const log_block = @max(@min(values[4], shape.height), builder.tree.cut);
         const block_rows = @as(u64, 1) << @intCast(log_block);
         var b = leaves / block_rows;
         while (b > 0) {
@@ -670,7 +691,7 @@ fn test_cut_paths(
         .groups = groups,
         .rows = group_rows,
         .row_words = shape.row_words,
-        .image_words = shape.row_words,
+        .image_words = shape.data_words,
         .leaf_words = shape.leaf_words,
         .local = local,
     };
@@ -691,7 +712,7 @@ fn test_cut_paths(
         .root = &root,
         .height = shape.height,
         .queries = &positions,
-        .row_words = shape.row_words,
+        .row_words = shape.data_words,
         .leaf_words = shape.leaf_words,
     });
     _ = try transcript.finish();

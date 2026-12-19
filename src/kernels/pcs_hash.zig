@@ -39,10 +39,12 @@ comptime {
 }
 
 /// Arguments to `hash_many_padded`: each input is `zero_prefix_bytes` zero bytes followed by
-/// `row_bytes` from `data`, continued from `state` (which has absorbed whole blocks).
+/// `row_bytes - row_skip_bytes` bytes starting at `row_skip_bytes` within each `row_bytes`-byte
+/// row of `data`, continued from `state` (which has absorbed whole blocks).
 pub const Padded = struct {
     data: []const u8,
     row_bytes: u64,
+    row_skip_bytes: u32 = 0,
     zero_prefix_bytes: u32,
     state: *const State,
     target: []Digest,
@@ -78,10 +80,15 @@ pub fn hash_many(data: []const u8, length: u64, target: []Digest) void {
 }
 
 /// Keccak-256 of `target.len` inputs, each `zero_prefix_bytes` zeros (a multiple of 8, below
-/// `rate_bytes`) followed by `row_bytes` from `data`, continued from `state`.
+/// `rate_bytes`) followed by `row_bytes - row_skip_bytes` bytes from each `row_bytes`-byte row of
+/// `data`, continued from `state`.
 pub fn hash_many_padded(args: Padded) void {
-    const length: usize = @intCast(args.row_bytes);
-    assert(args.data.len == args.target.len * length);
+    const stride: usize = @intCast(args.row_bytes);
+    const skip: usize = args.row_skip_bytes;
+    assert(args.data.len == args.target.len * stride);
+    assert(skip <= stride);
+    assert(skip == 0 or args.zero_prefix_bytes == 0);
+    assert(skip % 8 == 0);
     assert(args.zero_prefix_bytes < rate_bytes);
     assert(args.zero_prefix_bytes % 8 == 0);
     if (instructions.tier == .portable) {
@@ -89,19 +96,21 @@ pub fn hash_many_padded(args: Padded) void {
     }
     const groups = args.target.len / way;
     for (0..groups) |group| {
-        const inputs = args.data[group * way * length ..][0 .. way * length];
-        hash_group_padded(
-            inputs.ptr,
-            args.row_bytes,
-            args.zero_prefix_bytes / 8,
-            args.state,
-            args.target[group * way ..][0..way],
-        );
+        const inputs = args.data[group * way * stride ..][0 .. way * stride];
+        hash_group_padded(.{
+            .inputs = inputs.ptr + skip,
+            .stride_bytes = args.row_bytes,
+            .length_bytes = args.row_bytes - skip,
+            .zero_lanes = args.zero_prefix_bytes / 8,
+            .state = args.state,
+            .out = args.target[group * way ..][0..way],
+        });
     }
     const done = groups * way;
     hash_many_padded_scalar(.{
-        .data = args.data[done * length ..],
+        .data = args.data[done * stride ..],
         .row_bytes = args.row_bytes,
+        .row_skip_bytes = args.row_skip_bytes,
         .zero_prefix_bytes = args.zero_prefix_bytes,
         .state = args.state,
         .target = args.target[done..],
@@ -126,14 +135,18 @@ pub fn hash_many_from_state_scalar(
 
 /// Scalar twin of `hash_many_padded`: one input at a time.
 pub fn hash_many_padded_scalar(args: Padded) void {
-    const length: usize = @intCast(args.row_bytes);
-    assert(args.data.len == args.target.len * length);
+    const stride: usize = @intCast(args.row_bytes);
+    const skip: usize = args.row_skip_bytes;
+    assert(args.data.len == args.target.len * stride);
+    assert(skip <= stride);
+    assert(skip == 0 or args.zero_prefix_bytes == 0);
     assert(args.zero_prefix_bytes < rate_bytes);
     assert(args.zero_prefix_bytes % 8 == 0);
+    const length = stride - skip;
     for (args.target, 0..) |*digest, index| {
         var st = args.state.*;
         const bytes = std.mem.asBytes(&st)[0..rate_bytes];
-        const input = args.data[index * length ..][0..length];
+        const input = args.data[index * stride + skip ..][0..length];
         var pos: usize = args.zero_prefix_bytes;
         var offset: usize = 0;
         while (pos + (length - offset) >= rate_bytes) {
@@ -187,28 +200,33 @@ fn hash_many_pairs_avx2(data: []const u8, target: []Digest) void {
     }
 }
 
-/// Four inputs of `zero_lanes * 8` leading zero bytes followed by `length_bytes` bytes from
-/// `inputs`, kept in lane-major `[25]Lanes4` across every block. Upstream: `hash_group`.
-fn hash_group_padded(
+const GroupPadded = struct {
     inputs: [*]const u8,
+    stride_bytes: u64,
     length_bytes: u64,
     zero_lanes: u32,
     state: *const State,
     out: *[way]Digest,
-) void {
+};
+
+/// Four inputs of `zero_lanes * 8` leading zero bytes followed by `length_bytes` bytes spaced
+/// `stride_bytes` apart in `inputs`, kept in lane-major `[25]Lanes4` across every block.
+/// Upstream: `hash_group`.
+fn hash_group_padded(group: GroupPadded) void {
     @setRuntimeSafety(false);
-    const length: usize = @intCast(length_bytes);
+    const stride: usize = @intCast(group.stride_bytes);
+    const length: usize = @intCast(group.length_bytes);
     var st: [reference.state_lanes]Lanes4 = undefined;
-    inline for (0..reference.state_lanes) |i| st[i] = @splat(state[i]);
-    var lane: usize = zero_lanes;
+    inline for (0..reference.state_lanes) |i| st[i] = @splat(group.state[i]);
+    var lane: usize = group.zero_lanes;
     var offset: usize = 0;
     while (lane * 8 + (length - offset) >= rate_bytes) {
         const take = rate_lanes - lane;
         absorb_lanes(&st, .{
             .first_lane = @intCast(lane),
             .count = @intCast(take),
-            .inputs = inputs,
-            .stride = length_bytes,
+            .inputs = group.inputs,
+            .stride = group.stride_bytes,
             .offset = @intCast(offset),
         });
         keccak.permute_lanes4(&st);
@@ -221,8 +239,8 @@ fn hash_group_padded(
     absorb_lanes(&st, .{
         .first_lane = @intCast(lane),
         .count = @intCast(words),
-        .inputs = inputs,
-        .stride = length_bytes,
+        .inputs = group.inputs,
+        .stride = group.stride_bytes,
         .offset = @intCast(offset),
     });
     const pad_lane = lane + words;
@@ -231,7 +249,7 @@ fn hash_group_padded(
         const at = offset + 8 * words;
         inline for (0..way) |l| {
             var bytes: [8]u8 = @splat(0);
-            for (0..part) |b| bytes[b] = inputs[l * length + at + b];
+            for (0..part) |b| bytes[b] = group.inputs[l * stride + at + b];
             partial[l] = std.mem.readInt(u64, &bytes, .little);
         }
         st[pad_lane] ^= partial;
@@ -239,7 +257,7 @@ fn hash_group_padded(
     st[pad_lane] ^= @splat(@as(u64, reference.pad_first) << @intCast(8 * part));
     st[rate_lanes - 1] ^= @splat(end_bit);
     keccak.permute_lanes4_first_row(&st);
-    store_digests(&st, out);
+    store_digests(&st, group.out);
 }
 
 const Absorb = struct {
@@ -342,6 +360,53 @@ test "kernels: four-way Keccak-256 matches one input at a time" {
                     .data = input,
                     .row_bytes = length,
                     .zero_prefix_bytes = zeros,
+                    .state = &state,
+                    .target = got_scalar[0..count],
+                };
+                hash_many_padded_scalar(args);
+                var fast_args = args;
+                fast_args.target = got[0..count];
+                hash_many_padded(fast_args);
+                for (want[0..count], got_scalar[0..count], got[0..count]) |*w, *s, *g| {
+                    try std.testing.expectEqualSlices(u8, &w.bytes, &s.bytes);
+                    try std.testing.expectEqualSlices(u8, &w.bytes, &g.bytes);
+                }
+            }
+        }
+    }
+}
+
+test "kernels: padded hash with row_skip_bytes matches stripped rows" {
+    var random = generator.SplitMix64.init(0x736b6970);
+    var data_words: [2048]u64 = undefined;
+    random.fill(&data_words);
+    const data = std.mem.sliceAsBytes(&data_words);
+    var state: State = @splat(0);
+    reference.keccak_f(&state);
+    var packed_buf: [16 * 512]u8 = undefined;
+    for ([_]u32{ 8, 16, 48 }) |skip| {
+        for ([_]usize{ 64, 144, 384 }) |row_bytes| {
+            const kept = row_bytes - skip;
+            for ([_]usize{ 1, 4, 5, 12 }) |count| {
+                const input = data[0 .. count * row_bytes];
+                for (0..count) |i| {
+                    const src = input[i * row_bytes + skip ..][0..kept];
+                    @memcpy(packed_buf[i * kept ..][0..kept], src);
+                }
+                var want: [16]Digest = undefined;
+                var got_scalar: [16]Digest = undefined;
+                var got: [16]Digest = undefined;
+                hash_many_from_state_scalar(
+                    packed_buf[0 .. count * kept],
+                    kept,
+                    &state,
+                    want[0..count],
+                );
+                const args: Padded = .{
+                    .data = input,
+                    .row_bytes = row_bytes,
+                    .row_skip_bytes = skip,
+                    .zero_prefix_bytes = 0,
                     .state = &state,
                     .target = got_scalar[0..count],
                 };

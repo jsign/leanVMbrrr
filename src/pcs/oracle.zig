@@ -284,6 +284,7 @@ pub fn commit(
     builder.init(memory.nodes, .{
         .height = shape.log_domain(),
         .row_words = shape.row_words(),
+        .data_words = shape.lanes_count,
         .leaf_words = 1 << folding_factor_initial,
     });
     const words: []const u64 = @ptrCast(message);
@@ -458,6 +459,7 @@ pub fn commit_ext(
     builder.init(memory.nodes, .{
         .height = shape.log_domain(),
         .row_words = shape.row_words(),
+        .data_words = shape.row_words(),
         .leaf_words = shape.row_words(),
     });
     const codeword = encode_file.encode_rows(&encoder, &encode, memory.codeword, &builder);
