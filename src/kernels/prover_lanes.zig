@@ -126,36 +126,34 @@ pub inline fn reduce_sum(total: [3]V4) reference.E {
 }
 
 /// The 8 by 64 bit matrix of `rows`, transposed: bit `k` of byte `n` of the result is bit `n`
-/// of `rows[k]`. The portable backend's masked swaps, on both registers at once: the bytes are
-/// first gathered by row, then each word's 8 by 8 block transposed in place.
+/// of `rows[k]`. Two byte unpack stages, a qword permute and a byte shuffle gather each byte
+/// column into a word, then three masked-swap rounds transpose each 8 by 8 bit block in place.
 ///
-/// Upstream: `bits::bit_transpose_64bytes`.
+/// Upstream: `bits::bit_transpose_64bytes_avx2`.
 pub fn transpose_bits(rows: *const Words) Words {
-    var a = load_words(rows, 0);
-    var b = load_words(rows, 1);
-    // Words `i` and `i + 4`, swapping their high and low 32-bit halves.
-    const mask4: V4 = @splat(0x0000_0000_ffff_ffff);
-    const swap4 = ((a >> @splat(32)) ^ b) & mask4;
-    b ^= swap4;
-    a ^= swap4 << @splat(32);
-    // Words `i` and `i + 2` within each register.
-    const mask2: V4 = @splat(0x0000_ffff_0000_ffff);
-    inline for (.{ &a, &b }) |register| {
-        const partner = @shuffle(u64, register.*, undefined, [4]i32{ 2, 3, 0, 1 });
-        const swap = ((register.* >> @splat(16)) ^ partner) & mask2;
-        const moved = @shuffle(u64, swap, undefined, [4]i32{ 2, 3, 0, 1 });
-        const keep: @Vector(4, bool) = .{ true, true, false, false };
-        register.* ^= @select(u64, keep, swap << @splat(16), moved);
-    }
-    // Words `i` and `i + 1`.
-    const mask1: V4 = @splat(0x00ff_00ff_00ff_00ff);
-    inline for (.{ &a, &b }) |register| {
-        const partner = @shuffle(u64, register.*, undefined, [4]i32{ 1, 0, 3, 2 });
-        const swap = ((register.* >> @splat(8)) ^ partner) & mask1;
-        const moved = @shuffle(u64, swap, undefined, [4]i32{ 1, 0, 3, 2 });
-        const keep: @Vector(4, bool) = .{ true, false, true, false };
-        register.* ^= @select(u64, keep, swap << @splat(8), moved);
-    }
+    @setRuntimeSafety(false);
+    const v0: Bytes32 = @bitCast(load_words(rows, 0));
+    const v1: Bytes32 = @bitCast(load_words(rows, 1));
+    const unpack_lo = comptime [32]i32{
+        0,  -1,  1,  -2,  2,  -3,  3,  -4,  4,  -5,  5,  -6,  6,  -7,  7,  -8,
+        16, -17, 17, -18, 18, -19, 19, -20, 20, -21, 21, -22, 22, -23, 23, -24,
+    };
+    const unpack_hi = comptime [32]i32{
+        8,  -9,  9,  -10, 10, -11, 11, -12, 12, -13, 13, -14, 14, -15, 15, -16,
+        24, -25, 25, -26, 26, -27, 27, -28, 28, -29, 29, -30, 30, -31, 31, -32,
+    };
+    const order_mask = comptime [32]i32{
+        0,  1,  8,  9,  2,  3,  10, 11, 4,  5,  12, 13, 6,  7,  14, 15,
+        16, 17, 24, 25, 18, 19, 26, 27, 20, 21, 28, 29, 22, 23, 30, 31,
+    };
+    const t0 = @shuffle(u8, v0, v1, unpack_lo);
+    const t1 = @shuffle(u8, v0, v1, unpack_hi);
+    const p0: V4 = @bitCast(@shuffle(u8, t0, t1, unpack_lo));
+    const p1: V4 = @bitCast(@shuffle(u8, t0, t1, unpack_hi));
+    const q0: Bytes32 = @bitCast(@shuffle(u64, p0, undefined, [4]i32{ 0, 2, 1, 3 }));
+    const q1: Bytes32 = @bitCast(@shuffle(u64, p1, undefined, [4]i32{ 0, 2, 1, 3 }));
+    var a: V4 = @bitCast(@shuffle(u8, q0, undefined, order_mask));
+    var b: V4 = @bitCast(@shuffle(u8, q1, undefined, order_mask));
     // Bit `k` of byte `b` swaps with bit `b` of byte `k`.
     const shifts = [3]u64{ 7, 14, 28 };
     const masks = [3]u64{ 0x00aa_00aa_00aa_00aa, 0x0000_cccc_0000_cccc, 0x0000_0000_f0f0_f0f0 };

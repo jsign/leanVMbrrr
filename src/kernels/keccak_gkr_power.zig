@@ -218,35 +218,6 @@ inline fn unpack_low(a: V2, b: V2) V2 {
     return .{ a[0], b[0] };
 }
 
-/// The products of two entries' 3-word elements, as partial sums by word offset: Karatsuba's six
-/// products where schoolbook takes nine.
-inline fn partial(a: [3]V2, b: [3]V2) [2][5]V2 {
-    const a01 = a[0] ^ a[1];
-    const b01 = b[0] ^ b[1];
-    const a02 = a[0] ^ a[2];
-    const b02 = b[0] ^ b[2];
-    const a12 = a[1] ^ a[2];
-    const b12 = b[1] ^ b[2];
-    var out: [2][5]V2 = undefined;
-    inline for (0..2) |h| {
-        const selector = if (h == 0) 0x00 else 0x11;
-        const p0 = clmul(a[0], b[0], selector);
-        const p1 = clmul(a[1], b[1], selector);
-        const p2 = clmul(a[2], b[2], selector);
-        const m01 = clmul(a01, b01, selector);
-        const m02 = clmul(a02, b02, selector);
-        const m12 = clmul(a12, b12, selector);
-        out[h] = .{
-            p0,
-            m01 ^ p0 ^ p1,
-            m02 ^ p0 ^ p1 ^ p2,
-            m12 ^ p1 ^ p2,
-            p2,
-        };
-    }
-    return out;
-}
-
 /// Word `w` of a product from its partial sums by offset, in the low word of the register.
 inline fn word(sums: [3]V2, comptime w: u32) V2 {
     const low = if (w < 3) sums[w] else V2{ 0, 0 };
@@ -255,30 +226,51 @@ inline fn word(sums: [3]V2, comptime w: u32) V2 {
 }
 
 /// `reduce4` of a polynomial given by its words in the low word of each register.
-inline fn reduce4_lanes(field: *const Field, p: [4]V2) [3]V2 {
-    const barrett: V2 = @splat(field.barrett[2]);
-    const q = p[3] ^ high(clmul(p[3], barrett, 0x00));
-    const r0 = clmul(q, @splat(field.modulus[0]), 0x00);
-    const r1 = clmul(q, @splat(field.modulus[1]), 0x00);
-    const r2 = clmul(q, @splat(field.modulus[2]), 0x00);
+inline fn reduce4_lanes(bm0: V2, m12: V2, p: [4]V2) [3]V2 {
+    const q = p[3] ^ high(clmul(p[3], bm0, 0x00));
+    const r0 = clmul(q, bm0, 0x10);
+    const r1 = clmul(q, m12, 0x00);
+    const r2 = clmul(q, m12, 0x10);
     return .{ p[0] ^ r0, p[1] ^ r1 ^ high(r0), p[2] ^ r2 ^ high(r1) };
 }
 
-/// `sums += a * c` for two entries of `a` and the constants `split` of each, a lane each.
-inline fn add_split_lanes(sums: *[2][3]V2, a: [3]V2, constants: *const [3][3]V2) void {
+/// `sums += a * c` for two entries of `a` and split constants read from `a_row` at `offset`.
+inline fn add_split_at(
+    sums: *[2][3]V2,
+    x: [3]V2,
+    a_row: []const u64,
+    width: u32,
+    offset: u32,
+) void {
     inline for (0..3) |k| {
+        const c = load3(a_row[3 * k * width ..], width, offset);
         inline for (0..3) |m| {
-            sums[0][m] ^= clmul(a[k], constants[k][m], 0x00);
-            sums[1][m] ^= clmul(a[k], constants[k][m], 0x11);
+            sums[0][m] ^= clmul(x[k], c[m], 0x00);
+            sums[1][m] ^= clmul(x[k], c[m], 0x11);
         }
     }
 }
 
+/// `sums += x * c` for two entries of `x` and a scalar element's split constants packed two to a
+/// register (`c01 = {c[k][0], c[k][1]}`, `c2 = {c[k][2], 0}`).
+inline fn add_split_scalar(sums: *[2][3]V2, x: [3]V2, c: *const [3]Element) void {
+    inline for (0..3) |k| {
+        const c01: V2 = .{ c[k][0], c[k][1] };
+        const c2: V2 = .{ c[k][2], 0 };
+        sums[0][0] ^= clmul(x[k], c01, 0x00);
+        sums[1][0] ^= clmul(x[k], c01, 0x01);
+        sums[0][1] ^= clmul(x[k], c01, 0x10);
+        sums[1][1] ^= clmul(x[k], c01, 0x11);
+        sums[0][2] ^= clmul(x[k], c2, 0x00);
+        sums[1][2] ^= clmul(x[k], c2, 0x01);
+    }
+}
+
 /// The even and the odd entries' reductions, interleaved back.
-inline fn reduce_pair(field: *const Field, sums: *const [2][3]V2) [3]V2 {
+inline fn reduce_pair(bm0: V2, m12: V2, sums: *const [2][3]V2) [3]V2 {
     var halves: [2][3]V2 = undefined;
     inline for (0..2) |h| {
-        halves[h] = reduce4_lanes(field, .{
+        halves[h] = reduce4_lanes(bm0, m12, .{
             word(sums[h], 0), word(sums[h], 1), word(sums[h], 2), word(sums[h], 3),
         });
     }
@@ -289,37 +281,130 @@ inline fn reduce_pair(field: *const Field, sums: *const [2][3]V2) [3]V2 {
     };
 }
 
-fn quad_sums_avx2(field: *const Field, quad: *const Quad) [8][6]u64 {
+/// Pairs per L1 tile in `quad_sums_avx2`: 32 pairs = 64 entries = one full Keccak lane run.
+const tile_pairs = 32;
+
+/// Accumulate the six raw Karatsuba partial products of two entries `(a, b)` into `acc`.
+/// Recombination into the five word-offset sums is linear and deferred until after all tiles.
+inline fn accum_karatsuba(acc: *[6]V2, a: [3]V2, b: [3]V2) void {
+    const a01 = a[0] ^ a[1];
+    const b01 = b[0] ^ b[1];
+    const a02 = a[0] ^ a[2];
+    const b02 = b[0] ^ b[2];
+    const a12 = a[1] ^ a[2];
+    const b12 = b[1] ^ b[2];
+    acc[0] ^= clmul(a[0], b[0], 0x00) ^ clmul(a[0], b[0], 0x11);
+    acc[1] ^= clmul(a[1], b[1], 0x00) ^ clmul(a[1], b[1], 0x11);
+    acc[2] ^= clmul(a[2], b[2], 0x00) ^ clmul(a[2], b[2], 0x11);
+    acc[3] ^= clmul(a01, b01, 0x00) ^ clmul(a01, b01, 0x11);
+    acc[4] ^= clmul(a02, b02, 0x00) ^ clmul(a02, b02, 0x11);
+    acc[5] ^= clmul(a12, b12, 0x00) ^ clmul(a12, b12, 0x11);
+}
+
+const TileRange = struct { r: u32, s1: u32, s2: u32, pairs: u32 };
+
+/// Stage 1 of a tile: compute `b_tile[i][p] = a * row[i]` and copy `y_tile[i][p]` and `c_tile[p]`
+/// into L1-resident tiles. Keeping `i` outer holds all reduction constants and sums in registers.
+noinline fn fill_quad_tile(
+    field: *const Field,
+    quad: *const Quad,
+    range: TileRange,
+    b_tile: *[4][tile_pairs][3]V2,
+    y_tile: *[4][tile_pairs][3]V2,
+    c_tile: *[tile_pairs][3]V2,
+) void {
     @setRuntimeSafety(false);
     const width = quad.width;
-    var acc: [8][5]V2 = @splat(@splat(@splat(0)));
+    const bm0: V2 = .{ field.barrett[2], field.modulus[0] };
+    const m12: V2 = .{ field.modulus[1], field.modulus[2] };
+    inline for (0..4) |i| {
+        var p: u32 = 0;
+        while (p < range.pairs) : (p += 1) {
+            const o = step * p;
+            var sums: [2][3]V2 = @splat(@splat(@splat(0)));
+            add_split_at(
+                &sums,
+                load3(quad.rows[i], width, range.s1 + o),
+                quad.a,
+                width,
+                range.r + o,
+            );
+            b_tile[i][p] = reduce_pair(bm0, m12, &sums);
+            y_tile[i][p] = load3(quad.rows[i], width, range.s2 + o);
+        }
+    }
+    var p: u32 = 0;
+    while (p < range.pairs) : (p += 1) {
+        c_tile[p] = load3(quad.c, width, range.r + step * p);
+    }
+}
+
+/// Stage 2 of a tile: accumulate one quad term across `pairs`, keeping only its six Karatsuba
+/// accumulators live in XMM registers so the loop runs without register spills.
+noinline fn accum_quad_tile(
+    b: *const [4][tile_pairs][3]V2,
+    y: *const [4][tile_pairs][3]V2,
+    c: *const [tile_pairs][3]V2,
+    pairs: u32,
+    acc: *[8][6]V2,
+) void {
+    @setRuntimeSafety(false);
+    const T = [3]V2;
+    inline for (0..8) |term| {
+        var sum = acc[term];
+        var p: u32 = 0;
+        while (p < pairs) : (p += 1) {
+            const tb: T, const ty: T = switch (term) {
+                0 => .{ xor(T, b[0][p], c[p]), y[0][p] },
+                1 => .{ xor(T, b[0][p], b[1][p]), xor(T, y[0][p], y[1][p]) },
+                2 => .{ xor(T, b[2][p], c[p]), y[2][p] },
+                3 => .{ xor(T, b[2][p], b[3][p]), xor(T, y[2][p], y[3][p]) },
+                4 => .{ xor(T, b[1][p], c[p]), y[1][p] },
+                5 => .{ xor(T, b[0][p], b[2][p]), xor(T, y[0][p], y[2][p]) },
+                6 => .{ xor(T, b[1][p], b[3][p]), xor(T, y[1][p], y[3][p]) },
+                7 => .{
+                    xor(T, xor(T, b[0][p], b[2][p]), xor(T, b[1][p], b[3][p])),
+                    xor(T, xor(T, y[0][p], y[2][p]), xor(T, y[1][p], y[3][p])),
+                },
+                else => unreachable,
+            };
+            accum_karatsuba(&sum, tb, ty);
+        }
+        acc[term] = sum;
+    }
+}
+
+fn quad_sums_avx2(field: *const Field, quad: *const Quad) [8][6]u64 {
+    @setRuntimeSafety(false);
+    var acc: [8][6]V2 = @splat(@splat(@splat(0)));
+    var b_tile: [4][tile_pairs][3]V2 = undefined;
+    var y_tile: [4][tile_pairs][3]V2 = undefined;
+    var c_tile: [tile_pairs][3]V2 = undefined;
+    const tile_step: u32 = step * tile_pairs;
     for (quad.sources, 0..) |source, index| {
         const r: u32 = @intCast(index * quad.run);
         var o: u32 = 0;
-        while (o < quad.run) : (o += step) {
-            const constants = [3][3]V2{
-                load3(quad.a, width, r + o),
-                load3(quad.a[3 * width ..], width, r + o),
-                load3(quad.a[6 * width ..], width, r + o),
-            };
-            const c = load3(quad.c, width, r + o);
-            var b: [4][3]V2 = undefined;
-            var y: [4][3]V2 = undefined;
-            inline for (0..4) |i| {
-                var sums: [2][3]V2 = @splat(@splat(@splat(0)));
-                add_split_lanes(&sums, load3(quad.rows[i], width, source[0] + o), &constants);
-                b[i] = reduce_pair(field, &sums);
-                y[i] = load3(quad.rows[i], width, source[1] + o);
-            }
-            const terms = quad_terms([3]V2, b, y, c);
-            inline for (&acc, terms) |*sum, term| {
-                const p = partial(term[0], term[1]);
-                inline for (0..5) |s| sum[s] ^= p[0][s] ^ p[1][s];
-            }
+        while (o < quad.run) : (o += tile_step) {
+            const rem: u32 = quad.run - o;
+            const pairs: u32 = if (rem >= tile_step) tile_pairs else rem / step;
+            fill_quad_tile(field, quad, .{
+                .r = r + o,
+                .s1 = source[0] + o,
+                .s2 = source[1] + o,
+                .pairs = pairs,
+            }, &b_tile, &y_tile, &c_tile);
+            accum_quad_tile(&b_tile, &y_tile, &c_tile, pairs, &acc);
         }
     }
     var out: [8][6]u64 = @splat(@splat(0));
-    for (&out, acc) |*sum, partials| {
+    for (&out, acc) |*sum, k| {
+        const partials = [5]V2{
+            k[0],
+            k[3] ^ k[0] ^ k[1],
+            k[4] ^ k[0] ^ k[1] ^ k[2],
+            k[5] ^ k[1] ^ k[2],
+            k[2],
+        };
         inline for (0..5) |s| {
             sum[s] ^= partials[s][0];
             sum[s + 1] ^= partials[s][1];
@@ -342,22 +427,38 @@ pub fn fold_row(
     if (tier == .portable or width % step != 0) {
         return fold_row_portable(field, dst, lo, others, width);
     }
-    @setRuntimeSafety(false);
-    var constants: [3][3][3]V2 = undefined;
-    for (others, 0..) |other, i| {
-        inline for (0..3) |k| {
-            inline for (0..3) |m| constants[i][k][m] = @splat(other.constants[k][m]);
-        }
+    switch (others.len) {
+        1 => fold_row_n(1, field, dst, lo, others[0..1], width),
+        2 => fold_row_n(2, field, dst, lo, others[0..2], width),
+        3 => fold_row_n(3, field, dst, lo, others[0..3], width),
+        else => fold_row_portable(field, dst, lo, others, width),
     }
+}
+
+fn fold_row_n(
+    comptime count: u32,
+    field: *const Field,
+    dst: []u64,
+    lo: []const u64,
+    others: *const [count]Other,
+    width: u32,
+) void {
+    @setRuntimeSafety(false);
+    const bm0: V2 = .{ field.barrett[2], field.modulus[0] };
+    const m12: V2 = .{ field.modulus[1], field.modulus[2] };
     var j: u32 = 0;
     while (j < width) : (j += step) {
         const l = load3(lo, width, j);
         var sums: [2][3]V2 = @splat(@splat(@splat(0)));
-        for (others, 0..) |other, i| {
-            const row = load3(other.row, width, j);
-            add_split_lanes(&sums, .{ l[0] ^ row[0], l[1] ^ row[1], l[2] ^ row[2] }, &constants[i]);
+        inline for (0..count) |i| {
+            const row = load3(others[i].row, width, j);
+            add_split_scalar(
+                &sums,
+                .{ l[0] ^ row[0], l[1] ^ row[1], l[2] ^ row[2] },
+                &others[i].constants,
+            );
         }
-        const folded = reduce_pair(field, &sums);
+        const folded = reduce_pair(bm0, m12, &sums);
         store3(dst, width, j, .{ l[0] ^ folded[0], l[1] ^ folded[1], l[2] ^ folded[2] });
     }
 }
@@ -389,12 +490,14 @@ pub fn reduce_row(field: *const Field, dst: []u64, wide_row: []const u64, width:
         return reduce_row_portable(field, dst, wide_row, width);
     }
     @setRuntimeSafety(false);
+    const bm0: V2 = .{ field.barrett[2], field.modulus[0] };
+    const m12: V2 = .{ field.modulus[1], field.modulus[2] };
     var j: u32 = 0;
     while (j < width) : (j += step) {
         var w: [4]V2 = undefined;
         inline for (0..4) |k| w[k] = wide_row[k * width + j ..][0..2].*;
-        const even = reduce4_lanes(field, w);
-        const odd = reduce4_lanes(field, .{ high(w[0]), high(w[1]), high(w[2]), high(w[3]) });
+        const even = reduce4_lanes(bm0, m12, w);
+        const odd = reduce4_lanes(bm0, m12, .{ high(w[0]), high(w[1]), high(w[2]), high(w[3]) });
         store3(dst, width, j, .{
             unpack_low(even[0], odd[0]),
             unpack_low(even[1], odd[1]),

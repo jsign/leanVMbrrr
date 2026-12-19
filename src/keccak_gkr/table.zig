@@ -370,11 +370,16 @@ const PassJob = struct {
                 const weight = job.round.basis.to_poly(job.eq[groups * segment + t]);
                 job.round.add(&job.sums[worker], quad, weight);
             }
-            // Built in cache for the round's values, then published: the next pass reads them.
+            // Stream large passes out of cache so they do not evict live inputs; keep smaller
+            // passes cached for the fold that immediately reads them.
             const offset = (job.to.live * segment + job.group * t) * row_words;
-            bits_kernels.stream_copy(job.dst[offset..][0..rows.len], rows);
+            if (job.to.len() * row_words >= 1 << 20) {
+                bits_kernels.stream_copy(job.dst[offset..][0..rows.len], rows);
+            } else {
+                @memcpy(job.dst[offset..][0..rows.len], rows);
+            }
         }
-        bits_kernels.stream_fence();
+        if (job.to.len() * row_words >= 1 << 20) bits_kernels.stream_fence();
     }
 };
 

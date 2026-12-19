@@ -17,7 +17,7 @@ const stdx = @import("../stdx.zig");
 const field = @import("../field.zig");
 const keccak = @import("../keccak.zig");
 const primitives_field = @import("../primitives/field.zig");
-const bit_fold = @import("../primitives/bit_fold.zig");
+const pcs_fold = @import("../kernels/pcs_fold.zig");
 const lanes = @import("../primitives/lanes.zig");
 const multilinear = @import("../primitives/multilinear.zig");
 const verifier_keccak = @import("../verifier/keccak_gkr.zig");
@@ -32,7 +32,6 @@ const assert = stdx.assert;
 const E = field.E;
 const K = field.K;
 const EUnreduced = primitives_field.EUnreduced;
-const BitFold = bit_fold.BitFold;
 const Claim = protocol.Claim;
 const Shape = witness.Shape;
 
@@ -43,16 +42,16 @@ const state_lanes = keccak.state_lanes;
 const opening_point_max = verifier_keccak.opening_point_max;
 /// Bits of a word: an opening sends one evaluation per bit position along `z`.
 const word_bits = 64;
-/// Rows per `BitFold.fold_columns`.
-const block_rows = bit_fold.block_rows;
+/// Rows per `pcs_fold.fold_columns`.
+const block_rows = pcs_fold.rows;
 /// Steps a `step_sums` task sums: a fold's tables serve all of them in turn.
 const step_chunk = 512;
 /// Weighted slots a `step_sums` fold reads at once.
 const group_max = 8;
-/// Most groups a single `step_sums` batch holds at once, bounding the `BitFold` tables on the
-/// arena to 6 MiB even at depth 1.
+/// Most groups a single `step_sums` batch holds at once, bounding the nibble tables on the arena.
 const batch_groups_max = 16;
-const batch_tables_max = batch_groups_max * group_max * 8;
+const slot_nibbles = 8 * pcs_fold.out_bytes;
+const batch_tables_max = batch_groups_max * group_max * slot_nibbles;
 /// Maximum groups across two tables of up to `1 << slot_bits_max` slots.
 const groups_max = 2 * ((1 << verifier_keccak.slot_bits_max) / group_max + 4);
 /// Rows a `step_sumcheck` task processes at a time, an even count.
@@ -267,8 +266,7 @@ fn step_sums(
     const total_groups = collect_groups(count, weights, groups);
     if (total_groups == 0) return;
 
-    const folds = arena.push(BitFold, batch_groups_max);
-    const tables = arena.push(bit_fold.Table, batch_tables_max);
+    const tables = arena.push(pcs_fold.Nibbles, batch_tables_max);
     const words: []const u64 = @ptrCast(committed);
     var start: u32 = 0;
     while (start < total_groups) {
@@ -277,21 +275,20 @@ fn step_sums(
         var table_offset: u32 = 0;
         for (batch) |*group| {
             group.table_offset = table_offset;
-            table_offset += 8 * group.count;
+            table_offset += group.count * slot_nibbles;
         }
         assert(table_offset <= batch_tables_max);
         const build: BuildFoldsJob(count) = .{
             .groups = batch,
             .weights = weights,
             .tables = tables,
-            .folds = folds[0..batch.len],
         };
         pool.for_each_range(batch.len, &build, BuildFoldsJob(count).run);
         const sum_job: StepSumsJob(count) = .{
             .n = n,
             .words = words,
             .groups = batch,
-            .folds = folds[0..batch.len],
+            .tables = tables,
             .target = target,
         };
         pool.for_each_range(n / step_chunk, &sum_job, StepSumsJob(count).run);
@@ -303,23 +300,22 @@ fn BuildFoldsJob(comptime count: u32) type {
     return struct {
         groups: []const SlotGroup,
         weights: [count][]const E,
-        tables: []bit_fold.Table,
-        folds: []BitFold,
+        tables: []pcs_fold.Nibbles,
 
         const Self = @This();
 
         fn run(job: *const Self, worker: u32, range: Pool.Range) void {
             assert(worker < Pool.workers_max);
             assert(range.end <= job.groups.len);
+            var row_weights: [word_bits * group_max]E = undefined;
             for (range.start..range.end) |g| {
                 const group = job.groups[g];
-                const slice = job.tables[group.table_offset..][0 .. 8 * group.count];
+                const slice = job.tables[group.table_offset..][0 .. group.count * slot_nibbles];
                 for (group.slots[0..group.count], 0..) |slot, s| {
-                    var part: BitFold = undefined;
                     const slot_w = job.weights[group.table][word_bits * slot ..][0..word_bits];
-                    part.init(slice[8 * s ..][0..8], slot_w);
+                    @memcpy(row_weights[s * word_bits ..][0..word_bits], slot_w);
                 }
-                job.folds[g] = .{ .tables = slice };
+                pcs_fold.nibble_tables(row_weights[0 .. group.count * word_bits], slice);
             }
         }
     };
@@ -330,7 +326,7 @@ fn StepSumsJob(comptime count: u32) type {
         n: u64,
         words: []const u64,
         groups: []const SlotGroup,
-        folds: []const BitFold,
+        tables: []const pcs_fold.Nibbles,
         target: [][count]E,
 
         const Self = @This();
@@ -338,11 +334,13 @@ fn StepSumsJob(comptime count: u32) type {
         fn run(job: *const Self, worker: u32, range: Pool.Range) void {
             assert(worker < Pool.workers_max);
             assert(range.end * step_chunk <= job.target.len);
-            var cols: [8 * group_max]bit_fold.Column = undefined;
+            var cols: [8 * group_max]pcs_fold.Column = undefined;
             var folded: [block_rows]E = undefined;
             for (range.start..range.end) |chunk| {
                 const chunk_base = chunk * step_chunk;
-                for (job.groups, job.folds) |group, *fold| {
+                for (job.groups) |group| {
+                    const nibbles =
+                        job.tables[group.table_offset..][0 .. group.count * slot_nibbles];
                     var block: u64 = 0;
                     while (block < step_chunk) : (block += block_rows) {
                         const start = chunk_base + block;
@@ -350,7 +348,7 @@ fn StepSumsJob(comptime count: u32) type {
                             const src = job.words[@intCast(@as(u64, slot) * job.n + start)..];
                             row_maps.byte_columns(src[0..block_rows], cols[8 * s ..][0..8]);
                         }
-                        fold.fold_columns(cols[0 .. 8 * group.count], &folded);
+                        pcs_fold.fold_columns(nibbles, cols[0 .. 8 * group.count], &folded);
                         const sums = job.target[start..][0..block_rows];
                         for (row_maps.step_order, folded) |step, value| {
                             const slot_sum = &sums[step][group.table];
@@ -549,7 +547,7 @@ const InitRowsJob = struct {
     out: [][4]E,
     worker_sums: [][2]EUnreduced,
 
-    fn row_at(job: *const InitRowsJob, t: u64) [4]E {
+    inline fn row_at(job: *const InitRowsJob, t: u64) [4]E {
         assert(t < job.eq.len);
         assert(t / pack < job.pack_eq.len);
         const idx: usize = @intCast(t);
@@ -610,7 +608,7 @@ const FoldRowsJob = struct {
     challenge: E,
     worker_sums: [][2]EUnreduced,
 
-    fn fold_one(job: *const FoldRowsJob, j: u64) [4]E {
+    inline fn fold_one(job: *const FoldRowsJob, j: u64) [4]E {
         const idx: usize = @intCast(j);
         assert(2 * idx + 1 < job.src.len);
         assert(idx < job.dst.len);
@@ -645,7 +643,7 @@ const FoldRowsJob = struct {
     }
 };
 
-fn accumulate_pair(zero: *EUnreduced, inf: *EUnreduced, a: [4]E, b: [4]E) void {
+inline fn accumulate_pair(zero: *EUnreduced, inf: *EUnreduced, a: [4]E, b: [4]E) void {
     assert(a.len == 4);
     assert(b.len == 4);
     const d0 = a[0].add(b[0]);
@@ -729,16 +727,15 @@ fn slot_slices(
 
     var low_eq: [chunk_steps]E = undefined;
     multilinear.eq_table_serial(point[0..chunk_vars], &low_eq);
-    const fold_tables = arena.push(bit_fold.Table, chunk_steps / 8);
-    var fold: BitFold = undefined;
-    fold.init(fold_tables, &low_eq);
+    const fold_tables = arena.push(pcs_fold.Nibbles, 3 * chunk_steps);
+    pcs_fold.nibble_tables(&low_eq, fold_tables);
     const high_eq = arena.push(E, n >> chunk_vars);
     multilinear.eq_table(pool, arena, point[chunk_vars..], high_eq);
 
     const job: SlotSlicesJob = .{
         .n = n,
         .words = @ptrCast(committed),
-        .fold = &fold,
+        .tables = fold_tables,
         .high_eq = high_eq,
         .target = target,
     };
@@ -748,30 +745,35 @@ fn slot_slices(
 const SlotSlicesJob = struct {
     n: u64,
     words: []const u64,
-    fold: *const BitFold,
+    tables: []const pcs_fold.Nibbles,
     high_eq: []const E,
     target: []E,
 
     fn run(job: *const SlotSlicesJob, worker: u32, range: Pool.Range) void {
         assert(worker < Pool.workers_max);
         assert(range.end * job.n <= job.words.len);
-        var cols: [chunk_steps / 8]bit_fold.Column = undefined;
+        var cols: [chunk_steps / 8]pcs_fold.Column = undefined;
         var sums: [block_rows]E = undefined;
+        const groups = word_bits / lanes.width;
         for (range.start..range.end) |slot| {
-            var acc: [word_bits]EUnreduced = @splat(EUnreduced.zero);
+            var acc: [groups]lanes.Acc8 = @splat(lanes.Acc8.zero);
             for (job.high_eq, 0..) |weight, chunk| {
                 const base = @as(u64, slot) * job.n + (@as(u64, chunk) << chunk_vars);
                 const steps = job.words[@intCast(base)..][0..chunk_steps];
                 for (&cols, 0..) |*col, g| {
-                    col.* = @bitCast(lanes.transpose_bits(steps[8 * g ..][0..8]));
+                    col.* = std.mem.toBytes(lanes.transpose_bits(steps[8 * g ..][0..8]));
                 }
-                job.fold.fold_columns(&cols, &sums);
-                for (&acc, sums) |*slot_acc, sum| {
-                    slot_acc.* = slot_acc.add(&EUnreduced.multiply(weight, sum));
+                pcs_fold.fold_columns(job.tables, &cols, &sums);
+                const w8 = lanes.E8.splat(weight);
+                for (&acc, 0..) |*slot_acc, g| {
+                    const s8 = lanes.E8.load(sums[g * lanes.width ..][0..lanes.width]);
+                    slot_acc.* = slot_acc.add(&w8.multiply_unreduced(&s8));
                 }
             }
             const out = job.target[slot * word_bits ..][0..word_bits];
-            for (out, &acc) |*value, *slot_acc| value.* = slot_acc.reduce();
+            for (&acc, 0..) |*slot_acc, g| {
+                slot_acc.reduce().store(out[g * lanes.width ..][0..lanes.width]);
+            }
         }
     }
 };
@@ -779,8 +781,7 @@ const SlotSlicesJob = struct {
 /// The most `step_sums` pushes on the arena.
 pub fn step_sums_arena_bytes() u64 {
     const result = plan.arena_bytes(SlotGroup, groups_max) +
-        plan.arena_bytes(BitFold, batch_groups_max) +
-        plan.arena_bytes(bit_fold.Table, batch_tables_max);
+        plan.arena_bytes(pcs_fold.Nibbles, batch_tables_max);
     assert(result > 0);
     assert(result % Arena.alignment_bytes == 0);
     return result;
@@ -807,7 +808,7 @@ pub fn arena_bytes(shape: Shape, worker_count: u32) u64 {
             plan.eq_arena_bytes(shape.pack_vars()),
             plan.arena_bytes(E, n / pack) + step_sc,
         );
-    const slices_scratch = plan.arena_bytes(bit_fold.Table, chunk_steps / 8) +
+    const slices_scratch = plan.arena_bytes(pcs_fold.Nibbles, 3 * chunk_steps) +
         plan.eq_arena_bytes(shape.n_log - chunk_vars);
     const slot_phase = plan.arena_bytes(E, word_bits * slot_count) +
         @max(slices_scratch, plan.arena_bytes(E, word_bits * slot_count));
