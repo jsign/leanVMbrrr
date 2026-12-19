@@ -269,6 +269,31 @@ fn is_valid_encoding_of_a_leanisa_program(stacked_bytecode: []const u64) bool {
     return true;
 }
 
+/// The bytecode slot of a `KECCAK`'s flag word: after the opcode and the ten offsets.
+/// Upstream: KECCAK_BYTECODE_FLAG_SLOT.
+pub const keccak_bytecode_flag_slot: u32 = 14;
+
+/// A `KECCAK`'s flag operand, bit `k` its flag `k` (`g = x`): no bit from `keccak_flags` on;
+/// exactly one write mode, the state, its first two cells or a placed write; the odd output
+/// layout only for the state; the value slots read on an even row.
+/// Upstream: `keccak_flags_are_valid`.
+pub fn keccak_flags_are_valid(word: u64) bool {
+    const in_odd = (word >> layout.keccak_flag_in_odd) & 1 == 1;
+    const out_odd = (word >> layout.keccak_flag_out_odd) & 1 == 1;
+    const val = (word >> layout.keccak_flag_val) & 1 == 1;
+    const state = (word >> layout.keccak_flag_state) & 1 == 1;
+    const two = (word >> layout.keccak_flag_two) & 1 == 1;
+    const place_bits: u64 = word >> layout.keccak_flag_place;
+    const modes: u32 = @popCount(place_bits) + @intFromBool(state) + @intFromBool(two);
+    if (word >> layout.keccak_flags != 0) return false;
+    if (modes != 1) return false;
+    if (out_odd and !state) return false;
+    if (val and in_odd) return false;
+    assert(modes == 1);
+    assert(word < @as(u64, 1) << layout.keccak_flags);
+    return true;
+}
+
 /// Whether the slots of the instruction at `pc` are an instruction's: three zero slots, a
 /// one-hot opcode, and operands of the opcode's shape.
 fn instruction_is_valid(stacked_bytecode: []const u64, pc: u64) bool {
@@ -295,13 +320,10 @@ fn instruction_is_valid(stacked_bytecode: []const u64, pc: u64) bool {
             break :zero_from 9;
         },
         layout.op_keccak => zero_from: {
-            if (slots[12] > 1 or slots[13] > 1) return false;
-            const none = slots[14] == 0 and slots[15] == 0;
-            const two = slots[14] == 1 and slots[15] == 0;
-            const all = slots[14] == 1 and slots[15] == 1;
-            if (!(none or two or all)) return false;
-            break :zero_from constants.bus_slots;
+            if (!keccak_flags_are_valid(slots[keccak_bytecode_flag_slot])) return false;
+            break :zero_from keccak_bytecode_flag_slot + 1;
         },
+        layout.op_set => 8,
         else => 7,
     };
     for (slots[zero_from..]) |slot| {
@@ -333,7 +355,8 @@ test "verifier: evaluate matches the fold" {
         var point: [variables_max]E = undefined;
         for (point[0..variables]) |*coordinate| {
             const c0 = xorshift(&state);
-            coordinate.* = .{ .c0 = c0, .c1 = xorshift(&state) };
+            const c1 = xorshift(&state);
+            coordinate.* = .{ .c0 = c0, .c1 = c1, .c2 = xorshift(&state) };
         }
 
         var bytecode: Bytecode = undefined;
@@ -378,7 +401,7 @@ test "verifier: a bytecode is the encoding of a program, or it is refused" {
     words[2 * 5 + 0] = 0xDEAD;
     words[2 * 3 + 1] = 1 << layout.op_keccak;
     words[2 * 11 + 1] = 77;
-    words[2 * 14 + 1] = 1;
+    words[2 * keccak_bytecode_flag_slot + 1] = 1 << layout.keccak_flag_two;
     try bytecode.init(storage, &words);
     try std.testing.expectEqual(32, bytecode.len());
     try std.testing.expectEqual(1, bytecode.block_groups.len);
@@ -390,19 +413,24 @@ test "verifier: a bytecode is the encoding of a program, or it is refused" {
     @memcpy(preimage[constants.tag.len..], std.mem.sliceAsBytes(&words));
     try std.testing.expect(bytecode.fiat_shamir_iv.equal(&keccak.keccak256(&preimage)));
 
+    const two: u64 = 1 << layout.keccak_flag_two;
     const refused = [_]struct { index: u32, value: u64 }{
         .{ .index = 2 * 0 + 0, .value = 1 }, // A slot below the opcode.
         .{ .index = 2 * 3 + 0, .value = 3 }, // An opcode that is not one-hot.
         .{ .index = 2 * 3 + 0, .value = 1 << 6 }, // An opcode past the last.
-        .{ .index = 2 * 7 + 0, .value = 1 }, // An operand SET does not have.
-        .{ .index = 2 * 12 + 1, .value = 2 }, // A KECCAK layout flag that is not a bit.
-        .{ .index = 2 * 15 + 1, .value = 2 }, // KECCAK's output flags out of their three shapes.
-        .{ .index = 2 * 14 + 1, .value = 0 },
+        .{ .index = 2 * 8 + 0, .value = 1 }, // An operand SET does not have.
+        .{ .index = 2 * 14 + 1, .value = 0 }, // KECCAK with no write mode.
+        .{ .index = 2 * 14 + 1, .value = two | (1 << layout.keccak_flag_state) },
+        .{ .index = 2 * 14 + 1, .value = two | (1 << layout.keccak_flag_out_odd) },
+        .{
+            .index = 2 * 14 + 1,
+            .value = two | (1 << layout.keccak_flag_val) | (1 << layout.keccak_flag_in_odd),
+        },
+        .{ .index = 2 * 15 + 1, .value = 1 }, // Nonzero slot past KECCAK flag word.
     };
     for (refused) |change| {
         var changed = words;
         changed[change.index] = change.value;
-        if (change.index == 2 * 14 + 1) changed[2 * 15 + 1] = 1;
         try std.testing.expectError(error.BytecodeShape, bytecode.init(storage, &changed));
     }
     try std.testing.expectError(error.BytecodeShape, bytecode.init(storage, words[0..24]));

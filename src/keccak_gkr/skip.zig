@@ -18,7 +18,7 @@
 //! `src/kernels/keccak_gkr_skip.zig` sums over a block. The packs of the padding block are all
 //! equal, so their extension vanishes there, and only the written blocks are walked.
 //!
-//! Upstream: `crates/experimental_prover/keccak_gkr/src/prover.rs` (`Layer::skip_sums`, the
+//! Upstream: `crates/prover/keccak_gkr/src/prover.rs` (`Layer::skip_sums`, the
 //! skip rounds of `prove_layer`), on three rounds where it takes four.
 
 const std = @import("std");
@@ -56,8 +56,8 @@ const group = kernel.group;
 /// and those with a digit at infinity. Upstream: `TERNARY`, `MIXED`.
 pub const ternary_count = kernel.ternary_count;
 const mixed_count = kernel.mixed;
-/// Words of a mixed point's total: a block's sum of three words times its group's weight.
-const total_words = 5;
+/// Words of a mixed point's total: a block's sum of four words times its group's weight.
+const total_words = 7;
 
 /// The groups of a block position.
 const groups_per_block = kernel.groups;
@@ -65,7 +65,7 @@ const groups_per_block = kernel.groups;
 comptime {
     assert(ternary_count == std.math.pow(u32, 3, skip));
     assert(groups_per_block * group == packs);
-    assert(total_words * 64 >= 128 + 128 + product_bits);
+    assert(total_words * 64 >= 192 + 192 + product_bits);
 }
 
 /// The point of `{0, 1, infinity}^skip` of a pack of a group.
@@ -99,11 +99,12 @@ pub fn sums(pool: *Pool, arena: *Arena, options: struct {
     defer arena.release(mark);
 
     // Word `k` of each position's weight as a polynomial in `s`, at `words[k][j]`.
-    const words: *[2][bits]u64 = &arena.push([2][bits]u64, 1)[0];
+    const words: *[3][bits]u64 = &arena.push([3][bits]u64, 1)[0];
     for (claim.weights, 0..) |weight, j| {
         const polynomial = basis.to_poly(weight);
         words[0][j] = polynomial[0];
         words[1][j] = polynomial[1];
+        words[2][j] = polynomial[2];
     }
     // Each group's weight, a group being a part of a block of a segment.
     const high = claim.point_slice()[skip..];
@@ -143,7 +144,7 @@ pub fn arena_bytes(shape: witness.Shape, worker_count: u32) u64 {
     const groups = @as(u64, 1) << @intCast(variables);
     const scratch = plan.arena_bytes(kernel.Skip, workers) +
         plan.arena_bytes([mixed_count][total_words]u64, workers);
-    const result = plan.arena_bytes([2][bits]u64, 1) + plan.eq_arena_bytes(variables) +
+    const result = plan.arena_bytes([3][bits]u64, 1) + plan.eq_arena_bytes(variables) +
         plan.arena_bytes(Element, groups) + scratch;
     assert(result > scratch);
     assert(variables >= 1);
@@ -169,15 +170,15 @@ fn binary_points(target: *[ternary_count]E, options: struct {
         }
         target[ternary(@intCast(q))] = sum;
     }
-    // `s` lies outside K, so it is not zero.
-    assert(options.s.c1 != 0);
+    // `s` generates E, so it is not zero.
+    assert(!options.s.equal(E.zero));
 }
 
 /// The skip's pass on the pool: task `t` is block `t % written` of segment `t / written`, each
 /// worker summing into its own totals.
 const Job = struct {
     layer: *const Layer,
-    words: *const [2][bits]u64,
+    words: *const [3][bits]u64,
     groups: []const Element,
     /// Per worker: a block's sums, and the totals so far.
     skips: []kernel.Skip,

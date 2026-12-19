@@ -3,7 +3,7 @@
 //!
 //! Level 0 commits the stack's lane-major K words, at most `2^folding_factor_initial` lanes, a
 //! row padded with zero lanes in front to whole vectors. A deeper level commits its folded E
-//! lanes as two K words each. An opening reads the rows of the queries' whole leaf groups back,
+//! lanes as three K words each. An opening reads the rows of the queries' whole leaf groups back,
 //! from the codeword kept before its deep layers or rebuilt from the message, and hashes them up
 //! to the tree's cut.
 //!
@@ -322,7 +322,7 @@ pub const ExtShape = struct {
     pub fn row_words(shape: *const ExtShape) u32 {
         assert(shape.log_lanes >= 1);
         assert(shape.log_lanes <= folding_factor_initial);
-        return @as(u32, 2) << @intCast(shape.log_lanes);
+        return @as(u32, 3) << @intCast(shape.log_lanes);
     }
 
     fn encode(shape: *const ExtShape, message: []const u64) encode_file.RowMajor {

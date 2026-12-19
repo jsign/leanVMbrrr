@@ -23,11 +23,9 @@ pub const oracle = @import("oracle.zig");
 pub const ntt = @import("ntt.zig");
 pub const ring_switch = @import("ring_switch.zig");
 pub const stack_open = @import("stack_open.zig");
-pub const sumcheck = @import("sumcheck.zig");
 pub const whir = @import("whir.zig");
 pub const whir_induce = @import("whir_induce.zig");
 pub const whir_lanes = @import("whir_lanes.zig");
-pub const xmul = @import("xmul.zig");
 pub const basis = @import("stack_open/basis.zig");
 
 pub const AdditiveNtt = ntt.AdditiveNtt;
@@ -35,7 +33,6 @@ pub const MerklePath = merkle.MerklePath;
 pub const hash_words = merkle.hash_words;
 pub const hash_to_scalars = merkle.hash_to_scalars;
 pub const merkle_open = merkle.open;
-pub const product_sumcheck = sumcheck.product_sumcheck;
 pub const Committed = stack_open.Committed;
 pub const CommitMemory = stack_open.CommitMemory;
 pub const RingSwitchOpen = stack_open.RingSwitchOpen;
@@ -76,9 +73,8 @@ test {
     _ = ntt;
     _ = ring_switch;
     _ = stack_open;
-    _ = sumcheck;
     _ = whir;
     _ = whir_induce;
     _ = whir_lanes;
-    _ = xmul;
+    _ = ProverState;
 }

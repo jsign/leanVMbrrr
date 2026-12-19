@@ -702,7 +702,7 @@ fn test_cut_paths(
     const root = tree.root();
     const paths = try transcript.merkle(.{
         .root = &root,
-        .block_length = leaves,
+        .height = shape.height,
         .queries = &positions,
         .row_words = shape.row_words,
         .leaf_words = shape.leaf_words,

@@ -10,7 +10,7 @@
 //!
 //! `Phi` is F_2-linear, so a ring claim is `sum_w bit_w(e(x)) * Phi(b_w * s(l))` over the
 //! coordinate basis `b_w` of E. The weight is then `W(l, x) = sum_t A(l, t) * K_t(x)` over one
-//! term per claim and 128 per ring claim, and level 0's rounds take a lane's projections
+//! term per claim and 192 per ring claim, and level 0's rounds take a lane's projections
 //! `P(t) = sum_x lane(x) * K_t(x)` in place of the lane.
 //!
 //! The claims with one `pi` (a `Pattern`) share its dot with each block, a run of blocks equal to
@@ -144,7 +144,7 @@ const Ring = struct {
     point: []const E,
     /// Where `e` starts inside a lane block.
     x_offset: u64,
-    /// The first of its 128 terms.
+    /// The first of its 192 terms.
     first: u32,
 };
 
@@ -259,7 +259,7 @@ pub const Memory = struct {
             .actives = arena.push(bool, shape.patterns_count * blocks),
             .rings = arena.push(Ring, shape.rings_count),
             .e_highs = arena.push(E, shape.rings_count * blocks),
-            .tables = arena.push(kernels_fold.Nibbles, shape.rings_count * 2 * block),
+            .tables = arena.push(kernels_fold.Nibbles, shape.rings_count * 3 * block),
             .repeats = arena.push(bool, repeats),
             .a = arena.push(E, shape.terms_count() * shape.lane_rows()),
         };
@@ -279,7 +279,7 @@ pub const Memory = struct {
             arena_bytes(Pattern, patterns) + arena_bytes(u32, claims) +
             arena_bytes(E, patterns * block) + arena_bytes(bool, patterns * blocks) +
             arena_bytes(Ring, ring_count) + arena_bytes(E, ring_count * blocks) +
-            arena_bytes(kernels_fold.Nibbles, ring_count * 2 * block) + arena_bytes(bool, repeats) +
+            arena_bytes(kernels_fold.Nibbles, ring_count * 3 * block) + arena_bytes(bool, repeats) +
             arena_bytes(E, shape.terms_count() * shape.lane_rows());
     }
 };
@@ -355,7 +355,7 @@ pub const Terms = struct {
     /// The weight over one lane block after level 0's rounds, from the last row `a` of the
     /// table, into `target`:
     /// `W[h * 2^m + x] = sum_claims a[c] * gamma_c(h) * pi_c(x) + sum_rings Phi'(e(x))`, where
-    /// `Phi'` weighs the ring's coordinates by its 128 terms of `a`. Upstream: `lift`.
+    /// `Phi'` weighs the ring's coordinates by its 192 terms of `a`. Upstream: `lift`.
     pub fn lift(terms: *const Terms, pool: *Pool, arena: *Arena, a: []const E, target: []E) void {
         assert(a.len == terms.terms_count());
         assert(target.len == @as(u64, 1) << @intCast(terms.lane_vars));
@@ -645,7 +645,7 @@ pub const Projection = struct {
                 row[c] = row[c].add(kernels.dot(gamma, dots));
             }
         }
-        // A ring's 128 terms are the transpose of its 64 bit slices.
+        // A ring's 192 terms are the transpose of its 64 bit slices.
         for (projection.rings[0..projection.rings_count], 0..) |r, slot| {
             const ring = &terms.rings[r];
             const columns = ring_switch.transpose_s_hat(&projection.sigmas[slot]);
@@ -1014,7 +1014,7 @@ fn init_ring(
     point_factors(which.weight.point, claims.ring_offset, factors[0..claims.log_n]);
     var weights: [block_words_max]E = undefined;
     table(factors[0..low], weights[0..@intCast(block)]);
-    const tables = memory.tables[which.index * 2 * block ..][0..@intCast(2 * block)];
+    const tables = memory.tables[which.index * 3 * block ..][0..@intCast(3 * block)];
     kernels_fold.nibble_tables(weights[0..@intCast(block)], tables);
     ring.tables = tables;
     ring.e_high = memory.e_highs[which.index * blocks ..][0..@intCast(blocks)];
@@ -1048,7 +1048,7 @@ fn fill_lanes(terms: *const Terms, a: []E, claims: *const Claims) void {
             if (value.equal(E.zero)) continue;
             const row = a[l * terms_count + ring.first ..][0..degree_e];
             for (row, 0..) |*term, w| {
-                const basis = primitives_field.from_u128(@as(u128, 1) << @intCast(w));
+                const basis = primitives_field.basis_element(@intCast(w));
                 term.* = weight.apply(basis.multiply(value));
             }
         }

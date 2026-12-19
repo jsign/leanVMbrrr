@@ -6,7 +6,7 @@
 //!
 //! A block's rounds are built in cache and streamed out: the layers read them long after.
 //!
-//! Upstream: `crates/experimental_prover/keccak_gkr/src/witness.rs`.
+//! Upstream: `crates/prover/keccak_gkr/src/witness.rs`.
 
 const std = @import("std");
 const stdx = @import("../stdx.zig");
@@ -15,6 +15,7 @@ const field = @import("../field.zig");
 const keccak = @import("../keccak.zig");
 const positions = @import("../primitives/positions.zig");
 const verifier_keccak = @import("../verifier/keccak_gkr.zig");
+const verifier_layout = @import("../verifier/layout.zig");
 const Pool = @import("../parallel/pool.zig");
 const Arena = @import("../memory/arena.zig");
 const reduction = @import("keccak_gkr.zig");
@@ -122,6 +123,19 @@ pub const Shape = struct {
     /// `log2` of the committed stack, in words.
     pub fn stack_log(shape: Shape) u32 {
         return shape.n_log + shape.slot_log();
+    }
+
+    /// The words a batch proved alone commits: its states, rounded up to a whole lane of the
+    /// stack, as `verifier.verify_keccak_batch` reads them.
+    pub fn committed_len(shape: Shape) u64 {
+        const states = @as(u64, shape.slots()) * shape.n();
+        const stack = shape.stack_log();
+        assert(stack >= constants.folding_factor_initial);
+        const lanes_count = verifier_layout.committed_lanes(states, stack);
+        const result = lanes_count << @intCast(stack - constants.folding_factor_initial);
+        assert(result >= states);
+        assert(result <= @as(u64, 1) << @intCast(stack));
+        return result;
     }
 
     /// The round whose output segment `segment` claims after `step` layers.

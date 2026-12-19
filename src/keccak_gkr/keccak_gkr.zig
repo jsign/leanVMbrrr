@@ -5,11 +5,10 @@
 //!
 //! The prover commits a state every `depth` rounds, as lanes: the input of each of the
 //! `24 / depth` segments, for every instance of the batch. The last segment's output is not
-//! committed: the caller holds a claim on it (`OutputClaim`), in the VM the memory bus's claim on
-//! the KECCAK table's output lanes. A random combination of the segments' outputs goes through
-//! `depth` layers, one per round, to a claim on their committed inputs, and both end as openings
-//! of the commitment (`Openings`): the protocol of Annex C (`keccak:statement`,
-//! `keccak:segments`), whose soundness is `keccak:soundness`.
+//! committed: the caller holds a claim on it (`OutputClaim`), in the VM the shift sumcheck's claim
+//! on the KECCAK table's output words. A random combination of the segments' outputs goes through
+//! `depth` layers, one per round, to a claim on their committed inputs, and the inputs, committed
+//! outputs and caller's block claim meet in one opening of the commitment (`Opening`).
 //!
 //! The witness holds every round's state before chi, sliced by bit position: a word is one
 //! position of 64 instances, a block one of 512 (`witness.zig`). A layer (`layer.zig`, whose
@@ -32,17 +31,16 @@
 //! padding block, which every pass walks once, at their summed weight.
 //!
 //! Memory: the caller owns the committed block, the witness's blocks (`Witness.blocks_words`) and
-//! the `Openings`. Every function pushes its scratch on the arena and releases it before it
+//! the `Opening`. Every function pushes its scratch on the arena and releases it before it
 //! returns: `Witness.arena_bytes` bounds what building the witness pushes, and
 //! `prove_arena_bytes` what `prove` does.
 //!
-//! Upstream: `crates/experimental_prover/keccak_gkr/src/lib.rs`.
+//! Upstream: `crates/prover/keccak_gkr/src/lib.rs`.
 
 const std = @import("std");
 const stdx = @import("../stdx.zig");
 const field = @import("../field.zig");
 const keccak = @import("../keccak.zig");
-const sponge = @import("../sponge.zig");
 const verifier_keccak = @import("../verifier/keccak_gkr.zig");
 const ProverState = @import("../prover/transcript.zig");
 const Pool = @import("../parallel/pool.zig");
@@ -64,26 +62,29 @@ pub const open = @import("open.zig");
 pub const Shape = witness.Shape;
 pub const Witness = witness.Witness;
 pub const State = witness.State;
-pub const Openings = open.Openings;
+pub const Opening = open.Opening;
 pub const commit_states = witness.commit_states;
 
-const lane_bits = verifier_keccak.lane_bits;
-const state_lanes = keccak.state_lanes;
+const bits = verifier_keccak.bits;
 
-/// A claim on the permutation's output, from outside the reduction: `lanes[l]` is lane `l` of the
-/// output state, as words over the instances, evaluated at `instance` (an instance index's low
-/// four variables first). Both must be bound to the transcript before `prove` runs, the point
-/// being a challenge drawn after the commitment.
+/// A claim on the permutation's output, from outside the reduction, at `instance` (an instance
+/// index's low four variables first): `weights` weighs the output's bits, bit `j` being bit
+/// `j % 64` of lane `j / 64`, and `value` is the weighted sum of their multilinears there. With
+/// it, the caller's claim on the committed block at `instance`: `block_weights` weighs bit `z` of
+/// slot `s` at `64 s + z`, all zero if the caller claims nothing. Both claims' values are bound
+/// to the transcript before `prove` runs.
 pub const OutputClaim = struct {
     instance: []const E,
-    lanes: [state_lanes]E,
+    weights: *const [bits]E,
+    value: E,
+    block_weights: []const E,
 };
 
-/// Reduce "the committed states follow Keccak-f, to an output satisfying `output`" to openings of
-/// the commitment, as `src/verifier/keccak_gkr.zig`'s `verify_keccak` reads it, into `openings`.
-/// `committed` is the whole committed block, its state slots the ones this witness was built from
-/// or wrote: the openings are claims on all of it, so they fold whatever rides the spare slots
-/// (`lean_vm_core::cpu::keccak_value`). Upstream: `Witness::prove`.
+/// Reduce "the committed states follow Keccak-f, to an output satisfying `output`" to one opening
+/// of the commitment, as `src/verifier/keccak_gkr.zig`'s `verify_keccak` reads it, into
+/// `opening`. `committed` is the whole committed block, its state slots the ones this witness was
+/// built from or wrote: the opening is a claim on all of it, so it folds whatever rides the spare
+/// slots. Upstream: `Witness::prove`.
 pub fn prove(
     witness_built: *const Witness,
     pool: *Pool,
@@ -94,39 +95,44 @@ pub fn prove(
         output: *const OutputClaim,
         timings: ?*Timings = null,
     },
-    openings: *Openings,
+    opening: *Opening,
 ) void {
     const shape = witness_built.shape;
     const instance = options.output.instance;
+    const slot_bits_count = @as(u64, 64) << @intCast(shape.slot_log());
     assert(instance.len == shape.n_log);
-    // The openings are claims on the whole committed block.
+    assert(options.output.block_weights.len == slot_bits_count);
+    // The opening is a claim on the whole committed block.
     assert(options.committed.len == @as(u64, 1) << @intCast(shape.stack_log()));
     const mark = arena.mark();
     defer arena.release(mark);
 
-    // One message, the segment then the lane: the first claim is multilinear in them.
-    state.grind(sponge.grinding_bits(shape.segment_log() + lane_bits));
+    // The first claim is multilinear in the segment.
     var segment: [protocol.segment_bits_max]E = undefined;
     state.samples(segment[0..shape.segment_log()]);
-    var lane: [lane_bits]E = undefined;
-    state.samples(&lane);
     var clock = Clock.start(options.timings);
     const claims = arena.push(protocol.Claim, 3);
     const first = &claims[0];
     protocol.first_claim(first, .{
         .instance = instance,
         .segment = segment[0..shape.segment_log()],
-        .lane = &lane,
+        .weights = options.output.weights,
     });
-    // The last segment's output is the caller's, and the prover sends the committed ones' part.
-    const words = arena.push(E, @as(u64, 1) << @intCast(shape.slot_log()));
-    const committed_value = open.output_words(pool, arena, .{
+    const eq = arena.push(E, shape.n());
+    multilinear.eq_table(pool, arena, instance, eq);
+    const instance_sums = arena.push([2]E, shape.n());
+    const committed_weights = arena.push(E, slot_bits_count);
+    var at_instance: open.AtInstance = undefined;
+    at_instance.init(pool, arena, .{
         .shape = shape,
         .committed = options.committed,
-        .instance = instance,
-        .claim = first,
-    }, words);
-    if (shape.segments() > 1) state.add_scalar(committed_value);
+        .first = first,
+        .block_weights = options.output.block_weights,
+        .sums = instance_sums,
+        .committed_weights = committed_weights,
+    });
+    const committed_value = at_instance.value(pool, arena, eq);
+    state.add_scalar(committed_value);
     clock.lap(.outputs);
 
     const claim = prove_layers(witness_built, pool, arena, state, .{
@@ -134,21 +140,14 @@ pub fn prove(
         .timings = options.timings,
     });
     clock = Clock.start(options.timings);
-    openings.outputs_count = 0;
-    if (shape.segments() > 1) {
-        open.open_outputs(arena, state, .{
-            .shape = shape,
-            .instance = instance,
-            .claim = first,
-            .words = words,
-        }, openings);
-    }
-    open.open_inputs(pool, arena, state, .{
+    open.open(pool, arena, state, .{
         .shape = shape,
         .committed = options.committed,
         .claim = claim,
-    }, openings);
-    assert(openings.inputs_count == shape.stack_log());
+        .eq = eq,
+        .at_instance = &at_instance,
+    }, opening);
+    assert(opening.point_count == shape.stack_log());
     clock.lap(.openings);
 }
 
@@ -204,21 +203,25 @@ pub const Clock = struct {
 };
 
 /// The most `prove` pushes on the arena for `shape`, on a pool of `worker_count` workers: the
-/// claims and the output words, then the largest of the output evaluation, the layers with their
-/// table, and the openings.
+/// claims, `eq`, and `AtInstance` buffers, then the largest of `AtInstance` construction, the
+/// layers with their table, and the opening.
 pub fn prove_arena_bytes(shape: Shape, worker_count: u32) u64 {
     assert(worker_count >= 1);
     assert(worker_count <= Pool.workers_max);
-    const slot_count = @as(u64, 1) << @intCast(shape.slot_log());
-    const base = arena_bytes(protocol.Claim, 3) + arena_bytes(E, slot_count);
-    const outputs = open.output_words_arena_bytes(shape);
+    const n = shape.n();
+    const slot_bits_count = @as(u64, 64) << @intCast(shape.slot_log());
+    const claims_bytes = arena_bytes(protocol.Claim, 3);
+    const base = claims_bytes + arena_bytes(E, n) + arena_bytes([2]E, n) +
+        arena_bytes(E, slot_bits_count);
+    const eq_peak = claims_bytes + eq_arena_bytes(shape.n_log);
+    const init_scratch = @max(open.step_sums_arena_bytes(), open.value_arena_bytes(worker_count));
     const rows = table.Tables.rows(shape);
     const pads = @as(u64, table.row_words) << @intCast(shape.segment_log());
     const layers = arena_bytes(u64, rows * table.row_words) +
         arena_bytes(u64, rows * table.row_words / 2) + arena_bytes(u64, pads) +
         layer.arena_bytes(shape, worker_count);
-    const openings = open.arena_bytes(shape, worker_count);
-    const result = base + @max(outputs, layers, openings);
+    const opening = open.arena_bytes(shape, worker_count);
+    const result = @max(eq_peak, base + @max(init_scratch, layers, opening));
     assert(result > base);
     return result;
 }
@@ -248,7 +251,7 @@ pub fn eq_arena_bytes(variables: u32) u64 {
 }
 
 /// Every layer, from the first claim in `claims[0]`, the others taking turns: returns the last
-/// claim. The table the layers fold is pushed once, and released before the openings.
+/// claim. The table the layers fold is pushed once, and released before the opening.
 fn prove_layers(
     witness_built: *const Witness,
     pool: *Pool,
@@ -299,6 +302,5 @@ test {
     _ = @import("basis.zig");
     _ = @import("../kernels/keccak_gkr_power.zig");
     _ = @import("../kernels/keccak_gkr_rows.zig");
-    _ = @import("../kernels/keccak_gkr_slices.zig");
     _ = @import("../kernels/keccak_gkr_local.zig");
 }

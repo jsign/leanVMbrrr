@@ -1,9 +1,9 @@
 //! Proof transport and Fiat-Shamir.
 //!
-//! A proof is bytes read by two cursors until they meet: 16 bytes a scalar, 8 a word. The front
-//! cursor reads every absorbed value, in transcript order. The back cursor reads the Merkle
-//! openings from the end, a token at a time: a row, its words little-endian, or a 32-byte
-//! sibling, each the last bytes left. An opening is the rows at the distinct positions,
+//! A proof is bytes read by two cursors until they meet: 24 bytes a scalar, 32 a digest, 8 a
+//! word. The front cursor reads every absorbed value, in transcript order. The back cursor reads
+//! the Merkle openings from the end, a token at a time: a row, its words little-endian, or a
+//! 32-byte sibling, each the last bytes left. An opening is the rows at the distinct positions,
 //! ascending, then each sibling no path gives, bottom level first, left to right.
 //!
 //! The sponge itself is `src/sponge.zig`, which the prover shares.
@@ -24,7 +24,6 @@ const E = field.E;
 const K = field.K;
 const Digest = keccak.Digest;
 const Sponge = sponge_file.Sponge;
-const grinding_bits = sponge_file.grinding_bits;
 const MerklePath = merkle_file.MerklePath;
 const Node = merkle_file.Node;
 const Error = verifier.Error;
@@ -181,15 +180,31 @@ pub const Transcript = struct {
     }
 
     fn next(transcript: *Transcript) Error!E {
-        const low = try transcript.word_front();
-        const high = try transcript.word_front();
-        const value: E = .{ .c0 = low.word, .c1 = high.word };
+        const c0 = try transcript.word_front();
+        const c1 = try transcript.word_front();
+        const c2 = try transcript.word_front();
+        const value: E = .{ .c0 = c0.word, .c1 = c1.word, .c2 = c2.word };
         if (transcript.scalars) |buffer| {
             assert(transcript.scalars_count < buffer.len);
             buffer[transcript.scalars_count] = value;
         }
         transcript.scalars_count += 1;
         return value;
+    }
+
+    /// A digest, its four words, observed and recorded as its two halves. Upstream: `next_digest`.
+    pub fn next_digest(transcript: *Transcript) Error!Digest {
+        const bytes = try transcript.take_front(keccak.digest_bytes);
+        const digest: Digest = .{ .bytes = bytes[0..keccak.digest_bytes].* };
+        for (digest.halves()) |half| {
+            if (transcript.scalars) |buffer| {
+                assert(transcript.scalars_count < buffer.len);
+                buffer[transcript.scalars_count] = half;
+            }
+            transcript.scalars_count += 1;
+            transcript.sponge.observe(half);
+        }
+        return digest;
     }
 
     pub fn next_scalar(transcript: *Transcript) Error!E {
@@ -204,7 +219,7 @@ pub const Transcript = struct {
     }
 
     /// The nonce is absorbed with its own tag, and the permutation that draws the next challenge
-    /// must leave its third lane with the low `bits` bits zero. A grind of zero bits is nothing:
+    /// must leave its fourth lane with the low `bits` bits zero. A grind of zero bits is nothing:
     /// no nonce, no permutation.
     pub fn grind_check(transcript: *Transcript, bits: u32) Error!void {
         assert(bits <= sponge_file.security_bits);
@@ -218,17 +233,17 @@ pub const Transcript = struct {
 
     pub const MerkleOptions = struct {
         root: *const Digest,
-        block_length: u64,
+        height: u32,
         queries: []const u64,
         row_words: u32,
         leaf_words: u32,
     };
 
-    /// The leaves at `queries` in a tree of `block_length` leaves, authenticated against `root`:
+    /// The leaves at `queries` in a tree of `2^height` leaves, authenticated against `root`:
     /// each leaf is `leaf_words - row_words` zeros, then the row the proof carries. A replay
-    /// hashes too, to record the paths. Every query is below `block_length`.
+    /// hashes too, to record the paths. Every query is below `2^height`.
     pub fn merkle(transcript: *Transcript, options: MerkleOptions) Error![]const MerklePath {
-        const height = try multilinear.log2_strict(options.block_length);
+        const height = options.height;
         assert(height <= height_max);
         assert(options.row_words <= options.leaf_words);
         assert(options.leaf_words <= leaf_words_max);
@@ -277,8 +292,7 @@ pub const Transcript = struct {
         eq_factor: ?E,
     };
 
-    /// `target` takes `q(X) := c0 + c1 X + c2 X^2 + ...`, after the round's grind: the round's
-    /// error is the degree of the whole round polynomial, eq factor included, over `|E|`.
+    /// `target` takes `q(X) := c0 + c1 X + c2 X^2 + ...`.
     pub fn sumcheck_round_poly(
         transcript: *Transcript,
         options: RoundOptions,
@@ -286,7 +300,6 @@ pub const Transcript = struct {
     ) Error!void {
         assert(target.len >= 2);
         assert(target.len <= round_coefficients_max);
-        const count: u32 = @intCast(target.len);
         if (options.eq_factor) |eq_factor| {
             // `(1 + r) q(0) + r q(1) == claim`. The transcript contains c1, c2, c3 ...
             const tail = target[1..];
@@ -299,8 +312,6 @@ pub const Transcript = struct {
             try transcript.next_scalars(tail);
             target[1] = options.claim.add(field.sum(tail));
         }
-        const degree = count - 1 + @intFromBool(options.eq_factor != null);
-        try transcript.grind_check(grinding_bits(degree));
     }
 
     /// The cursors meet, nothing of the proof left unread: what the walk read.
@@ -477,20 +488,22 @@ pub fn grind_scalars(bits: u32) u32 {
     return result;
 }
 
-/// The scalars a sumcheck reads: a round sends all its coefficients but one, then grinds for
-/// its degree, the eq factor included.
-pub fn sumcheck_scalars(shape: struct { rounds: u32, count: u32, eq_factor: bool }) u32 {
+/// The scalars a sumcheck reads: each round sends all its coefficients but one.
+pub fn sumcheck_scalars(shape: struct { rounds: u32, count: u32 }) u32 {
     assert(shape.count >= 2);
     assert(shape.count <= round_coefficients_max);
-    const degree = shape.count - 1 + @intFromBool(shape.eq_factor);
-    return shape.rounds * (shape.count - 1 + grind_scalars(grinding_bits(degree)));
+    return shape.rounds * (shape.count - 1);
 }
 
 test "verifier: a transcript reads its stream once and binds it" {
     const gpa = std.testing.allocator;
     const storage = try gpa.create(ReadStorage);
     defer gpa.destroy(storage);
-    const stream = [_]E{ .{ .c0 = 3, .c1 = 4 }, .{ .c0 = 5, .c1 = 6 }, .{ .c0 = 7, .c1 = 8 } };
+    const stream = [_]E{
+        .{ .c0 = 3, .c1 = 4, .c2 = 5 },
+        .{ .c0 = 6, .c1 = 7, .c2 = 8 },
+        .{ .c0 = 9, .c1 = 10, .c2 = 11 },
+    };
     const proof = std.mem.sliceAsBytes(&stream);
     var scalars_a: [4]E = undefined;
     var scalars_b: [4]E = undefined;
@@ -510,7 +523,7 @@ test "verifier: a transcript reads its stream once and binds it" {
 
     // A sumcheck round without an eq factor reads c0 and c2, and derives c1 from the claim.
     var message: [3]E = undefined;
-    const claim: E = .{ .c0 = 9, .c1 = 9 };
+    const claim: E = .{ .c0 = 9, .c1 = 9, .c2 = 9 };
     try transcript.sumcheck_round_poly(.{ .claim = claim, .eq_factor = null }, &message);
     try std.testing.expect(message[0].equal(stream[0]));
     try std.testing.expect(message[2].equal(stream[1]));
@@ -521,7 +534,7 @@ test "verifier: a transcript reads its stream once and binds it" {
     // With one, it reads c1 and c2, and `(1 + r) q(0) + r q(1)` is the claim.
     var second: Transcript = undefined;
     second.init(proof, &options_b);
-    const r: E = .{ .c0 = 11, .c1 = 2 };
+    const r: E = .{ .c0 = 11, .c1 = 2, .c2 = 3 };
     try second.sumcheck_round_poly(.{ .claim = claim, .eq_factor = r }, &message);
     try std.testing.expect(message[1].equal(stream[0]));
     const weighted = E.one.add(r).multiply(multilinear.poly_eval(&message, E.zero))
@@ -537,7 +550,7 @@ test "verifier: a transcript reads its stream once and binds it" {
     try std.testing.expectEqual(3, read.scalars.len);
     try std.testing.expectError(error.ProofExhausted, transcript.merkle(.{
         .root = &Digest.zero,
-        .block_length = 4,
+        .height = 2,
         .queries = &.{0},
         .row_words = 1,
         .leaf_words = 1,
@@ -645,7 +658,7 @@ test "verifier: merkle reads the opening the doc gives" {
             });
             const paths = try transcript.merkle(.{
                 .root = &levels[height][0],
-                .block_length = n,
+                .height = height,
                 .queries = queries,
                 .row_words = 2,
                 .leaf_words = 3,
@@ -673,7 +686,7 @@ test "verifier: merkle reads the opening the doc gives" {
                 });
                 const res = transcript.merkle(.{
                     .root = &levels[height][0],
-                    .block_length = n,
+                    .height = height,
                     .queries = queries,
                     .row_words = 2,
                     .leaf_words = 3,
@@ -687,7 +700,7 @@ test "verifier: merkle reads the opening the doc gives" {
                 });
                 _ = try transcript.merkle(.{
                     .root = &levels[height][0],
-                    .block_length = n,
+                    .height = height,
                     .queries = queries,
                     .row_words = 2,
                     .leaf_words = 3,
@@ -704,7 +717,7 @@ test "verifier: merkle reads the opening the doc gives" {
                 });
                 try std.testing.expectError(error.ProofExhausted, transcript.merkle(.{
                     .root = &levels[height][0],
-                    .block_length = n,
+                    .height = height,
                     .queries = queries,
                     .row_words = 2,
                     .leaf_words = 3,
@@ -720,7 +733,7 @@ test "verifier: merkle reads the opening the doc gives" {
                 });
                 _ = try transcript.merkle(.{
                     .root = &levels[height][0],
-                    .block_length = n,
+                    .height = height,
                     .queries = queries,
                     .row_words = 2,
                     .leaf_words = 3,
@@ -759,7 +772,7 @@ test "verifier: merkle rejects a leaf with a nonzero left out word" {
         const queries = [1]u64{q};
         const res = transcript.merkle(.{
             .root = &root,
-            .block_length = 2,
+            .height = 1,
             .queries = &queries,
             .row_words = 2,
             .leaf_words = 3,

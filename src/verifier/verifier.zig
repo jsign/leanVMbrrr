@@ -1,9 +1,6 @@
 //! The native verifier of leanVM execution proofs: single threaded, plain integer arithmetic, and
 //! no allocation.
 //!
-//! Kept close enough to upstream's to read side by side: the same functions, in the same order,
-//! with the same constants, and the same order of transcript operations, which is the protocol.
-//!
 //! One walk of the protocol serves two entry points. `verify_execution` checks the proof.
 //! `replay_unchecked` reads the same `Summary` out of it and checks nothing: every check it
 //! leaves out is behind `Transcript.checked`.
@@ -48,14 +45,11 @@ pub const derive_config = whir.derive_config;
 pub const whir_queries = whir.whir_queries;
 pub const subspace_roots = whir.subspace_roots;
 pub const stack_offsets = multilinear.stack_offsets;
-pub const bus_grinding_bits = bus.bus_grinding_bits;
 pub const min_execution_stacked_log = layout.min_execution_stacked_log;
-pub const grinding_bits = sponge.grinding_bits;
 pub const rate_scalars = sponge.rate_scalars;
 pub const security_bits = sponge.security_bits;
 
-/// Why a proof was rejected. The names are upstream's `VerifierError`. Its `GkrLayer` carries the
-/// layer whose children do not match its sumcheck, which a walk leaves in `Memory.diagnostics`.
+/// Why a proof was rejected. Upstream: `VerifierError`.
 pub const VerifierError = error{
     MultilinearSize,
     NotPowerOfTwo,
@@ -71,14 +65,12 @@ pub const VerifierError = error{
     AnnouncedTableSizes,
     WhirShape,
     QueryCountLadder,
-    InducedBasisDimensions,
     WhirFinalQuery,
     WhirTerminal,
     WhirNoTerminalLevel,
     KeccakProduct,
     KeccakLayer,
-    KeccakOutputOpening,
-    KeccakInputOpening,
+    KeccakOpening,
     AnnouncedHighLimb,
     PcsInverseRate,
     CommittedSize,
@@ -86,37 +78,23 @@ pub const VerifierError = error{
     BytecodeShape,
 };
 
-/// A verdict of upstream's, or `LimitExceeded`, which is no verdict: the statement is larger
-/// than the memory its caller configured, and it was refused before any work.
 pub const Error = VerifierError || error{LimitExceeded};
 
-/// What the caller sizes a `Memory` for.
 pub const Limits = struct {
-    /// The largest bytecode a walk takes, as a log of its instructions. The eq table of the
-    /// high coordinates of the stacked bytecode's point grows with it.
     bytecode_log_max: u32 = 24,
 };
 
 pub const Diagnostics = struct {
-    /// The layer of the bus GKR that `error.GkrLayer` names, counted from the leaves. Zero when
-    /// the last walk met no such error.
     gkr_layer: u32,
 };
 
-/// The weight a claim puts on the stack, and the value it claims for it. Upstream boxes a
-/// closure per claim.
 pub const StackClaim = struct {
     weight: Weight,
     value: E,
 
     pub const Weight = union(enum) {
-        /// The eq weight of a point of the whole stack.
         eq: []const E,
-        /// A column's claim at its placement: the eq weight of its point, then of the bits of
-        /// its index above its window.
         placed: struct { placement: Placement, point: []const E },
-        /// The ring-switched claim. Under a placement it is supported on that region of the
-        /// stack, so its weight carries the placement's selector.
         ring_switch: struct { placement: ?Placement, ring: *const RingSwitch },
     };
 
@@ -140,30 +118,15 @@ pub const StackClaim = struct {
     }
 };
 
-/// The claims a walk puts on the stack: the ring-switched one, every committed column's, and
-/// the OOD sample's.
 const stack_claims_walk_max = 1 + bus.column_claims_max + 1;
 
 comptime {
     assert(stack_claims_walk_max <= constants.stacked_claims_max);
-    assert(@sizeOf(E) == 16);
+    assert(@sizeOf(E) == 24);
+    assert(keccak_gkr.output_words <= constants.keccak_input_base);
+    assert(constants.keccak_input_base + keccak_gkr.input_words <= 1 << constants.keccak_word_bits);
 }
 
-/// Everything a walk works in. The caller owns it, sizes it once with `size`, and may reuse it
-/// for any number of walks, one at a time.
-///
-/// Every array's bound is a protocol limit, so no proof asks for more:
-///
-/// - `stack_claims`, `scales`: `constants.stacked_claims_max`.
-/// - `ood_point`: `constants.stack_log_max`, the committed variables.
-/// - `public_point`: `constants.memory_log_max`. `instance`: `constants.table_log_max`.
-/// - `bus`, `keccak`, `whir`: see their `Memory`.
-/// - `read_storage`, `read_scalars`: where `Summary.read` lives without allocation.
-/// - `bytecode_weights_low`: `bytecode.block_words`, the eq table of the low coordinates of the
-///   stacked bytecode's point.
-///
-/// One bound is the caller's: `bytecode_weights_high`, the eq table of the high coordinates,
-/// holds `2^(limits.bytecode_log_max + bus_bits - block_log)` elements past the struct.
 pub const Memory = struct {
     limits: Limits,
     diagnostics: Diagnostics,
@@ -175,8 +138,8 @@ pub const Memory = struct {
     scales: [constants.stacked_claims_max]E,
     ood_point: [constants.stack_log_max]E,
     public_point: [constants.memory_log_max]E,
-    /// The point of the steps of a Keccak batch proved alone.
     instance: [constants.table_log_max]E,
+    keccak_output_weights: [keccak_gkr.bits]E,
     bus: bus.Memory,
     keccak: keccak_gkr.Memory,
     ring: RingSwitch,
@@ -186,7 +149,6 @@ pub const Memory = struct {
     bytecode_weights_low: [bytecode.block_words]E,
     bytecode_weights_high: []E,
 
-    /// The elements of the eq table of the high coordinates, at these limits.
     fn bytecode_weights_high_count(limits: Limits) u64 {
         assert(limits.bytecode_log_max <= constants.bytecode_log_max);
         const point_max = limits.bytecode_log_max + constants.bus_bits;
@@ -195,14 +157,12 @@ pub const Memory = struct {
         return result;
     }
 
-    /// The bytes a memory of these limits takes.
     pub fn size(limits: Limits) u64 {
         const tail = bytecode_weights_high_count(limits) * @sizeOf(E);
         assert(@sizeOf(Memory) % @alignOf(E) == 0);
         return @sizeOf(Memory) + tail;
     }
 
-    /// A memory in `buffer`, which holds `size(limits)` bytes and outlives it.
     pub fn init(buffer: []align(@alignOf(Memory)) u8, limits: Limits) *Memory {
         assert(buffer.len >= size(limits));
         const memory: *Memory = @ptrCast(buffer[0..@sizeOf(Memory)]);
@@ -226,8 +186,6 @@ pub const Memory = struct {
     }
 };
 
-/// The claims of a stacked opening and the powers that batch them, which is what the opening's
-/// terminal check evaluates. Upstream: the closure `evaluate_basis`.
 const StackBasis = struct {
     claims: []const StackClaim,
     scales: []const E,
@@ -251,12 +209,6 @@ const StackedOpening = struct {
     log_inv_rate: u64,
 };
 
-/// Discharge every claim on the committed stack in one opening: the same powers of one challenge
-/// batch the values into the target, and the weights into the basis WHIR evaluates at its
-/// terminal point.
-///
-/// The challenge is drawn right after the ring switch's map challenges, one verifier message
-/// under their one grind (`batch_grinding_bits`), so it takes no grind of its own.
 fn verify_stacked_opening(
     memory: *Memory,
     transcript: *Transcript,
@@ -280,31 +232,20 @@ fn verify_stacked_opening(
     }, .{ .context = &basis, .evaluate = StackBasis.evaluate });
 }
 
-/// An OOD sample, read right after its commitment: a grind of `bits`, a point `z` of the
-/// committed variables, which `point` takes, then the committed multilinear at `z`, which is
-/// returned. Its weight is the eq weight of `z`. Level 0's claim follows every other stacked
-/// claim.
-pub fn read_ood(transcript: *Transcript, bits: u32, point: []E) Error!E {
-    assert(bits > 0);
+/// The OOD sample read right after the root commitment. Upstream: `read_ood`.
+pub fn read_ood(transcript: *Transcript, point: []E) Error!E {
     assert(point.len <= constants.stack_log_max);
-    try transcript.grind_check(bits);
     transcript.samples(point);
     return transcript.next_scalar();
 }
 
-/// What a walk of the proof leaves behind, for a prover that proves this verification in turn.
 pub const Summary = struct {
-    /// The announced sizes: the memory's log size and each table's row count.
     log_memory: u32,
     table_rows: [layout.tables_count]u64,
     log_inv_rate: u32,
-    /// Where the bus's bytecode sumcheck leaves the stacked bytecode, `(zeta_low, r)`. Its value
-    /// there is the claim an aggregate defers.
     bytecode_point: [bus.bytecode_point_max]E,
     bytecode_point_count: u32,
-    /// The stream positions the Keccak reduction reads.
     keccak_scalars: Range,
-    /// What the walk read of the proof.
     read: Read,
 
     pub const Range = struct { start: u32, end: u32 };
@@ -328,38 +269,25 @@ pub const Summary = struct {
     }
 };
 
-/// The sizes that fix how many scalars the stream of an execution proof holds.
 pub const StreamShape = struct {
-    /// The depth of the bus's push side, which is how many layers its GKR walks.
     bus_depth: u32,
-    /// The log height of the tallest table, which is the rounds of the table sumcheck.
     table_log_height: u32,
     keccak: keccak_gkr.KeccakShape,
     stack_log: u32,
 };
 
-/// The scalars a walk reads from the stream of a proof of this shape, which is the length of the
-/// stream of every proof of this shape that verifies: the eight announced sizes, the root and
-/// its OOD sample, the bus, the tables, the Keccak reduction, the ring switch's grind, and the
-/// opening.
+/// Scalars recorded in `Read.scalars` for an execution proof of this shape.
 pub fn stream_scalars(shape: StreamShape) u32 {
     assert(shape.stack_log >= constants.stack_log_min);
     assert(shape.stack_log <= constants.stack_log_max);
-    const grind_scalars = transcript_file.grind_scalars;
     const announced = 2 + layout.tables_count;
-    const commitment = 2 + grind_scalars(constants.ood_grinding_bits) + 1;
-    const n_powers = layout.constraints_count + bus.trees_count;
-    const tables = grind_scalars(grinding_bits(n_powers - 1)) +
-        bus.table_stream_scalars(shape.table_log_height);
+    // Root recorded as 2 scalar halves + 1 OOD value.
+    const commitment = 3;
+    const tables = bus.table_stream_scalars(shape.table_log_height);
     return announced + commitment + bus.stream_scalars(shape.bus_depth) + tables +
-        keccak_gkr.stream_scalars(shape.keccak) + grind_scalars(constants.batch_grinding_bits) +
-        whir.stream_scalars(shape.stack_log);
+        keccak_gkr.stream_scalars(shape.keccak) + whir.stream_scalars(shape.stack_log);
 }
 
-/// No execution proof that verifies has a longer stream: every size at the largest a proof
-/// announces, and the stack at the size whose opening reads the most. The verifier needs no
-/// such bound, because a decoded proof reads its stream out of its bytes. A prover's stream
-/// buffer does.
 pub const stream_scalars_max: u32 = blk: {
     @setEvalBranchQuota(100_000);
     var max: u32 = 0;
@@ -374,8 +302,35 @@ pub const stream_scalars_max: u32 = blk: {
     break :blk max;
 };
 
-/// Verify that `proof` shows an execution of `bytecode` (the stacked bytecode multilinear) on the
-/// 256-bit `public_input`. The summary lives in `memory`, until its next walk.
+/// Wire bytes read from the front cursor for an execution proof of this shape: 24 bytes per
+/// scalar, 32 bytes per Merkle root.
+pub fn stream_bytes(shape: StreamShape) u32 {
+    assert(shape.stack_log >= constants.stack_log_min);
+    assert(shape.stack_log <= constants.stack_log_max);
+    const announced = 2 + layout.tables_count;
+    const tables = bus.table_stream_scalars(shape.table_log_height);
+    const scalar_count = announced + 1 + bus.stream_scalars(shape.bus_depth) + tables +
+        keccak_gkr.stream_scalars(shape.keccak);
+    const bytes = scalar_count * @sizeOf(E) + keccak.digest_bytes +
+        whir.stream_bytes(shape.stack_log);
+    assert(bytes <= stream_scalars(shape) * @sizeOf(E));
+    return bytes;
+}
+
+pub const stream_bytes_max: u32 = blk: {
+    @setEvalBranchQuota(100_000);
+    var max: u32 = 0;
+    for (constants.stack_log_min..constants.stack_log_max + 1) |stack_log| {
+        max = @max(max, stream_bytes(.{
+            .bus_depth = bus.depth_max,
+            .table_log_height = constants.table_log_max,
+            .keccak = .{ .log_steps = constants.table_log_max, .depth = constants.keccak_depth },
+            .stack_log = stack_log,
+        }));
+    }
+    break :blk max;
+};
+
 pub fn verify_execution(
     memory: *Memory,
     program: *const Bytecode,
@@ -388,14 +343,6 @@ pub fn verify_execution(
     return walk(memory, program, options);
 }
 
-/// NOT a verification: the `Summary` of `proof`, read out without checking it. An invalid proof
-/// is accepted.
-///
-/// For a prover that reads its guest's witness out of a proof the guest then verifies in full.
-/// It walks the same transcript as `verify_execution` and leaves out every check: the sumcheck,
-/// GKR, constraint, Keccak and WHIR terminal identities, the bus count's nonzero check, the proof
-/// of work, the bytecode evaluation and the Merkle roots. It still fails on a proof it cannot
-/// walk: announced sizes out of range, or a proof that ends early or has bytes left over.
 pub fn replay_unchecked(
     memory: *Memory,
     program: *const Bytecode,
@@ -408,7 +355,6 @@ pub fn replay_unchecked(
     return walk(memory, program, options);
 }
 
-/// The shape of a batch of Keccak permutations proved alone, and the IV of its transcript.
 pub const KeccakBatch = struct {
     fiat_shamir_iv: *const [32]u8,
     log_steps: u64,
@@ -442,14 +388,6 @@ fn batch_shape(batch: KeccakBatch) Error!BatchShape {
     return .{ .shape = shape, .stack_log = stack_log };
 }
 
-/// Exposed for the Keccak reduction's benchmark and tests: a batch of `2^log_steps` permutations
-/// proved alone, a state committed every `depth` rounds, the committed states the stack's first
-/// words and zero past their last lane.
-///
-/// The proof is the commitment root and its OOD sample, the output lanes claimed at a challenge
-/// point, the reduction, then the ring switch and its opening, as in an execution proof. Its
-/// public input is the shape, the words `log_steps`, `depth`, `log_inv_rate` and zero, so a proof
-/// of one shape verifies for no other.
 pub fn verify_keccak_batch(memory: *Memory, batch: KeccakBatch, proof: []const u8) Error!void {
     const validated = try batch_shape(batch);
     const shape = validated.shape;
@@ -469,27 +407,27 @@ pub fn verify_keccak_batch(memory: *Memory, batch: KeccakBatch, proof: []const u
         .storage = &memory.read_storage,
         .scalars = null,
     });
-    var halves: [2]E = undefined;
-    try transcript.next_scalars(&halves);
-    const root = Digest.from_halves(halves);
+    const root = try transcript.next_digest();
     const ood_point = memory.ood_point[0..stack_log];
-    const ood_value = try read_ood(&transcript, constants.ood_grinding_bits, ood_point);
-    // The instance pins the committed middle states, a multilinear identity of degree
-    // `log_steps` in it.
-    try transcript.grind_check(grinding_bits(shape.log_steps));
+    const ood_value = try read_ood(&transcript, ood_point);
     const instance = memory.instance[0..shape.log_steps];
     transcript.samples(instance);
-    var output: [keccak.state_lanes]E = undefined;
-    try transcript.next_scalars(&output);
-    const openings = try keccak_gkr.verify_keccak(
-        &memory.keccak,
-        &transcript,
-        shape,
-        .{ .instance = instance, .output = &output },
-    );
-    try ring_switch.ring_switch(&memory.ring, &transcript, .{
-        .point = openings.inputs.point,
-        .s = openings.inputs.slices,
+    var lane_challenges: [keccak_gkr.lane_bits]E = undefined;
+    transcript.samples(&lane_challenges);
+    var lane_weights: [1 << keccak_gkr.lane_bits]E = undefined;
+    multilinear.eq_kernel(&lane_challenges, &lane_weights);
+    const output_value = try transcript.next_scalar();
+    keccak_gkr.output_weights(lane_weights[0..keccak.state_lanes], &memory.keccak_output_weights);
+    const opening = try keccak_gkr.verify_keccak(&memory.keccak, &transcript, shape, .{
+        .instance = instance,
+        .output = &memory.keccak_output_weights,
+        .output_value = output_value,
+        .inputs = &.{},
+        .input_value = E.zero,
+    });
+    ring_switch.ring_switch(&memory.ring, &transcript, .{
+        .point = opening.point,
+        .s = opening.slices,
     });
 
     memory.stack_claims_count = 0;
@@ -497,9 +435,6 @@ pub fn verify_keccak_batch(memory: *Memory, batch: KeccakBatch, proof: []const u
         .weight = .{ .ring_switch = .{ .placement = null, .ring = &memory.ring } },
         .value = memory.ring.target,
     });
-    if (openings.outputs) |outputs| {
-        memory.stack_claim_push(.{ .weight = .{ .eq = outputs.point }, .value = outputs.value });
-    }
     memory.stack_claim_push(.{ .weight = .{ .eq = ood_point }, .value = ood_value });
     const states: u64 = @as(u64, keccak.state_lanes) * shape.segments();
     const lanes = layout.committed_lanes(states << @intCast(shape.log_steps), stack_log);
@@ -515,7 +450,6 @@ pub fn verify_keccak_batch(memory: *Memory, batch: KeccakBatch, proof: []const u
 const Walk = struct { public_input: *const [32]u8, proof: []const u8, checked: bool };
 
 fn walk(memory: *Memory, program: *const Bytecode, options: Walk) Error!*const Summary {
-    // A statement the memory was not sized for is refused before any work.
     const bytecode_log_limit = memory.limits.bytecode_log_max + constants.bus_bits;
     if (program.len() > @as(u64, 1) << @intCast(bytecode_log_limit)) return error.LimitExceeded;
     memory.diagnostics = .{ .gkr_layer = 0 };
@@ -534,11 +468,9 @@ fn walk(memory: *Memory, program: *const Bytecode, options: Walk) Error!*const S
     assert(stack_log >= constants.stack_log_min);
     assert(stack_log <= constants.stack_log_max);
 
-    var halves: [2]E = undefined;
-    try transcript.next_scalars(&halves);
-    const root = Digest.from_halves(halves);
+    const root = try transcript.next_digest();
     const ood_point = memory.ood_point[0..stack_log];
-    const ood_value = try read_ood(&transcript, constants.ood_grinding_bits, ood_point);
+    const ood_value = try read_ood(&transcript, ood_point);
 
     try bus.verify_bus_balance(&memory.bus, &memory.layout, &transcript, .{
         .claims = &memory.column_claims,
@@ -546,10 +478,10 @@ fn walk(memory: *Memory, program: *const Bytecode, options: Walk) Error!*const S
     });
     try walk_tables(memory, &transcript);
     try walk_public_input(memory, &transcript, &public_input);
-    const inputs = try walk_keccak(memory, &transcript);
-    try ring_switch.ring_switch(&memory.ring, &transcript, .{
-        .point = inputs.point,
-        .s = inputs.slices,
+    const opening = try walk_keccak(memory, &transcript);
+    ring_switch.ring_switch(&memory.ring, &transcript, .{
+        .point = opening.point,
+        .s = opening.slices,
     });
     walk_stack_claims(memory, .{ .eq = ood_point }, ood_value);
     try verify_stacked_opening(memory, &transcript, &.{
@@ -570,7 +502,6 @@ fn walk(memory: *Memory, program: *const Bytecode, options: Walk) Error!*const S
     return summary;
 }
 
-/// 8] The bus's bytecode claim, last: a pass over the bytecode.
 fn walk_bytecode(memory: *Memory, program: *const Bytecode, checked: bool) Error!void {
     const bytecode_point = memory.bus.bytecode_point_slice();
     assert(bytecode_point.len >= constants.bus_bits);
@@ -582,14 +513,12 @@ fn walk_bytecode(memory: *Memory, program: *const Bytecode, checked: bool) Error
     if (!value.equal(memory.bus.bytecode_value)) return error.BytecodeValue;
 }
 
-/// 1] The announced sizes: the memory's log size, each table's row count, and the rate, which
-/// is returned. They size the layout, which `memory` takes.
 fn walk_announced(memory: *Memory, transcript: *Transcript, program: *const Bytecode) Error!u64 {
     const tables_count = layout.tables_count;
     var announced: [2 + tables_count]E = undefined;
     try transcript.next_scalars(&announced);
     for (announced) |value| {
-        if (value.c1 != 0) return error.AnnouncedHighLimb;
+        if (value.c1 != 0 or value.c2 != 0) return error.AnnouncedHighLimb;
     }
     const log_memory = announced[0].c0;
     const table_rows = &memory.summary.table_rows;
@@ -605,14 +534,9 @@ fn walk_announced(memory: *Memory, transcript: *Transcript, program: *const Byte
     return log_inverse_rate;
 }
 
-/// 4] The table sumcheck, proving the target the trees' leaf claims derive and that constraints
-/// vanish. Every table takes a disjoint range of xi powers for its constraints, then one power
-/// per bus tree, shared by every table. The batch is degree `n_powers - 1` in xi. Every table
-/// column then has a claim at its table's point.
 fn walk_tables(memory: *Memory, transcript: *Transcript) Error!void {
     const n_constraints = layout.constraints_count;
     const n_powers = n_constraints + bus.trees_count;
-    try transcript.grind_check(grinding_bits(n_powers - 1));
     const xi = transcript.sample();
     var xi_powers: [n_powers]E = undefined;
     field.powers(xi, &xi_powers);
@@ -639,9 +563,6 @@ fn walk_tables(memory: *Memory, transcript: *Transcript) Error!void {
     assert(memory.column_claims.count == count_before + layout.table_columns_count);
 }
 
-/// 5] Binding the public input: each memory limb's claim is that limb's public line at the
-/// challenge, which the verifier evaluates itself, so the prover sends nothing. A line: numerator
-/// one, no grind.
 fn walk_public_input(
     memory: *Memory,
     transcript: *Transcript,
@@ -649,18 +570,19 @@ fn walk_public_input(
 ) Error!void {
     const public_challenge = transcript.sample();
     const halves = public_input.halves();
-    // Memory is committed.
     const variables = memory.layout.placements[layout.memory_0].?.variables;
     assert(variables >= constants.memory_log_min);
     assert(variables <= constants.memory_log_max);
     const public_point = memory.public_point[0..variables];
     @memset(public_point, E.zero);
     public_point[0] = public_challenge;
-    const public_pairs = [2][2]K{
+    const public_pairs = [3][2]K{
         .{ .{ .word = halves[0].c0 }, .{ .word = halves[1].c0 } },
         .{ .{ .word = halves[0].c1 }, .{ .word = halves[1].c1 } },
+        .{ .{ .word = halves[0].c2 }, .{ .word = halves[1].c2 } },
     };
-    for ([2]u32{ layout.memory_0, layout.memory_1 }, &public_pairs) |column, *pair| {
+    const cols = [3]u32{ layout.memory_0, layout.memory_1, layout.memory_2 };
+    for (cols, &public_pairs) |column, *pair| {
         var scratch: [2]E = undefined;
         const value = try multilinear.multilinear_eval(
             K,
@@ -670,42 +592,40 @@ fn walk_public_input(
     }
 }
 
-/// 6] The Keccak reduction, from the KECCAK table's claims on its output lanes, which are the
-/// reduction's claim on the permutation's output: they leave the batch, their columns having no
-/// placement. The summary takes the stream positions it reads, and the committed outputs' claim
-/// joins the columns'. Returns the input opening, which the ring switch takes.
-fn walk_keccak(memory: *Memory, transcript: *Transcript) Error!keccak_gkr.KeccakOpenings.Input {
+fn walk_keccak(memory: *Memory, transcript: *Transcript) Error!keccak_gkr.Opening {
     const summary = &memory.summary;
     const log_steps = memory.layout.table_log_heights[layout.op_keccak];
     assert(log_steps == memory.layout.keccak.log_steps);
     const values = memory.bus.table_evaluations(layout.op_keccak);
+    const out_values = values[layout.keccak_out..][0..keccak_gkr.output_words];
+    const in_values = values[layout.keccak_inw..][0..keccak_gkr.input_words];
+
     summary.keccak_scalars.start = transcript.scalars_count;
-    const openings = try keccak_gkr.verify_keccak(
+    var word_challenges: [constants.keccak_word_bits]E = undefined;
+    transcript.samples(&word_challenges);
+    var word_weights: [1 << constants.keccak_word_bits]E = undefined;
+    multilinear.eq_kernel(&word_challenges, &word_weights);
+    const w_out = word_weights[0..keccak_gkr.output_words];
+    const w_in = word_weights[constants.keccak_input_base..][0..keccak_gkr.input_words];
+    keccak_gkr.output_weights(w_out, &memory.keccak_output_weights);
+    const opening = try keccak_gkr.verify_keccak(
         &memory.keccak,
         transcript,
         memory.layout.keccak,
         .{
             .instance = memory.bus.table_point_slice(log_steps),
-            .output = values[layout.keccak_out..][0..keccak.state_lanes],
+            .output = &memory.keccak_output_weights,
+            .output_value = multilinear.dot(w_out, out_values),
+            .inputs = w_in,
+            .input_value = multilinear.dot(w_in, in_values),
         },
     );
     summary.keccak_scalars.end = transcript.scalars_count;
     assert(summary.keccak_scalars.start < summary.keccak_scalars.end);
-    if (openings.outputs) |outputs| {
-        memory.column_claims.push(.{
-            .column = layout.qkeccak,
-            .point = outputs.point,
-            .value = outputs.value,
-        });
-    }
-    return openings.inputs;
+    return opening;
 }
 
-/// 7] The claims of the stacked opening. The ring-switched claim is supported on q_keccak's
-/// region of the stack, so its weight carries the placement's selector, and it leads the batch,
-/// taking the first power. The OOD sample's claim follows every other.
 fn walk_stack_claims(memory: *Memory, ood_weight: StackClaim.Weight, ood_value: E) void {
-    // q_keccak is committed.
     const qkeccak = memory.layout.placements[layout.qkeccak].?;
     assert(memory.ring.point.len == qkeccak.variables);
     memory.stack_claims_count = 0;
@@ -736,8 +656,6 @@ test "verifier: verify_keccak_batch rejects an overflowing log_steps" {
         .log_inv_rate = constants.log_inv_rate_min,
     };
     try std.testing.expectError(error.CommittedSize, verify_keccak_batch(memory, batch, &.{}));
-    // The shape is checked before the proof is read: a batch too small, a depth that does not
-    // divide the rounds, a stack outside the window. A shape in the window reads the proof.
     const refused = [_][2]u64{
         .{ 8, 12 }, .{ 9, 0 }, .{ 9, 5 }, .{ 9, 48 }, .{ 9, 12 }, .{ 25, 12 }, .{ 26, 24 },
     };
@@ -763,7 +681,6 @@ test "verifier: a memory's size follows from its limits" {
         .bytecode_log_max = constants.bytecode_log_max,
     }));
     try std.testing.expectEqual(@sizeOf(Memory) + (1 << 14) * @sizeOf(E), Memory.size(.{}));
-    // The fixed part is what the protocol's limits come to.
     try std.testing.expect(@sizeOf(Memory) < 1 << 22);
 }
 

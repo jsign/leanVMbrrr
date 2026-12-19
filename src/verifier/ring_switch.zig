@@ -118,16 +118,12 @@ pub const RingSwitch = struct {
 /// Draw Phi once they are fixed, then take the target `T = sum_i x^i Phi(s_i)` against the
 /// MLE-friendly weight `W(u) = Phi(eq(point, u))`. `target` takes the target and what W is made
 /// of. `point` must outlive it.
-///
-/// One grind covers the map's challenges and the stacked opening's batching challenge, drawn
-/// next.
 pub fn ring_switch(
     target: *RingSwitch,
     transcript: *Transcript,
     claims: struct { point: []const E, s: *const [k_bits]E },
-) Error!void {
+) void {
     assert(claims.point.len <= point_max);
-    try transcript.grind_check(constants.batch_grinding_bits);
     var challenges: [2 * ring_map_width]E = undefined;
     transcript.samples(&challenges);
     const map: RingMap = .{
@@ -197,8 +193,12 @@ test "verifier: the ring weight on the cube is Phi of the eq kernel" {
 
 fn test_element(state: *u64) E {
     assert(state.* != 0);
-    state.* ^= state.* << 13;
-    state.* ^= state.* >> 7;
-    state.* ^= state.* << 17;
-    return .{ .c0 = state.*, .c1 = std.math.rotl(u64, state.*, 29) };
+    var limbs: [3]u64 = undefined;
+    for (&limbs) |*limb| {
+        state.* ^= state.* << 13;
+        state.* ^= state.* >> 7;
+        state.* ^= state.* << 17;
+        limb.* = state.*;
+    }
+    return .{ .c0 = limbs[0], .c1 = limbs[1], .c2 = limbs[2] };
 }

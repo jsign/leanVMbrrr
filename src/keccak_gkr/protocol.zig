@@ -4,7 +4,7 @@
 //!     value = sum over segments m, packs y, positions j, instances i of
 //!                 eq(point, (y, m)) * weights[j] * mu[i] * bit(y, j, i)
 //!
-//! Upstream: `crates/experimental_prover/keccak_gkr/src/protocol.rs`.
+//! Upstream: `crates/prover/keccak_gkr/src/protocol.rs`.
 
 const std = @import("std");
 const stdx = @import("../stdx.zig");
@@ -53,26 +53,22 @@ pub const Claim = struct {
     }
 };
 
-/// The first claim's weights: on the outputs at the caller's `instance` point, a random
-/// combination of the lanes as words, bit `z` of a word weighing `x^z`, at a random segment.
+/// The first claim's weights: on the outputs at the caller's `instance` point, with the caller's
+/// position `weights`, at a random segment.
 pub fn first_claim(target: *Claim, point: struct {
     instance: []const E,
     segment: []const E,
-    lane: *const [lane_bits]E,
+    weights: *const [bits]E,
 }) void {
     assert(point.instance.len > pack_bits);
     assert(point.segment.len <= segment_bits_max);
-    var lanes: [1 << lane_bits]E = undefined;
-    multilinear.eq_table_serial(point.lane, &lanes);
     multilinear.eq_table_serial(point.instance[0..pack_bits], &target.mu);
     const high = point.instance[pack_bits..];
     target.point_count = @intCast(high.len + point.segment.len);
     assert(target.point_count <= point_max);
     @memcpy(target.point[0..high.len], high);
     @memcpy(target.point[high.len..][0..point.segment.len], point.segment);
-    for (&target.weights, 0..) |*weight, j| {
-        weight.* = lanes[j / 64].multiply_k(.{ .word = @as(u64, 1) << @intCast(j % 64) });
-    }
+    target.weights = point.weights.*;
 }
 
 /// The instance weights of a claim made at the polynomial point `s`: each unit vector's embedding
@@ -124,5 +120,6 @@ test "keccak gkr: instance weights embed each unit vector at s" {
     for (weights, verifier_keccak.rmfe_embed) |weight, embedding| {
         try std.testing.expectEqual(@as(u64, embedding), weight.c0);
         try std.testing.expectEqual(0, weight.c1);
+        try std.testing.expectEqual(0, weight.c2);
     }
 }

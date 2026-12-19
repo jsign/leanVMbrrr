@@ -9,7 +9,7 @@
 //! round over each quad of them and, as a quadratic in that round's challenge, the round after
 //! (`Quad`), so the table is read once per two rounds.
 //!
-//! Upstream: `crates/experimental_prover/keccak_gkr/src/prover.rs` (`Layer::table`, `Round`,
+//! Upstream: `crates/prover/keccak_gkr/src/prover.rs` (`Layer::table`, `Round`,
 //! `Quad`, `Rows`, and the tail of `prove_layer`).
 
 const std = @import("std");
@@ -40,10 +40,10 @@ const Sumcheck = layer_file.Sumcheck;
 
 const bits = verifier_keccak.bits;
 const along = verifier_keccak.along;
-/// A row of the table: two words a position, laid out by word. Upstream: `ROW`.
-pub const row_words = 2 * bits;
-/// The sums a pass accumulates, unreduced: eight polynomials of six words. Upstream: `Sums`.
-const Sums = [8][6]u64;
+/// A row of the table: three words a position, laid out by word. Upstream: `ROW`.
+pub const row_words = 3 * bits;
+/// The sums a pass accumulates, unreduced: eight polynomials of nine words. Upstream: `Sums`.
+const Sums = [8][9]u64;
 /// The lanes of a row, each a run of 64 positions that `quad_sums` reads shifted.
 const lanes = bits / 64;
 /// The groups of a block position: the table's rows per block.
@@ -142,8 +142,8 @@ const Pass = struct { values: Pair, quad: ?Quad };
 pub const Round = struct {
     field: power.Field,
     basis: *const Basis,
-    /// Four words a position: `power.split_row` of the weights in the power basis.
-    weights: *[2 * row_words]u64,
+    /// Nine words a position: `power.split_row` of the weights in the power basis.
+    weights: *[3 * row_words]u64,
     constant: *[row_words]u64,
     sources: [lanes][2]u32,
 
@@ -152,7 +152,7 @@ pub const Round = struct {
         basis: *const Basis,
         s: E,
         kappa: E,
-        weights: *[2 * row_words]u64,
+        weights: *[3 * row_words]u64,
         constant: *[row_words]u64,
         scratch: *[row_words]u64,
     }) void {
@@ -160,7 +160,7 @@ pub const Round = struct {
         const claim = options.claim;
         target.weights = options.weights;
         target.constant = options.constant;
-        target.field = power.Field.init(basis.to_poly(options.s.power(128)));
+        target.field = power.Field.init(basis.to_poly(options.s.power(192)));
         target.basis = basis;
         for (claim.weights, 0..) |weight, index| {
             const j: u32 = @intCast(index);
@@ -198,7 +198,7 @@ const Writer = union(enum) {
     fill: struct { layer: *const Layer, maps: *const row_maps.RowMaps },
     /// Rows bound at one or three weights besides the first, from the rows of `source` laid out
     /// as `from`: the split constants of `eq` of the challenges, but its first entry.
-    fold: struct { source: []const u64, from: Rows, weights: []const [2]Element },
+    fold: struct { source: []const u64, from: Rows, weights: []const [3]Element },
 };
 
 /// A segment's rows from `r` on, into `rows`.
@@ -396,11 +396,12 @@ fn fill(pool: *Pool, arena: *Arena, round: *const Round, options: struct {
     defer arena.release(mark);
     var eq: [row_maps.RowMaps.group]E = undefined;
     multilinear.eq_table_serial(options.challenges, &eq);
-    var weights: [2][row_maps.RowMaps.group]u64 = undefined;
+    var weights: [3][row_maps.RowMaps.group]u64 = undefined;
     for (eq, 0..) |weight, q| {
         const polynomial = round.basis.to_poly(weight);
         weights[0][q] = polynomial[0];
         weights[1][q] = polynomial[1];
+        weights[2][q] = polynomial[2];
     }
     const maps = &arena.push(row_maps.RowMaps, 1)[0];
     maps.init(&round.field, &weights);
@@ -446,7 +447,7 @@ fn fold(pool: *Pool, arena: *Arena, round: *const Round, options: struct {
     var eq: [4]E = undefined;
     const weights_eq = eq[0 .. @as(u32, 1) << @intCast(options.challenges.len)];
     multilinear.eq_table_serial(options.challenges, weights_eq);
-    var weights: [3][2]Element = undefined;
+    var weights: [3][3]Element = undefined;
     for (weights[0 .. weights_eq.len - 1], weights_eq[1..]) |*constants, weight| {
         constants.* = power.split(&round.field, round.basis.to_poly(weight));
     }
@@ -637,7 +638,7 @@ pub fn arena_bytes(shape: witness.Shape, worker_count: u32) u64 {
 /// What a `Round` takes on the arena: the weights' split constants, the constant, and the
 /// weights in the power basis, which the split reads.
 pub fn round_arena_bytes() u64 {
-    const result = plan.arena_bytes(u64, 2 * row_words) + 2 * plan.arena_bytes(u64, row_words);
+    const result = plan.arena_bytes(u64, 3 * row_words) + 2 * plan.arena_bytes(u64, row_words);
     assert(result > 0);
     assert(result % Arena.alignment_bytes == 0);
     return result;

@@ -142,7 +142,6 @@ pub fn commit(
     target.log_n = shape.log_n;
     target.log_inv_rate = shape.log_inv_rate;
     context.state.add_root(&target.prover_data.root());
-    context.state.grind(constants.ood_grinding_bits);
     const low_point = target.ood_point[0..shape.log_n];
     context.state.samples(low_point);
     const value = ood_value(context.pool, context.arena, stack, low_point);
@@ -228,8 +227,6 @@ pub fn open(
     point_claims[claims.points.len] = committed.ood();
     check_claims(&.{ .log_n = log_n, .stack = stack, .points = point_claims, .ring = claims.ring });
 
-    // One grind covers the map's challenges and lambda: one verifier message.
-    context.state.grind(constants.batch_grinding_bits);
     var challenges: [ring_switch.map_challenges]E = undefined;
     context.state.samples(&challenges);
     var phi: [ring_switch.degree_e]E = undefined;
@@ -270,7 +267,7 @@ pub fn open(
         .lanes_count = lanes_count,
         .terms_count = shape.terms_count(),
     });
-    level0.init(stack, &.{ .terms = &terms, .a = memory.a }, &lanes_memory);
+    level0.init(context.pool, arena, stack, &.{ .terms = &terms, .a = memory.a }, &lanes_memory);
     whir.open(context, &config, &level0, lanes_top, &committed.prover_data, openings);
 }
 
@@ -370,6 +367,7 @@ const TestCase = struct {
         for (target.claims[0..target.claims_count]) |*claim| {
             claim.offset = reader.word();
             claim.low_point = reader.elements(reader.count());
+            _ = reader.element();
         }
         const ring_offset = reader.word();
         const ring_count = reader.count();
@@ -396,7 +394,7 @@ fn test_case_at(
     var pool: Pool = undefined;
     try pool.init(.{ .worker_count = resources.worker_count });
     defer pool.deinit();
-    const stream = try gpa.alloc(E, test_stream_max);
+    const stream = try gpa.alloc(u8, test_stream_max * @sizeOf(E));
     defer gpa.free(stream);
     var state: ProverState = undefined;
     state.init(.{
@@ -474,7 +472,7 @@ test "pcs: the OOD value is the padded stack's evaluation" {
     const stack = try gpa.alloc(K, 13 << lane_vars);
     defer gpa.free(stack);
     for (stack) |*word| word.* = .{ .word = testing.next_word(&random) };
-    const stream = try gpa.alloc(E, test_stream_max);
+    const stream = try gpa.alloc(u8, test_stream_max * @sizeOf(E));
     defer gpa.free(stream);
     var state: ProverState = undefined;
     state.init(.{
@@ -499,8 +497,9 @@ test "pcs: the OOD value is the padded stack's evaluation" {
         }
         naive = naive.add(weight.multiply_k(word));
     }
-    const sent = state.stream_slice();
-    try std.testing.expect(naive.equal(sent[sent.len - 1]));
+    const sent = state.stream_bytes();
+    const got = E.from_bytes(sent[sent.len - @sizeOf(E) ..][0..@sizeOf(E)]);
+    try std.testing.expect(naive.equal(got));
     arena.release(.{ .used = 0 });
 }
 
@@ -643,7 +642,7 @@ test "pcs: the projected lane rounds match the dense rounds" {
         for ([_]u64{ 0, qkeccak }) |offset| {
             if (offset + qkeccak > stack.len) continue;
             const resources: TestResources = .{ .arena = &arena, .pool = &pool, .random = &random };
-            try test_projected_rounds(gpa, resources, &.{
+            try test_projected_rounds(resources, &.{
                 .stack = stack,
                 .lane_vars = lane_vars,
                 .qkeccak_vars = qkeccak_vars,
@@ -669,11 +668,7 @@ const TestWeights = struct {
     rings: []const RingWeight,
 };
 
-fn test_projected_rounds(
-    gpa: std.mem.Allocator,
-    resources: TestResources,
-    case: *const TestProjected,
-) !void {
+fn test_projected_rounds(resources: TestResources, case: *const TestProjected) !void {
     const arena = resources.arena;
     const random = resources.random;
     assert(case.lane_vars >= basis.lane_vars_min);
@@ -701,58 +696,43 @@ fn test_projected_rounds(
         .lambdas = test_point(arena, random, claims.len),
         .rings = rings,
     };
-    // The reference: the stack and the weight coefficient by coefficient, lanes interleaved, the
-    // stack's absent ones zero.
-    const dense = try gpa.alloc(E, lane_block << constants.folding_factor_initial);
-    defer gpa.free(dense);
-    const f = try gpa.alloc(E, dense.len);
-    defer gpa.free(f);
-    const w = try gpa.alloc(E, dense.len);
-    defer gpa.free(w);
-    var reference = test_reference(arena, case, &weights, .{ .dense = dense, .f = f, .w = w });
-    var terms: basis.Terms = undefined;
-    var lanes: whir_lanes.LaneRounds = undefined;
-    test_lane_rounds(resources, case, &weights, .{ .terms = &terms, .lanes = &lanes });
-    for (0..constants.folding_factor_initial) |_| {
-        const alpha = testing.next_element(random);
-        const beta = testing.next_element(random);
-        const challenges: whir_lanes.FoldChallenges = .{ .alpha = alpha, .beta = beta };
-        const want = reference.table(resources.pool, arena);
-        const got = lanes.table(resources.pool, arena);
-        try testing.expect_elements(&want, &got);
-        reference.fold(resources.pool, arena, &challenges);
-        lanes.fold(resources.pool, arena, &challenges);
-    }
-    const lifted = arena.push(E, lane_block);
-    const p = arena.push(E, lane_block + constants.folding_factor_initial);
-    lanes.finish(resources.pool, arena, .{ .lane = p, .weight = lifted });
-    try testing.expect_elements(reference.f, p);
-    try testing.expect_elements(reference.w, lifted);
-}
-
-/// The dense rounds on the transposed stack and dense weight.
-fn test_reference(
-    arena: *Arena,
-    case: *const TestProjected,
-    weights: *const TestWeights,
-    memory: struct { dense: []E, f: []E, w: []E },
-) whir.Dense {
-    const stride = 1 << constants.folding_factor_initial;
-    assert(memory.f.len == memory.dense.len);
-    assert(memory.w.len == memory.dense.len);
+    const dense = arena.push(E, lane_block << constants.folding_factor_initial);
+    const f_init = arena.push(E, dense.len);
+    const w_init = arena.push(E, dense.len);
     test_dense_weight(arena, weights.claims, weights.lambdas, .{
         .weights = weights.rings,
         .offset = case.offset,
-    }, memory.dense);
-    test_transpose(K, case.stack, stride, memory.f);
-    test_transpose(E, memory.dense, stride, memory.w);
-    return .{
-        .f = memory.f,
-        .w = memory.w,
-        .stride = stride,
-        .buffers = whir.Dense.push_buffers(arena, memory.f.len, stride),
-        .folds = 0,
-    };
+    }, dense);
+    const stride = 1 << constants.folding_factor_initial;
+    test_transpose(K, case.stack, stride, f_init);
+    test_transpose(E, dense, stride, w_init);
+    var ref_f: []const E = f_init;
+    var ref_w: []const E = w_init;
+    const f_bufs = [2][]E{ arena.push(E, dense.len / 2), arena.push(E, dense.len / 4) };
+    const w_bufs = [2][]E{ arena.push(E, dense.len / 2), arena.push(E, dense.len / 4) };
+
+    var terms: basis.Terms = undefined;
+    var lanes: whir_lanes.LaneRounds = undefined;
+    test_lane_rounds(resources, case, &weights, .{ .terms = &terms, .lanes = &lanes });
+    for (0..constants.folding_factor_initial) |j| {
+        const r = testing.next_element(random);
+        const want = whir.round_msg_lsb(resources.pool, ref_f, ref_w);
+        const got = lanes.message();
+        try std.testing.expect(want.u_0.equal(got.u_0));
+        try std.testing.expect(want.u_2.equal(got.u_2));
+        const next_f = f_bufs[j % 2][0 .. ref_f.len / 2];
+        const next_w = w_bufs[j % 2][0 .. ref_w.len / 2];
+        whir.fold_lsb(resources.pool, ref_f, r, next_f);
+        whir.fold_lsb(resources.pool, ref_w, r, next_w);
+        ref_f = next_f;
+        ref_w = next_w;
+        lanes.fold(r);
+    }
+    const lifted = arena.push(E, lane_block);
+    const p = arena.push(E, lane_block);
+    lanes.finish(resources.pool, arena, .{ .lane = p, .weight = lifted });
+    try testing.expect_elements(ref_f, p);
+    try testing.expect_elements(ref_w, lifted);
 }
 
 /// The level-0 rounds on the factored weight.
@@ -788,5 +768,11 @@ fn test_lane_rounds(
         .lanes_count = @intCast(lanes_count),
         .terms_count = shape.terms_count(),
     });
-    target.lanes.init(case.stack, &.{ .terms = target.terms, .a = memory.a }, &lanes_memory);
+    target.lanes.init(
+        resources.pool,
+        arena,
+        case.stack,
+        &.{ .terms = target.terms, .a = memory.a },
+        &lanes_memory,
+    );
 }

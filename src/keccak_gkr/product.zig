@@ -10,7 +10,7 @@
 //! (`src/kernels/keccak_gkr_product.zig`), and only that sum meets the block's weight, as field
 //! elements. The packs' weights come last.
 //!
-//! Upstream: `crates/experimental_prover/keccak_gkr/src/prover.rs` (`Layer::pack_products`,
+//! Upstream: `crates/prover/keccak_gkr/src/prover.rs` (`Layer::pack_products`,
 //! `Layer::pack_products_buckets`), the arm that runs without GFNI.
 
 const std = @import("std");
@@ -78,7 +78,7 @@ pub fn polynomial(pool: *Pool, arena: *Arena, options: struct {
         .groups = groups,
         .tasks = tasks,
         .payloads = arena.push(Part, workers * bits),
-        .rows = arena.push(Part, workers * 128),
+        .rows = arena.push(Part, workers * 192),
         .sums = arena.push(Wide, workers * payload_bits),
     };
     @memset(job.sums, kernel.wide_zero);
@@ -103,13 +103,12 @@ fn reduce_sums(sums: []Wide, worker_count: u32, per_pack: [][product_bits]E) voi
     const first = sums[0..payload_bits];
     for (1..worker_count) |worker| {
         for (first, sums[worker * payload_bits ..][0..payload_bits]) |*sum, other| {
-            sum.* = .{ sum[0] ^ other[0], sum[1] ^ other[1] };
+            sum.* = .{ sum[0] ^ other[0], sum[1] ^ other[1], sum[2] ^ other[2] };
         }
     }
     for (per_pack, 0..) |*coefficients, q| {
         for (coefficients, first[48 * q ..][0..product_bits]) |*coefficient, sum| {
-            const reduced = kernels_field.reduce_e(sum);
-            coefficient.* = .{ .c0 = reduced[0], .c1 = reduced[1] };
+            coefficient.* = kernels_field.reduce_e(sum);
         }
     }
 }
@@ -120,7 +119,7 @@ pub fn arena_bytes(shape: witness.Shape, worker_count: u32) u64 {
     const workers: u64 = worker_count;
     const tasks = @as(u64, shape.segments()) * shape.n_blocks();
     const scratch = plan.arena_bytes(Part, workers * bits) +
-        plan.arena_bytes(Part, workers * 128) + plan.arena_bytes(Wide, workers * payload_bits);
+        plan.arena_bytes(Part, workers * 192) + plan.arena_bytes(Wide, workers * payload_bits);
     const result = plan.arena_bytes(kernel.Groups, 1) +
         plan.eq_arena_bytes(shape.pack_vars() + shape.segment_log() - packs_log) +
         plan.arena_bytes(E, tasks) + scratch;
@@ -145,7 +144,7 @@ const Job = struct {
         assert(range.end <= job.tasks.len);
         assert((@as(u64, worker) + 1) * payload_bits <= job.sums.len);
         const payloads = job.payloads[worker * bits ..][0..bits];
-        const rows = job.rows[worker * 128 ..][0..128];
+        const rows = job.rows[worker * 192 ..][0..192];
         const sums = job.sums[worker * payload_bits ..][0..payload_bits];
         const held = job.layer.witness.held();
         for (range.start..range.end) |task| {

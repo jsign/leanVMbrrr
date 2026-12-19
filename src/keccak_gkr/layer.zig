@@ -10,12 +10,11 @@
 //! 5. `beta`, which batches what that leaves into one claim, which the linear map takes to the
 //!    round's input.
 //!
-//! Upstream: `crates/experimental_prover/keccak_gkr/src/prover.rs` (`prove_layer`).
+//! Upstream: `crates/prover/keccak_gkr/src/prover.rs` (`prove_layer`).
 
 const std = @import("std");
 const stdx = @import("../stdx.zig");
 const field = @import("../field.zig");
-const sponge = @import("../sponge.zig");
 const multilinear = @import("../primitives/multilinear.zig");
 const verifier_keccak = @import("../verifier/keccak_gkr.zig");
 const ProverState = @import("../prover/transcript.zig");
@@ -41,7 +40,6 @@ const bits = verifier_keccak.bits;
 const local_bits = verifier_keccak.local_bits;
 const product_bits = verifier_keccak.product_bits;
 const along = verifier_keccak.along;
-const grinding_bits = sponge.grinding_bits;
 
 /// The bit positions' cube: a power of two that holds the 1600 of them.
 const cube = 1 << local_bits;
@@ -75,10 +73,9 @@ pub fn prove_layer(pool: *Pool, arena: *Arena, state: *ProverState, options: str
     state.add_scalars(&polynomial);
     clock.lap(.product);
 
-    // 2. `s`: the product polynomial has degree product_bits - 1. Bad event, probability
-    // `2^-64`: `s` in K (which holds every proper subfield) has no power basis. A verifier
-    // accepts any passing nonce, so the prover grinds on.
-    const s = state.grind_sample(grinding_bits(product_bits - 1), {}, outside_k);
+    // 2. `s`: `layer_point` maps every challenge to a generator of E, so its powers below 192
+    // form a basis without grinding.
+    const s = verifier_keccak.layer_point(state.sample());
     protocol.instance_weights(s, &next.mu);
     const kappa = field.sum(&next.mu);
     var sumcheck: Sumcheck = .{
@@ -110,8 +107,7 @@ pub fn prove_layer(pool: *Pool, arena: *Arena, state: *ProverState, options: str
     state.add_scalars(&t);
     clock.lap(.positions);
 
-    // 5. `beta`: the next claim is quadratic in it.
-    state.grind(grinding_bits(2));
+    // 5. `beta`.
     const beta = state.sample();
     assert(sumcheck.point_count == claim.point_count);
     next.point_count = sumcheck.point_count;
@@ -153,7 +149,7 @@ fn prove_packs(pool: *Pool, arena: *Arena, state: *ProverState, options: struct 
         .basis = basis,
         .s = options.s,
         .kappa = options.kappa,
-        .weights = &arena.push([2 * table.row_words]u64, 1)[0],
+        .weights = &arena.push([3 * table.row_words]u64, 1)[0],
         .constant = &arena.push([table.row_words]u64, 1)[0],
         .scratch = &arena.push([table.row_words]u64, 1)[0],
     });
@@ -186,12 +182,6 @@ pub fn arena_bytes(shape: witness_file.Shape, worker_count: u32) u64 {
     assert(result > per_pack);
     assert(worker_count >= 1);
     return result;
-}
-
-/// A challenge that lies outside K, so that its powers below 128 are a basis of E.
-fn outside_k(context: void, challenge: E) bool {
-    _ = context;
-    return challenge.c1 != 0;
 }
 
 /// The states a layer's passes walk: a task per segment and block held by the witness, the

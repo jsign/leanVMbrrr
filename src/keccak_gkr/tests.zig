@@ -1,7 +1,7 @@
 //! The reduction against upstream's: every case `oracle/src/bin/keccak_gkr.rs` exports, at one
 //! worker and at several; whole batch proofs through the verifier; and upstream's own tests.
 //!
-//! Upstream: `crates/stable_prover/keccak_gkr/src/tests.rs`, and the tests of `witness.rs`.
+//! Upstream: `crates/prover/keccak_gkr/src/tests.rs`, and the tests of `witness.rs`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -9,7 +9,6 @@ const stdx = @import("../stdx.zig");
 const constants = @import("../constants.zig");
 const field = @import("../field.zig");
 const keccak = @import("../keccak.zig");
-const sponge = @import("../sponge.zig");
 const multilinear = @import("../primitives/multilinear.zig");
 const positions = @import("../primitives/positions.zig");
 const testing = @import("../primitives/testing.zig");
@@ -27,27 +26,26 @@ const Digest = keccak.Digest;
 const Shape = reduction.Shape;
 const State = reduction.State;
 const Witness = reduction.Witness;
-const Openings = reduction.Openings;
+const Opening = reduction.Opening;
 const OutputClaim = reduction.OutputClaim;
 const Reader = testing.Reader;
-const grinding_bits = sponge.grinding_bits;
 
 const state_lanes = keccak.state_lanes;
 const bits = verifier_keccak.bits;
+const lane_bits = verifier_keccak.lane_bits;
 /// What a test's arena holds: the largest case's scratch, at the most workers a test runs.
 const arena_bytes = 64 * 1024 * 1024;
 /// The worker counts every case runs at: the proof's bytes are the same at each. Scalar field
 /// arithmetic is slow without optimization, so a Debug build runs fewer.
 const worker_counts: []const u32 = if (builtin.mode == .debug) &.{ 1, 3 } else &.{ 1, 3, 8 };
-/// The stream scalars before the reduction in a reduction case: the instance's nonce and the
-/// output lanes.
-const reduction_prefix = 1 + state_lanes;
-/// And in a batch proof: the root's two scalars and the OOD sample's nonce and value first.
-const batch_prefix = 4 + reduction_prefix;
+/// Stream bytes before the reduction in a reduction case: the output value alone (24 bytes).
+const reduction_prefix_bytes: u32 = @sizeOf(E);
+/// And in a batch proof: the 32-byte root, OOD value (24 bytes), and output value (24 bytes).
+const batch_prefix_bytes: u32 = 32 + 2 * @sizeOf(E);
 
 comptime {
-    assert(grinding_bits(constants.keccak_steps_log_min) > 0);
-    assert(constants.ood_grinding_bits > 0);
+    assert(reduction_prefix_bytes == 24);
+    assert(batch_prefix_bytes == 80);
 }
 
 /// One reduction case, read out of its vector.
@@ -59,10 +57,12 @@ const Case = struct {
     inputs: []const State,
     committed: []const K,
     instance: []const E,
-    lanes: *const [state_lanes]E,
+    lanes: *const [lane_bits]E,
+    block_weights: []const E,
+    value: E,
     stream: []const E,
-    outputs: ?[]const E,
-    inputs_point: []const E,
+    opening_point: []const E,
+    opening_slices: *const [64]E,
 
     fn read(reader: *Reader) Case {
         const instances = reader.word();
@@ -78,12 +78,12 @@ const Case = struct {
         case.inputs = @ptrCast(reader.words_slice(state_lanes * instances));
         case.committed = reader.elements_k(@as(u64, 1) << @intCast(shape.stack_log()));
         case.instance = reader.elements(shape.n_log);
-        case.lanes = reader.elements(state_lanes)[0..state_lanes];
+        case.lanes = reader.elements(lane_bits)[0..lane_bits];
+        case.block_weights = reader.elements(reader.count());
+        case.value = reader.element();
         case.stream = reader.elements(reader.count());
-        const has_outputs = reader.word();
-        const outputs = reader.elements(reader.count());
-        case.outputs = if (has_outputs == 1) outputs else null;
-        case.inputs_point = reader.elements(reader.count());
+        case.opening_point = reader.elements(reader.count());
+        case.opening_slices = reader.elements(64)[0..64];
         assert(case.inputs.len == instances);
         return case;
     }
@@ -160,25 +160,90 @@ const Built = struct {
     }
 };
 
-/// The scalars a stream needs for the reduction of `shape` and what precedes it, with room for a
-/// longer one to show as a failed comparison.
-fn stream_capacity(shape: Shape, prefix: u32) u32 {
-    const result = 2 * (prefix + verifier_keccak.stream_scalars(shape.keccak_shape()));
-    assert(result > prefix);
+/// Stream bytes capacity for the reduction of `shape` and `prefix_bytes`.
+fn stream_capacity_bytes(shape: Shape, prefix_bytes: u32) u32 {
+    const scalars = verifier_keccak.stream_scalars(shape.keccak_shape());
+    const result = 2 * (prefix_bytes + scalars * @sizeOf(E));
+    assert(result > prefix_bytes);
     return result;
 }
 
+/// Bit weights for a lane point: `lanes[j / 64] * x^(j % 64)`.
+fn lane_bit_weights(lane_point: *const [lane_bits]E, target: *[bits]E) void {
+    var lanes: [1 << lane_bits]E = undefined;
+    multilinear.eq_table_serial(lane_point, &lanes);
+    for (target, 0..) |*weight, j| {
+        weight.* = lanes[j / 64].multiply_k(.{ .word = @as(u64, 1) << @intCast(j % 64) });
+    }
+    assert(target[0].equal(lanes[0]));
+    assert(target.len == bits);
+}
+
+/// True output claim value for `inputs` at `instance` and `lane_point`.
+fn output_value_of_inputs(
+    gpa: std.mem.Allocator,
+    shape: Shape,
+    options: struct {
+        inputs: []const State,
+        instance: []const E,
+        lane_point: *const [lane_bits]E,
+    },
+) !E {
+    assert(options.instance.len == shape.n_log);
+    assert(options.inputs.len <= shape.n());
+    var lanes: [1 << lane_bits]E = undefined;
+    multilinear.eq_table_serial(options.lane_point, &lanes);
+    const eq = try gpa.alloc(E, shape.n());
+    defer gpa.free(eq);
+    multilinear.eq_table_serial(options.instance, eq);
+    var padding: State = @splat(0);
+    keccak.keccak_f(&padding);
+    var acc = E.zero;
+    for (eq, 0..) |weight, i| {
+        var output = padding;
+        if (i < options.inputs.len) {
+            output = options.inputs[i];
+            keccak.keccak_f(&output);
+        }
+        var word = E.zero;
+        for (lanes[0..state_lanes], output) |lane_w, w| {
+            word = word.add(lane_w.multiply_k(.{ .word = w }));
+        }
+        acc = acc.add(weight.multiply(word));
+    }
+    return acc;
+}
+
+fn elements_all_zero(values: []const E) bool {
+    assert(values.len > 0);
+    for (values) |value| {
+        if (!value.equal(E.zero)) return false;
+    }
+    assert(values[0].equal(E.zero));
+    return true;
+}
+
+/// Decode a little-endian stream of `E` elements and compare against `expected`.
+fn expect_stream_elements(expected: []const E, bytes: []const u8) !void {
+    try std.testing.expectEqual(expected.len * @sizeOf(E), bytes.len);
+    for (expected, 0..) |want, i| {
+        const got = E.from_bytes(bytes[i * @sizeOf(E) ..][0..@sizeOf(E)]);
+        try std.testing.expectEqual(want, got);
+    }
+}
+
 /// The reduction of a case on its own transcript, compared with upstream's: the committed lanes,
-/// the instance, the stream and the openings. Then the verifier reads the stream back.
+/// the instance, the stream and the opening. Then the verifier reads the stream back when
+/// `block_weights` are all zero.
 fn run_case(harness: *Harness, case: *const Case) !void {
     const gpa = harness.gpa;
     const shape = case.shape;
     assert(case.instance.len == shape.n_log);
-    assert(case.stream.len > reduction_prefix);
+    assert(case.stream.len > 1);
     var built: Built = undefined;
     try built.init(harness, case);
     defer built.deinit(gpa);
-    const stream = try gpa.alloc(E, stream_capacity(shape, reduction_prefix));
+    const stream = try gpa.alloc(u8, stream_capacity_bytes(shape, reduction_prefix_bytes));
     defer gpa.free(stream);
 
     var state: ProverState = undefined;
@@ -188,71 +253,94 @@ fn run_case(harness: *Harness, case: *const Case) !void {
         .stream = stream,
         .pool = &harness.pool,
     });
-    state.grind(grinding_bits(shape.n_log));
     var instance: [constants.table_log_max]E = undefined;
     state.samples(instance[0..shape.n_log]);
     try testing.expect_elements(case.instance, instance[0..shape.n_log]);
-    state.add_scalars(case.lanes);
-    const output: OutputClaim = .{ .instance = instance[0..shape.n_log], .lanes = case.lanes.* };
-    var openings: Openings = undefined;
+    var lanes: [lane_bits]E = undefined;
+    state.samples(&lanes);
+    try testing.expect_elements(case.lanes, &lanes);
+    const computed_value = try output_value_of_inputs(gpa, shape, .{
+        .inputs = case.inputs,
+        .instance = instance[0..shape.n_log],
+        .lane_point = &lanes,
+    });
+    try std.testing.expectEqual(case.value, computed_value);
+    state.add_scalar(case.value);
+    var weights: [bits]E = undefined;
+    lane_bit_weights(&lanes, &weights);
+    const output: OutputClaim = .{
+        .instance = instance[0..shape.n_log],
+        .weights = &weights,
+        .value = case.value,
+        .block_weights = case.block_weights,
+    };
+    var opening: Opening = undefined;
     harness.arena.used_max = harness.arena.used;
     built.witness.prove(&harness.pool, &harness.arena, &state, .{
         .committed = built.committed,
         .output = &output,
-    }, &openings);
+    }, &opening);
     const bound = reduction.prove_arena_bytes(shape, harness.pool.worker_count);
     try std.testing.expect(harness.arena.used_max <= harness.arena.used + bound);
 
-    try testing.expect_elements(case.stream, state.stream[0..state.stream_count]);
-    try std.testing.expectEqual(case.outputs == null, openings.outputs() == null);
-    if (case.outputs) |point| try testing.expect_elements(point, openings.outputs().?);
-    try testing.expect_elements(case.inputs_point, openings.inputs());
-    try verify_stream(gpa, case, &openings);
+    try expect_stream_elements(case.stream, state.stream_bytes());
+    try testing.expect_elements(case.opening_point, opening.point_slice());
+    try testing.expect_elements(case.opening_slices, &opening.slices);
+    if (elements_all_zero(case.block_weights)) {
+        try verify_stream(gpa, case, state.stream_bytes(), &opening);
+    }
 }
 
-/// The verifier's `verify_keccak` over the stream: it accepts, and leaves the same openings, their
-/// values the stream's.
-fn verify_stream(gpa: std.mem.Allocator, case: *const Case, openings: *const Openings) !void {
+/// The verifier's `verify_keccak` over the stream: it accepts, and leaves the same opening.
+fn verify_stream(
+    gpa: std.mem.Allocator,
+    case: *const Case,
+    stream_bytes: []const u8,
+    opening: *const Opening,
+) !void {
     const shape = case.shape;
-    assert(case.stream.len > reduction_prefix + 64);
-    assert(openings.inputs_count == shape.stack_log());
+    assert(stream_bytes.len > 65 * @sizeOf(E));
+    assert(opening.point_count == shape.stack_log());
     const storage = try gpa.create(verifier_transcript.ReadStorage);
     defer gpa.destroy(storage);
     var transcript: verifier_transcript.Transcript = undefined;
-    transcript.init(std.mem.sliceAsBytes(case.stream), &.{
+    transcript.init(stream_bytes, &.{
         .fiat_shamir_iv = case.iv,
         .public_input = case.public_input,
         .checked = true,
         .storage = storage,
     });
-    try transcript.grind_check(grinding_bits(shape.n_log));
     var instance: [constants.table_log_max]E = undefined;
     transcript.samples(instance[0..shape.n_log]);
-    var output: [state_lanes]E = undefined;
-    try transcript.next_scalars(&output);
+    var lanes: [lane_bits]E = undefined;
+    transcript.samples(&lanes);
+    const output_value = try transcript.next_scalar();
+    var weights: [bits]E = undefined;
+    lane_bit_weights(&lanes, &weights);
     const memory = try gpa.create(verifier_keccak.Memory);
     defer gpa.destroy(memory);
     const verified = try verifier_keccak.verify_keccak(memory, &transcript, shape.keccak_shape(), .{
         .instance = instance[0..shape.n_log],
-        .output = &output,
+        .output = &weights,
+        .output_value = output_value,
+        .inputs = &.{},
+        .input_value = E.zero,
     });
     _ = try transcript.finish();
-    try testing.expect_elements(openings.inputs(), verified.inputs.point);
-    try testing.expect_elements(case.stream[case.stream.len - 64 ..], verified.inputs.slices);
-    try std.testing.expectEqual(openings.outputs() == null, verified.outputs == null);
-    if (verified.outputs) |verified_outputs| {
-        try testing.expect_elements(openings.outputs().?, verified_outputs.point);
-    }
+    try testing.expect_elements(opening.point_slice(), verified.point);
+    try testing.expect_elements(&opening.slices, verified.slices);
 }
 
 /// The cases a Debug build runs: scalar field arithmetic is slow without optimization.
 const cases_debug = [_][]const u8{
     "reduction_d12_n512.bin",
+    "reduction_d12_n1024_bw.bin",
     "reduction_d24_n300.bin",
 };
 const cases_all = [_][]const u8{
     "reduction_d12_n512.bin",
     "reduction_d12_n1024.bin",
+    "reduction_d12_n1024_bw.bin",
     "reduction_d12_n4096.bin",
     "reduction_d12_n1024_zero.bin",
     "reduction_d12_n2600.bin",
@@ -263,7 +351,7 @@ const cases_all = [_][]const u8{
     "reduction_d1_n300.bin",
 };
 
-test "keccak gkr: the committed lanes, the stream and the openings are upstream's" {
+test "keccak gkr: the committed lanes, the stream and the opening are upstream's" {
     const gpa = std.testing.allocator;
     const names = if (builtin.mode == .debug) &cases_debug else &cases_all;
     for (worker_counts) |worker_count| {
@@ -334,72 +422,27 @@ const Batch = struct {
     }
 };
 
-/// The true claim on the batch of `inputs`, padded with all-zero inputs, at `instance`: lane `l`
-/// of every output state, as words over the instances. Upstream: `output_claim` of
-/// `batch_bench.rs`, after its grind and sample.
-fn output_lanes(gpa: std.mem.Allocator, shape: Shape, claim: struct {
-    inputs: []const State,
-    instance: []const E,
-}) ![state_lanes]E {
-    const inputs = claim.inputs;
-    const instance = claim.instance;
-    assert(instance.len == shape.n_log);
-    assert(inputs.len <= shape.n());
-    const eq = try gpa.alloc(E, shape.n());
-    defer gpa.free(eq);
-    multilinear.eq_table_serial(instance, eq);
-    var padding: State = @splat(0);
-    keccak.keccak_f(&padding);
-    var lanes: [state_lanes]E = @splat(E.zero);
-    for (eq, 0..) |weight, i| {
-        var output = padding;
-        if (i < inputs.len) {
-            output = inputs[i];
-            keccak.keccak_f(&output);
-        }
-        for (&lanes, output) |*lane, word| lane.* = lane.add(weight.multiply_k(.{ .word = word }));
-    }
-    return lanes;
-}
-
-/// The Keccak check that rejects a change to stream scalar `at` of a batch proof, if one meets it
-/// before any grind does (a grind of few bits may still pass a changed transcript). After the
-/// root, the OOD sample's nonce and value and the instance's nonce come the output lanes, the
-/// segment and lane nonce, the committed outputs' value, which the first layer's product check
-/// meets, then the layers, then the two openings. Upstream: `keccak_check` of `tests.rs`.
+/// The Keccak check that rejects a change to scalar `at` after the 32-byte root in a batch proof
+/// (scalar 0 is `ood_value`, scalar 1 is `output_value`, scalar 2 is `committed_value`, then the
+/// layers, then the opening). Upstream: `keccak_check` of `tests.rs`.
 fn keccak_check(shape: Shape, at: u64) ?verifier.Error {
-    const nonce = struct {
-        fn of(numerator: u64) u64 {
-            return @intFromBool(grinding_bits(numerator) > 0);
-        }
-    }.of;
     const product_bits = verifier_keccak.product_bits;
-    const committed: u64 = @intFromBool(shape.segments() > 1);
-    // A sumcheck round of degree 2 or 3 sends two scalars; the bit position's, of degree 3 with no
-    // eq factor, three.
-    const round2 = 2 + nonce(2);
-    const round3 = 2 + nonce(3);
-    const layer = product_bits + nonce(product_bits - 1) +
-        round3 * (shape.pack_vars() + shape.segment_log()) +
-        (round3 + 1) * verifier_keccak.local_bits + 3 + nonce(2);
-    const ood: u64 = @intFromBool(constants.ood_grinding_bits > 0);
-    const first = 2 + ood + 1 + nonce(shape.n_log) + state_lanes +
-        nonce(shape.segment_log() + verifier_keccak.lane_bits);
-    const layers = first + committed;
-    const outputs = layers + shape.depth * layer;
-    const word = outputs + committed * round2 * shape.slot_log();
-    const inputs = word + committed;
-    const slices = inputs + round2 * (4 + shape.slot_log());
+    const layer = product_bits +
+        2 * (shape.pack_vars() + shape.segment_log()) +
+        3 * verifier_keccak.local_bits + 3;
+    const committed: u64 = 2;
+    const layers = committed + 1;
+    const opening = layers + shape.depth * layer;
+    const slices = opening + 2 * shape.stack_log();
     assert(layer > product_bits);
-    if (at >= first and at < layers) return error.KeccakProduct;
-    if (at >= layers and at < outputs) {
+    if (at == committed) return error.KeccakProduct;
+    if (at >= layers and at < opening) {
         const in_layer = (at - layers) % layer;
         if (in_layer < product_bits) return error.KeccakProduct;
-        const evaluations = layer - 3 - nonce(2);
+        const evaluations = layer - 3;
         if (in_layer >= evaluations and in_layer < evaluations + 3) return error.KeccakLayer;
     }
-    if (at >= word and at < inputs) return error.KeccakOutputOpening;
-    if (at >= slices and at < slices + 64) return error.KeccakInputOpening;
+    if (at >= slices and at < slices + 64) return error.KeccakOpening;
     return null;
 }
 
@@ -415,18 +458,19 @@ fn verify_batch(gpa: std.mem.Allocator, batch: *const Batch) !void {
     const memory = verifier.Memory.init(memory_buffer, limits);
     try verifier.verify_keccak_batch(memory, batch.keccak_batch(), batch.proof_bytes);
 
-    const reduction_scalars: u64 =
-        batch_prefix + verifier_keccak.stream_scalars(batch.shape.keccak_shape());
-    assert(batch.proof_bytes.len >= reduction_scalars * @sizeOf(E));
+    const reduction_scalars: u64 = 2 + verifier_keccak.stream_scalars(batch.shape.keccak_shape());
+    const reduction_end: u64 = 32 + reduction_scalars * @sizeOf(E);
+    assert(batch.proof_bytes.len >= reduction_end);
     const bad = try gpa.alloc(u8, batch.proof_bytes.len);
     defer gpa.free(bad);
     @memcpy(bad, batch.proof_bytes);
 
     var checked: u32 = 0;
-    var at: u64 = 2;
+    var at: u64 = 0;
     while (at < reduction_scalars) : (at += reduction_scalars / 31 + 1) {
-        bad[@intCast(16 * at)] ^= 1;
-        defer bad[@intCast(16 * at)] ^= 1;
+        const byte_pos: usize = @intCast(32 + @sizeOf(E) * at);
+        bad[byte_pos] ^= 1;
+        defer bad[byte_pos] ^= 1;
         const verdict = verifier.verify_keccak_batch(memory, batch.keccak_batch(), bad);
         try std.testing.expect(std.meta.isError(verdict));
         if (keccak_check(batch.shape, at)) |expected| {
@@ -434,7 +478,7 @@ fn verify_batch(gpa: std.mem.Allocator, batch: *const Batch) !void {
             checked += 1;
         }
     }
-    var byte: u64 = 16 * reduction_scalars;
+    var byte: u64 = reduction_end;
     while (byte < bad.len) : (byte += bad.len / 31 + 1) {
         bad[@intCast(byte)] ^= 1;
         defer bad[@intCast(byte)] ^= 1;
@@ -442,34 +486,24 @@ fn verify_batch(gpa: std.mem.Allocator, batch: *const Batch) !void {
         try std.testing.expect(std.meta.isError(verdict));
     }
     // Some of the changes land where the reduction's checks meet them.
-    try std.testing.expect(checked >= 4);
+    try std.testing.expect(checked >= 3);
 }
 
 /// The reduction inside a batch proof, run on the same transcript: the commitment's root and OOD
-/// sample, the instance and the output lanes, then ours, which must be the proof's next scalars.
+/// sample, the instance, lane point and output value, then ours, which must match the proof's
+/// prefix byte-for-byte.
 fn reprove_batch(harness: *Harness, batch: *const Batch) !void {
     const gpa = harness.gpa;
     const shape = batch.shape;
-    const count = batch_prefix + verifier_keccak.stream_scalars(shape.keccak_shape());
-    assert(batch.proof_bytes.len >= @as(u64, count) * @sizeOf(E));
+    const expected_bytes: u32 = batch_prefix_bytes +
+        verifier_keccak.stream_scalars(shape.keccak_shape()) * @sizeOf(E);
+    assert(batch.proof_bytes.len >= expected_bytes);
     assert(batch.committed.len == @as(u64, 1) << @intCast(shape.stack_log()));
-    const case: Case = .{
-        .shape = shape,
-        .instances = batch.instances,
-        .iv = batch.iv,
-        .public_input = batch.public_input(),
-        .inputs = batch.inputs,
-        .committed = batch.committed,
-        .instance = &.{},
-        .lanes = undefined,
-        .stream = &.{},
-        .outputs = null,
-        .inputs_point = &.{},
-    };
+    const case = batch_case(batch);
     var built: Built = undefined;
     try built.init(harness, &case);
     defer built.deinit(gpa);
-    const stream = try gpa.alloc(E, stream_capacity(shape, batch_prefix));
+    const stream = try gpa.alloc(u8, stream_capacity_bytes(shape, batch_prefix_bytes));
     defer gpa.free(stream);
     var state: ProverState = undefined;
     state.init(.{
@@ -478,36 +512,67 @@ fn reprove_batch(harness: *Harness, batch: *const Batch) !void {
         .stream = stream,
         .pool = &harness.pool,
     });
-    const expected = try gpa.alloc(E, count);
-    defer gpa.free(expected);
-    for (expected, 0..) |*slot, i| {
-        slot.* = E.from_bytes(batch.proof_bytes[16 * i ..][0..16]);
-    }
-    state.add_scalars(expected[0..2]);
-    state.grind(constants.ood_grinding_bits);
+    const root: Digest = .{ .bytes = batch.proof_bytes[0..32].* };
+    state.add_root(&root);
     var ood_point: [constants.stack_log_max]E = undefined;
     state.samples(ood_point[0..shape.stack_log()]);
-    const ood = ood_point[0..shape.stack_log()];
-    const ood_value = multilinear.mle_eval_par(&harness.pool, &harness.arena, built.committed, ood);
-    try std.testing.expect(ood_value.equal(expected[3]));
+    const ood_value = multilinear.mle_eval_par(
+        &harness.pool,
+        &harness.arena,
+        built.committed[0..shape.committed_len()],
+        ood_point[0..shape.stack_log()],
+    );
+    try std.testing.expectEqual(E.from_bytes(batch.proof_bytes[32..56]), ood_value);
     state.add_scalar(ood_value);
-    state.grind(grinding_bits(shape.n_log));
     var instance: [constants.table_log_max]E = undefined;
     state.samples(instance[0..shape.n_log]);
-    const lanes = try output_lanes(gpa, shape, .{
+    var lanes: [lane_bits]E = undefined;
+    state.samples(&lanes);
+    const output_value = try output_value_of_inputs(gpa, shape, .{
         .inputs = batch.inputs,
         .instance = instance[0..shape.n_log],
+        .lane_point = &lanes,
     });
-    try testing.expect_elements(expected[batch_prefix - state_lanes .. batch_prefix], &lanes);
-    state.add_scalars(&lanes);
-    const output: OutputClaim = .{ .instance = instance[0..shape.n_log], .lanes = lanes };
-    var openings: Openings = undefined;
+    try std.testing.expectEqual(E.from_bytes(batch.proof_bytes[56..80]), output_value);
+    state.add_scalar(output_value);
+    var weights: [bits]E = undefined;
+    lane_bit_weights(&lanes, &weights);
+    const zero_block_weights = try gpa.alloc(E, @as(u64, 64) << @intCast(shape.slot_log()));
+    defer gpa.free(zero_block_weights);
+    @memset(zero_block_weights, E.zero);
+    const output: OutputClaim = .{
+        .instance = instance[0..shape.n_log],
+        .weights = &weights,
+        .value = output_value,
+        .block_weights = zero_block_weights,
+    };
+    var opening: Opening = undefined;
     built.witness.prove(&harness.pool, &harness.arena, &state, .{
         .committed = built.committed,
         .output = &output,
-    }, &openings);
-    try std.testing.expectEqual(count, state.stream_count);
-    try testing.expect_elements(expected[0..count], state.stream[0..count]);
+    }, &opening);
+    const expected = batch.proof_bytes[0..expected_bytes];
+    try std.testing.expectEqualSlices(u8, expected, state.stream_bytes());
+}
+
+fn batch_case(batch: *const Batch) Case {
+    assert(batch.inputs.len == batch.instances);
+    assert(batch.committed.len == @as(u64, 1) << @intCast(batch.shape.stack_log()));
+    return .{
+        .shape = batch.shape,
+        .instances = batch.instances,
+        .iv = batch.iv,
+        .public_input = batch.public_input(),
+        .inputs = batch.inputs,
+        .committed = batch.committed,
+        .instance = &.{},
+        .lanes = undefined,
+        .block_weights = &.{},
+        .value = E.zero,
+        .stream = &.{},
+        .opening_point = &.{},
+        .opening_slices = undefined,
+    };
 }
 
 const batches = [_][]const u8{ "batch_d12_n1024.bin", "batch_d8_n600.bin" };
@@ -612,15 +677,15 @@ fn xor_bits(a: bool, b: bool) bool {
     return a != b;
 }
 
-/// The stream and openings of the reduction of `inputs` on a transcript seeded from a label, the
+/// The stream and opening of the reduction of `inputs` on a transcript seeded from a label, the
 /// output claim bound first, with `witness_built` standing for the committed block.
 fn label_stream(harness: *Harness, options: struct {
     shape: Shape,
     inputs: []const State,
     committed: []const K,
     witness: *const Witness,
-    stream: []E,
-}, openings: *Openings) !u32 {
+    stream: []u8,
+}, opening: *Opening) !u32 {
     const shape = options.shape;
     var state: ProverState = undefined;
     state.init(.{
@@ -629,22 +694,34 @@ fn label_stream(harness: *Harness, options: struct {
         .stream = options.stream,
         .pool = &harness.pool,
     });
-    state.grind(grinding_bits(shape.n_log));
     var instance: [constants.table_log_max]E = undefined;
     state.samples(instance[0..shape.n_log]);
-    const lanes = try output_lanes(harness.gpa, shape, .{
+    var lanes: [lane_bits]E = undefined;
+    state.samples(&lanes);
+    const output_value = try output_value_of_inputs(harness.gpa, shape, .{
         .inputs = options.inputs,
         .instance = instance[0..shape.n_log],
+        .lane_point = &lanes,
     });
-    state.add_scalars(&lanes);
-    const output: OutputClaim = .{ .instance = instance[0..shape.n_log], .lanes = lanes };
+    state.add_scalar(output_value);
+    var weights: [bits]E = undefined;
+    lane_bit_weights(&lanes, &weights);
+    const zero_block_weights = try harness.gpa.alloc(E, @as(u64, 64) << @intCast(shape.slot_log()));
+    defer harness.gpa.free(zero_block_weights);
+    @memset(zero_block_weights, E.zero);
+    const output: OutputClaim = .{
+        .instance = instance[0..shape.n_log],
+        .weights = &weights,
+        .value = output_value,
+        .block_weights = zero_block_weights,
+    };
     options.witness.prove(&harness.pool, &harness.arena, &state, .{
         .committed = options.committed,
         .output = &output,
-    }, openings);
-    assert(state.stream_count > reduction_prefix);
-    assert(state.stream_count <= options.stream.len);
-    return state.stream_count;
+    }, opening);
+    assert(state.stream_len > reduction_prefix_bytes);
+    assert(state.stream_len <= options.stream.len);
+    return state.stream_len;
 }
 
 // Upstream: `padding_proves_as_the_blocks_it_stands_for` of `tests.rs`. The dense witness runs
@@ -687,10 +764,10 @@ test "keccak gkr: padding proves as the blocks it stands for" {
         });
         try std.testing.expectEqual(shape.n_blocks(), dense.written);
 
-        const capacity = stream_capacity(shape, reduction_prefix);
-        const streams = try gpa.alloc(E, 2 * capacity);
+        const capacity = stream_capacity_bytes(shape, reduction_prefix_bytes);
+        const streams = try gpa.alloc(u8, 2 * capacity);
         defer gpa.free(streams);
-        var openings: [2]Openings = undefined;
+        var openings: [2]Opening = undefined;
         var counts: [2]u32 = undefined;
         const witnesses = [2]*const Witness{ &padded, &dense };
         for (&counts, &openings, witnesses, 0..) |*count, *opened, built, k| {
@@ -703,11 +780,13 @@ test "keccak gkr: padding proves as the blocks it stands for" {
             }, opened);
         }
         try std.testing.expectEqual(counts[0], counts[1]);
-        try testing.expect_elements(streams[0..counts[0]], streams[capacity..][0..counts[1]]);
-        try testing.expect_elements(openings[0].inputs(), openings[1].inputs());
-        if (openings[0].outputs()) |point| {
-            try testing.expect_elements(point, openings[1].outputs().?);
-        }
+        try std.testing.expectEqualSlices(
+            u8,
+            streams[0..counts[0]],
+            streams[capacity..][0..counts[1]],
+        );
+        try testing.expect_elements(openings[0].point_slice(), openings[1].point_slice());
+        try testing.expect_elements(&openings[0].slices, &openings[1].slices);
     }
 }
 
@@ -818,13 +897,15 @@ fn replay_zero_layers(
     transcript.samples(instance[0..shape.n_log]);
     var segment: [reduction.protocol.segment_bits_max]E = undefined;
     transcript.samples(segment[0..shape.segment_log()]);
-    var lane: [verifier_keccak.lane_bits]E = undefined;
+    var lane: [lane_bits]E = undefined;
     transcript.samples(&lane);
+    var weights: [bits]E = undefined;
+    lane_bit_weights(&lane, &weights);
     var claims: [2]reduction.protocol.Claim = undefined;
     reduction.protocol.first_claim(&claims[0], .{
         .instance = instance[0..shape.n_log],
         .segment = segment[0..shape.segment_log()],
-        .lane = &lane,
+        .weights = &weights,
     });
     for (zeros) |i| claims[0].point[i] = E.zero;
     var value = try evaluate_claim(harness.gpa, built, &claims[0], true);
@@ -869,8 +950,7 @@ fn replay_layer(
         &product,
         options.value,
     ));
-    try transcript.grind_check(grinding_bits(verifier_keccak.product_bits - 1));
-    const s = transcript.sample();
+    const s = verifier_keccak.layer_point(transcript.sample());
     reduction.protocol.instance_weights(s, &next.mu);
     const kappa = field.sum(&next.mu);
     var value = multilinear.poly_eval(&product, s);
@@ -894,7 +974,6 @@ fn replay_layer(
     for (claim.weights, 0..) |weight, j| at_local = at_local.add(eq_local[j].multiply(weight));
     const chi = kappa.multiply(t[0]).add(kappa.add(t[1]).multiply(t[2]));
     try std.testing.expect(at_local.multiply(chi).equal(value));
-    try transcript.grind_check(grinding_bits(2));
     const beta = transcript.sample();
     reduction.protocol.next_weights(arena, &next.weights, .{ .local = &local, .beta = beta });
     return t[0].add(beta.multiply(t[1].add(beta.multiply(t[2]))));
@@ -919,7 +998,7 @@ fn check_zero_coordinates(harness: *Harness, zeros: []const u32) !void {
         .committed = committed,
         .blocks = blocks,
     });
-    const stream = try gpa.alloc(E, stream_capacity(shape, reduction_prefix));
+    const stream = try gpa.alloc(u8, stream_capacity_bytes(shape, reduction_prefix_bytes));
     defer gpa.free(stream);
     var state: ProverState = undefined;
     state.init(.{
@@ -932,7 +1011,7 @@ fn check_zero_coordinates(harness: *Harness, zeros: []const u32) !void {
     state.samples(instance[0..shape.n_log]);
     var segment: [reduction.protocol.segment_bits_max]E = undefined;
     state.samples(segment[0..shape.segment_log()]);
-    var lane: [verifier_keccak.lane_bits]E = undefined;
+    var lane: [lane_bits]E = undefined;
     state.samples(&lane);
     const mark = harness.arena.mark();
     defer harness.arena.release(mark);
@@ -942,13 +1021,7 @@ fn check_zero_coordinates(harness: *Harness, zeros: []const u32) !void {
         .lane = &lane,
         .zeros = zeros,
     });
-    try replay_zero_layers(
-        harness,
-        &built,
-        std.mem.sliceAsBytes(state.stream_slice()),
-        zeros,
-        claim,
-    );
+    try replay_zero_layers(harness, &built, state.stream_bytes(), zeros, claim);
 }
 
 fn prove_zero_layers(
@@ -958,17 +1031,19 @@ fn prove_zero_layers(
     options: struct {
         instance: []const E,
         segment: []const E,
-        lane: *const [verifier_keccak.lane_bits]E,
+        lane: *const [lane_bits]E,
         zeros: []const u32,
     },
 ) *const reduction.protocol.Claim {
     const shape = built.shape;
     assert(options.zeros.len >= 1);
     const claims = harness.arena.push(reduction.protocol.Claim, 3);
+    var weights: [bits]E = undefined;
+    lane_bit_weights(options.lane, &weights);
     reduction.protocol.first_claim(&claims[0], .{
         .instance = options.instance,
         .segment = options.segment,
-        .lane = options.lane,
+        .weights = &weights,
     });
     for (options.zeros) |i| claims[0].point[i] = E.zero;
     const rows = reduction.table.Tables.rows(shape);

@@ -149,7 +149,7 @@ pub fn padding_weight(point: []const E, n: u64) E {
 
 fn bit_of(value: u64, bit: u32) E {
     assert(bit < 64);
-    const result: E = .{ .c0 = (value >> @intCast(bit)) & 1, .c1 = 0 };
+    const result: E = .{ .c0 = (value >> @intCast(bit)) & 1, .c1 = 0, .c2 = 0 };
     assert(result.c0 <= 1);
     return result;
 }
@@ -243,14 +243,14 @@ pub fn selector_point(selector: u64, target: []E) void {
 }
 
 fn test_element(state: *u64) E {
-    var limbs: [2]u64 = undefined;
+    var limbs: [3]u64 = undefined;
     for (&limbs) |*limb| {
         state.* ^= state.* << 13;
         state.* ^= state.* >> 7;
         state.* ^= state.* << 17;
         limb.* = state.*;
     }
-    return .{ .c0 = limbs[0], .c1 = limbs[1] };
+    return .{ .c0 = limbs[0], .c1 = limbs[1], .c2 = limbs[2] };
 }
 
 test "verifier: the eq kernel is eq at every index, on both sides of the table switch" {
@@ -277,7 +277,7 @@ test "verifier: the eq kernel is eq at every index, on both sides of the table s
     try std.testing.expect(folded.equal(dot(kernel, kernel)));
     const single = [_]K{.{ .word = 7 }};
     const value = try multilinear_eval(K, .{ .mle = &single, .point = &.{}, .scratch = scratch });
-    try std.testing.expect(value.equal(.{ .c0 = 7, .c1 = 0 }));
+    try std.testing.expect(value.equal(.{ .c0 = 7, .c1 = 0, .c2 = 0 }));
     try std.testing.expectError(
         error.MultilinearSize,
         multilinear_eval(E, .{ .mle = kernel[0..3], .point = point[0..2], .scratch = scratch }),
@@ -321,7 +321,7 @@ test "verifier: padding_weight is the indicator of the rows past n on the cube" 
     selector_point(5, &bits);
     try std.testing.expect(index_mle(&bits).equal(E.generator.power(5)));
     const coefficients = [_]E{ E.one, E.zero, E.generator };
-    const y: E = .{ .c0 = 0, .c1 = 1 };
+    const y: E = .{ .c0 = 0, .c1 = 1, .c2 = 0 };
     const expected = E.one.add(E.generator.multiply(y.square()));
     try std.testing.expect(poly_eval(&coefficients, y).equal(expected));
 }

@@ -3,7 +3,7 @@
 //!
 //! A claim on `q_keccak`, `2^n` words of 64 bits each, is its 64 bit slices at a suffix point
 //! `r`, `s_hat_v[i] = sum_y eq(r, y) bit_i(q[y])`, which the caller has sent and checked. Their
-//! tensor-algebra transpose is 128 K elements `t_w` (`transpose_s_hat`). After the challenges of
+//! tensor-algebra transpose is 192 K elements `t_w` (`transpose_s_hat`). After the challenges of
 //! an F_2-linear map `Phi: E -> E` (`coordinate_weights`), the claim is
 //!
 //!     sum_y Phi(eq(r, y)) q[y] = sum_w Phi(b_w) t_w
@@ -11,7 +11,7 @@
 //! over the coordinate basis `b_w` of E: a weighted claim on the packed words, which the stacked
 //! opening proves. A nonzero error in the slices survives with probability at most `2 / |E|`.
 //!
-//! Upstream: `crates/stable_prover/pcs/src/ring_switch.rs`.
+//! Upstream: `crates/prover/pcs/src/ring_switch.rs`.
 
 const std = @import("std");
 const stdx = @import("../stdx.zig");
@@ -26,7 +26,7 @@ const E = field.E;
 const BitFold = bit_fold.BitFold;
 
 /// The degree of E over F_2. Upstream: `DEGREE_E`.
-pub const degree_e = 128;
+pub const degree_e = 192;
 /// The challenges of the batching map: `f_0..f_7`, then `g_0..g_7`. Upstream: `MAP_CHALLENGES`.
 pub const map_challenges = 16;
 /// Each stage of the map takes half of the challenges.
@@ -42,8 +42,8 @@ comptime {
 /// The coordinate basis element `b_w = x^i y^j`, `w = 64 j + i`.
 fn basis_element(w: u32) E {
     assert(w < degree_e);
-    const result = primitives_field.from_u128(@as(u128, 1) << @intCast(w));
-    assert(@popCount(result.c0) + @popCount(result.c1) == 1);
+    const result = primitives_field.basis_element(w);
+    assert(@popCount(result.c0) + @popCount(result.c1) + @popCount(result.c2) == 1);
     return result;
 }
 
@@ -82,17 +82,19 @@ fn apply_map(value: E, challenges: *const [map_challenges]E) E {
 }
 
 /// The rectangular tensor-algebra transpose: the row view `s_hat_v` of a `K (x) E` element, 64 E
-/// elements, to its column view, 128 K elements: bit `i` of `s_hat_u[w]` is bit `w` of
+/// elements, to its column view, 192 K elements: bit `i` of `s_hat_u[w]` is bit `w` of
 /// `s_hat_v[i]`. Upstream: `transpose_s_hat`.
 pub fn transpose_s_hat(s_hat_v: *const [64]E) [degree_e]K {
     var s_hat_u: [degree_e]K = @splat(K.zero);
     var ones: u32 = 0;
     for (s_hat_v, 0..) |element, i| {
-        // Scan the set bits only.
-        var bits = primitives_field.to_u128(element);
-        ones += @popCount(bits);
-        while (bits != 0) : (bits &= bits - 1) {
-            s_hat_u[@ctz(bits)].word |= @as(u64, 1) << @intCast(i);
+        const limbs = primitives_field.to_limbs(element);
+        for (limbs, 0..) |word, limb| {
+            var bits = word;
+            ones += @popCount(bits);
+            while (bits != 0) : (bits &= bits - 1) {
+                s_hat_u[64 * limb + @ctz(bits)].word |= @as(u64, 1) << @intCast(i);
+            }
         }
     }
     var ones_after: u32 = 0;
@@ -111,10 +113,14 @@ pub const RingWeight = struct {
 
     /// `Phi(value)`.
     pub fn apply(weight: *const RingWeight, value: E) E {
-        var bits = primitives_field.to_u128(value);
         assert(weight.point.len <= multilinear.variables_max);
         var result = E.zero;
-        while (bits != 0) : (bits &= bits - 1) result = result.add(weight.phi[@ctz(bits)]);
+        for (primitives_field.to_limbs(value), 0..) |word, limb| {
+            var bits = word;
+            while (bits != 0) : (bits &= bits - 1) {
+                result = result.add(weight.phi[64 * limb + @ctz(bits)]);
+            }
+        }
         if (value.equal(E.one)) assert(result.equal(weight.phi[0]));
         return result;
     }
@@ -213,8 +219,8 @@ test "pcs: the rectangular transpose moves bit (i, w) to (w, i)" {
     const s_hat_u = transpose_s_hat(&s_hat_v);
     for (0..64) |i| {
         for (0..degree_e) |w| {
-            const bit = (primitives_field.to_u128(s_hat_v[i]) >> @intCast(w)) & 1;
-            try std.testing.expectEqual(bit, (s_hat_u[w].word >> @intCast(i)) & 1);
+            const bit = primitives_field.bit_at(s_hat_v[i], @intCast(w));
+            try std.testing.expectEqual(@as(u64, bit), (s_hat_u[w].word >> @intCast(i)) & 1);
         }
     }
 }
