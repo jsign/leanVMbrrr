@@ -322,6 +322,8 @@ fn execute_and_lay_out(
         .public_input = options.public_input,
         .storage = options.storage,
         .gpow = options.gpow,
+        .pool = options.pool,
+        .arena = options.arena,
     }) catch {
         target.failure = .{ .execution = execution.fault };
         return error.Execution;

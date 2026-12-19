@@ -13,6 +13,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const stdx = @import("../stdx.zig");
 const field = @import("../field.zig");
+const keccak = @import("../keccak.zig");
+const Pool = @import("../parallel/pool.zig");
+const Arena = @import("../memory/arena.zig");
 const vectors = @import("../testing/vectors.zig");
 const isa = @import("../isa/isa.zig");
 const vm = @import("vm.zig");
@@ -142,6 +145,96 @@ fn run_workload(gpa: std.mem.Allocator, storage: *Storage, name: []const u8) !u6
     defer gpa.free(proof);
     try expect_run(run, proof, &execution);
     return elapsed_ns;
+}
+
+fn digest_execution(execution: *const vm.Execution) keccak.Digest {
+    assert(execution.cycles > 0);
+    assert(execution.mem_used <= execution.mem.len());
+    var hasher: keccak.Hasher = undefined;
+    hasher.init();
+    hasher.update(std.mem.asBytes(&execution.cycles));
+    hasher.update(std.mem.asBytes(&execution.mem_used));
+    hasher.update(std.mem.asBytes(&execution.unconstrained_reads_count));
+    hasher.update(std.mem.asBytes(&execution.trace.counts));
+    for (execution.mem.cells) |cell| {
+        const state_bits: u32 = @backingInt(cell.state());
+        hasher.update(std.mem.asBytes(&cell.word));
+        hasher.update(std.mem.asBytes(&cell.count));
+        hasher.update(std.mem.asBytes(&state_bits));
+    }
+    hasher.update(std.mem.sliceAsBytes(execution.trace.xor));
+    hasher.update(std.mem.sliceAsBytes(execution.trace.mul));
+    hasher.update(std.mem.sliceAsBytes(execution.trace.set));
+    hasher.update(std.mem.sliceAsBytes(execution.trace.deref));
+    hasher.update(std.mem.sliceAsBytes(execution.trace.jump));
+    for (execution.trace.keccak) |row| {
+        hasher.update(std.mem.asBytes(&row.pc));
+        hasher.update(std.mem.asBytes(&row.fp));
+        hasher.update(std.mem.sliceAsBytes(&row.r));
+        hasher.update(std.mem.asBytes(&row.bytecode_read));
+        hasher.update(std.mem.asBytes(&row.fill));
+        hasher.update(std.mem.sliceAsBytes(&row.placed));
+    }
+    hasher.update(std.mem.sliceAsBytes(execution.trace.bytecode_count));
+    return hasher.finalize();
+}
+
+test "vm: parallel segments match serial execution on workloads" {
+    if (builtin.mode == .debug) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const storage = try gpa.create(Storage);
+    defer gpa.destroy(storage);
+    try storage.init(gpa);
+    defer storage.deinit();
+    var pool: Pool = undefined;
+    try pool.init(.{ .worker_count = 4 });
+    defer pool.deinit();
+    var arena: Arena = undefined;
+    try arena.init(.{ .bytes = 1 << 30 });
+    defer arena.deinit();
+    const program_bytes = try read(gpa, "generated/workloads/guest/program.bin", .{});
+    defer gpa.free(program_bytes);
+    var compiled: isa.CompiledProgram = undefined;
+    try isa.dump.load_program(&compiled, &storage.program, program_bytes);
+
+    for ([_][]const u8{ "xmss1300", "sphincs500", "blobs32" }) |name| {
+        const stream_bytes = try read(gpa, "generated/workloads/{s}/streams.bin", .{name});
+        defer gpa.free(stream_bytes);
+        const witness = try isa.dump.load_streams(&storage.streams, stream_bytes);
+        const pub_bytes = try read(gpa, "generated/workloads/{s}/public_input.bin", .{name});
+        defer gpa.free(pub_bytes);
+        const public_input = [2]E{
+            E.from_bytes(pub_bytes[0..24]), E.from_bytes(pub_bytes[24..48]),
+        };
+
+        var serial: vm.Execution = undefined;
+        try vm.execute(&serial, &.{
+            .program = &compiled,
+            .witness = witness,
+            .public_input = public_input,
+            .storage = &storage.machine,
+            .gpow = &storage.gpow,
+        });
+        const serial_digest = digest_execution(&serial);
+
+        arena.used_max = 0;
+        var parallel: vm.Execution = undefined;
+        try vm.execute(&parallel, &.{
+            .program = &compiled,
+            .witness = witness,
+            .public_input = public_input,
+            .storage = &storage.machine,
+            .gpow = &storage.gpow,
+            .pool = &pool,
+            .arena = &arena,
+        });
+        const parallel_digest = digest_execution(&parallel);
+        try std.testing.expectEqualSlices(u8, &serial_digest.bytes, &parallel_digest.bytes);
+        if (!std.mem.eql(u8, name, "blobs32")) {
+            // Confirm `xmss1300` and `sphincs500` actually dispatched parallel segments.
+            try std.testing.expect(arena.used_max > 100 << 20);
+        }
+    }
 }
 
 test "vm: the benchmark workloads run as upstream's" {

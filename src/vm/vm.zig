@@ -5,6 +5,7 @@
 //! `layout.rs`), `witness.rs`, the fill of `tables.rs`, and `keccak.rs`.
 
 pub const execute_file = @import("execute.zig");
+pub const segments = @import("segments.zig");
 pub const hints = @import("hints.zig");
 pub const trace = @import("trace.zig");
 pub const tables = @import("tables.zig");
@@ -30,6 +31,7 @@ pub const build = layout.build;
 
 test {
     _ = execute_file;
+    _ = segments;
     _ = hints;
     _ = trace;
     _ = tables;
