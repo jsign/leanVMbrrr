@@ -18,6 +18,7 @@ const verifier_keccak = @import("../verifier/keccak_gkr.zig");
 const verifier_layout = @import("../verifier/layout.zig");
 const isa = @import("../isa/isa.zig");
 const Pool = @import("../parallel/pool.zig");
+const kernels_ntt = @import("../kernels/pcs_ntt.zig");
 const trace_file = @import("trace.zig");
 const execute_file = @import("execute.zig");
 const assert = stdx.assert;
@@ -237,15 +238,12 @@ comptime {
 // ---- The fill ----------------------------------------------------------------------------------
 
 /// What a table needs to fill its columns: the trace rows, the final memory image for the values
-/// read, `g^0..`, and `q_keccak`'s input lanes. Upstream: `FillCtx`.
+/// read, and `g^0..`. Upstream: `FillCtx`.
 pub const FillContext = struct {
     trace: *const Trace,
     memory: *const Memory,
     gpow: []const K,
     prog: []const Op,
-    /// `KECCAK` input lanes, lane `l` of row `j` at `l * keccak_height + j`.
-    keccak_inputs: []const K,
-    keccak_height: u64,
 
     /// `g^i`, from `gpow` or computed past it: a `DEREF`'s `o2` can exceed every cell the run used.
     fn g_at(context: *const FillContext, k: u64) u64 {
@@ -266,114 +264,174 @@ pub const FillContext = struct {
     }
 };
 
-fn row_arith(context: *const FillContext, row: *const trace_file.Xrow, values: []u64) void {
-    assert(values.len == arith.width);
-    const operands = switch (context.prog[row.pc]) {
-        .xor, .mul => |ternary| ternary,
-        else => unreachable,
-    };
-    const va = context.limbs(@as(u64, row.fp) + operands.a);
-    const vb = context.limbs(@as(u64, row.fp) + operands.b);
-    values[0..arith.width].* = .{
-        context.g_at(row.pc),     context.g_at(row.fp),     context.g_at(operands.a),
-        context.g_at(operands.b), context.g_at(operands.c), va[0],
-        va[1],                    va[2],                    vb[0],
-        vb[1],                    vb[2],                    context.g_at(row.ra),
-        context.g_at(row.rb),     context.g_at(row.rc),     context.g_at(row.bytecode_read),
-    };
-    assert(values[arith.va_0] == va[0]);
-}
+/// Rows staged at a time: written column by column as four cache lines per column.
+const stage_rows = 32;
+/// Tables at least this tall stream their columns out, avoiding RFO reads on the stack.
+const stream_height_min = 1 << 12;
 
-fn row_set(context: *const FillContext, row: *const trace_file.Srow, values: []u64) void {
-    assert(values.len == set.width);
-    const instruction = switch (context.prog[row.pc]) {
-        .set => |instruction| instruction,
-        else => unreachable,
-    };
-    values[0..set.width].* = .{
-        context.g_at(row.pc), context.g_at(row.fp),            context.g_at(instruction.o),
-        instruction.k.c0,     instruction.k.c1,                instruction.k.c2,
-        context.g_at(row.r),  context.g_at(row.bytecode_read),
-    };
-    assert(values[set.k_2] == instruction.k.c2);
-}
-
-fn row_deref(context: *const FillContext, row: *const trace_file.Drow, values: []u64) void {
-    assert(values.len == deref.width);
-    const instruction = switch (context.prog[row.pc]) {
-        .deref => |instruction| instruction,
-        else => unreachable,
-    };
-    const pointer = context.memory.word(@as(u64, row.fp) + instruction.o1);
-    assert(pointer.c1 == 0 and pointer.c2 == 0);
-    const v3 = context.limbs(@as(u64, row.fp) + instruction.o3);
-    values[0..deref.width].* = .{
-        context.g_at(row.pc),                  context.g_at(row.fp),
-        context.g_at(instruction.o1),          context.g_at(instruction.o2),
-        context.g_at(instruction.o3),          @intFromBool(instruction.mode.f_pc()),
-        @intFromBool(instruction.mode.f_fp()), pointer.c0,
-        v3[0],                                 v3[1],
-        v3[2],                                 context.g_at(row.r1),
-        context.g_at(row.r2),                  context.g_at(row.r3),
-        context.g_at(row.bytecode_read),
-    };
-}
-
-fn row_jump(context: *const FillContext, row: *const trace_file.Jrow, values: []u64) void {
-    assert(values.len == jump.width);
-    const instruction = switch (context.prog[row.pc]) {
-        .jump => |instruction| instruction,
-        else => unreachable,
-    };
-    const condition = context.memory.word(@as(u64, row.fp) + instruction.oc);
-    const target = context.memory.word(@as(u64, row.fp) + instruction.od);
-    const frame = context.memory.word(@as(u64, row.fp) + instruction.of);
-    assert(condition.c1 == 0 and condition.c2 == 0);
-    const taken = condition.c0 != 0;
-    const inverse: u64 = if (taken) (K{ .word = condition.c0 }).invert().word else 0;
-    values[0..jump.width].* = .{
-        context.g_at(row.pc),         context.g_at(row.fp),         context.g_at(instruction.oc),
-        context.g_at(instruction.od), context.g_at(instruction.of), condition.c0,
-        target.c0,                    frame.c0,                     context.g_at(row.rc),
-        context.g_at(row.rd),         context.g_at(row.rf),         context.g_at(row.bytecode_read),
-        inverse,                      @intFromBool(taken),
-    };
-}
-
-/// Every column of a `KECCAK` row, reading its input lanes from `q_keccak`.
-fn row_keccak(
+fn fill_arith_run(
     context: *const FillContext,
-    row_index: u64,
-    row: *const trace_file.Krow,
-    values: []u64,
+    rows: []const trace_file.Xrow,
+    start: u64,
+    active: u32,
+    staged: *[arith.width][stage_rows]u64,
 ) void {
-    assert(values.len == keccakt.width);
-    assert(row_index < context.keccak_height);
-    @memset(values, 0);
-    const op = isa.KeccakOp.from_op(&context.prog[row.pc]);
-    const flag_word = op.flags.word().?;
-    values[keccakt.pc] = context.g_at(row.pc);
-    values[keccakt.fp] = context.g_at(row.fp);
-    values[keccakt.flag_word] = flag_word;
-    const fill_b, const part_b, const part_a, const fill_a = row.placed;
-    values[keccakt.part_b] = part_b;
-    values[keccakt.part_a] = part_a;
-    for (op.offsets, values[keccakt.o_m0..][0..10]) |offset, *value| value.* = context.g_at(offset);
-    values[keccakt.fill_col] = row.fill;
-    values[keccakt.fill_b] = fill_b;
-    values[keccakt.fill_a] = fill_a;
-    var input: keccak.State = undefined;
-    for (&input, 0..) |*lane, l| {
-        const at: usize = @intCast(@as(u64, l) * context.keccak_height + row_index);
-        lane.* = context.keccak_inputs[at].word;
+    assert(active <= stage_rows);
+    assert(start + active <= rows.len);
+    for (0..active) |j| {
+        const row = &rows[@intCast(start + j)];
+        const operands = switch (context.prog[row.pc]) {
+            .xor, .mul => |ternary| ternary,
+            else => unreachable,
+        };
+        const va = context.limbs(@as(u64, row.fp) + operands.a);
+        const vb = context.limbs(@as(u64, row.fp) + operands.b);
+        const vals = [arith.width]u64{
+            context.g_at(row.pc),     context.g_at(row.fp),     context.g_at(operands.a),
+            context.g_at(operands.b), context.g_at(operands.c), va[0],
+            va[1],                    va[2],                    vb[0],
+            vb[1],                    vb[2],                    context.g_at(row.ra),
+            context.g_at(row.rb),     context.g_at(row.rc),     context.g_at(row.bytecode_read),
+        };
+        inline for (0..arith.width) |c| staged[c][j] = vals[c];
     }
-    var output = input;
-    keccak.keccak_f(&output);
-    values[keccakt.v_out..][0..output_words].* = verifier_keccak.output_words_of(&output);
-    values[keccakt.v_inw..][0..input_words].* =
-        verifier_keccak.input_words_of(&input, flag_word, part_b, part_a);
-    for (row.r, values[keccakt.r0..][0..row_cells]) |count, *value| value.* = context.g_at(count);
-    values[keccakt.rbc] = context.g_at(row.bytecode_read);
+}
+
+fn fill_set_run(
+    context: *const FillContext,
+    rows: []const trace_file.Srow,
+    start: u64,
+    active: u32,
+    staged: *[set.width][stage_rows]u64,
+) void {
+    assert(active <= stage_rows);
+    assert(start + active <= rows.len);
+    for (0..active) |j| {
+        const row = &rows[@intCast(start + j)];
+        const instruction = switch (context.prog[row.pc]) {
+            .set => |instruction| instruction,
+            else => unreachable,
+        };
+        const vals = [set.width]u64{
+            context.g_at(row.pc), context.g_at(row.fp),            context.g_at(instruction.o),
+            instruction.k.c0,     instruction.k.c1,                instruction.k.c2,
+            context.g_at(row.r),  context.g_at(row.bytecode_read),
+        };
+        inline for (0..set.width) |c| staged[c][j] = vals[c];
+    }
+}
+
+fn fill_deref_run(
+    context: *const FillContext,
+    rows: []const trace_file.Drow,
+    start: u64,
+    active: u32,
+    staged: *[deref.width][stage_rows]u64,
+) void {
+    assert(active <= stage_rows);
+    assert(start + active <= rows.len);
+    for (0..active) |j| {
+        const row = &rows[@intCast(start + j)];
+        const instruction = switch (context.prog[row.pc]) {
+            .deref => |instruction| instruction,
+            else => unreachable,
+        };
+        const pointer = context.memory.word(@as(u64, row.fp) + instruction.o1);
+        assert(pointer.c1 == 0 and pointer.c2 == 0);
+        const v3 = context.limbs(@as(u64, row.fp) + instruction.o3);
+        const vals = [deref.width]u64{
+            context.g_at(row.pc),                  context.g_at(row.fp),
+            context.g_at(instruction.o1),          context.g_at(instruction.o2),
+            context.g_at(instruction.o3),          @intFromBool(instruction.mode.f_pc()),
+            @intFromBool(instruction.mode.f_fp()), pointer.c0,
+            v3[0],                                 v3[1],
+            v3[2],                                 context.g_at(row.r1),
+            context.g_at(row.r2),                  context.g_at(row.r3),
+            context.g_at(row.bytecode_read),
+        };
+        inline for (0..deref.width) |c| staged[c][j] = vals[c];
+    }
+}
+
+/// Fills a run of `JUMP` rows with one batched Montgomery inversion for `w = cond^-1`.
+/// Upstream: `JumpTable::fill`.
+fn fill_jump_run(
+    context: *const FillContext,
+    rows: []const trace_file.Jrow,
+    start: u64,
+    active: u32,
+    staged: *[jump.width][stage_rows]u64,
+) void {
+    assert(active <= stage_rows);
+    assert(start + active <= rows.len);
+    var acc = K.one;
+    for (0..active) |j| {
+        const row = &rows[@intCast(start + j)];
+        const instruction = switch (context.prog[row.pc]) {
+            .jump => |instruction| instruction,
+            else => unreachable,
+        };
+        const condition = context.memory.word(@as(u64, row.fp) + instruction.oc);
+        const target = context.memory.word(@as(u64, row.fp) + instruction.od);
+        const frame = context.memory.word(@as(u64, row.fp) + instruction.of);
+        assert(condition.c1 == 0 and condition.c2 == 0);
+        const cond: K = .{ .word = condition.c0 };
+        const taken = condition.c0 != 0;
+        const vals = [jump.width]u64{
+            context.g_at(row.pc),         context.g_at(row.fp),
+            context.g_at(instruction.oc), context.g_at(instruction.od),
+            context.g_at(instruction.of), condition.c0,
+            target.c0,                    frame.c0,
+            context.g_at(row.rc),         context.g_at(row.rd),
+            context.g_at(row.rf),         context.g_at(row.bytecode_read),
+            acc.word,                     @intFromBool(taken),
+        };
+        inline for (0..jump.width) |c| staged[c][j] = vals[c];
+        if (taken) acc = acc.multiply(cond);
+    }
+    var inv = acc.invert();
+    var j: u32 = active;
+    while (j > 0) {
+        j -= 1;
+        const cond: K = .{ .word = staged[jump.v_cond][j] };
+        if (cond.word == 0) {
+            staged[jump.w][j] = 0;
+        } else {
+            const prefix: K = .{ .word = staged[jump.w][j] };
+            staged[jump.w][j] = prefix.multiply(inv).word;
+            inv = inv.multiply(cond);
+        }
+    }
+}
+
+/// Fills only the non-virtual, non-Keccak-state columns of a `KECCAK` run (`v_in`, `v_out`, and
+/// `v_inw` are filled directly by `layout.build_keccak_columns`).
+fn fill_keccak_run(
+    context: *const FillContext,
+    rows: []const trace_file.Krow,
+    start: u64,
+    active: u32,
+    staged: *[keccakt.width][stage_rows]u64,
+) void {
+    assert(active <= stage_rows);
+    assert(start + active <= rows.len);
+    for (0..active) |j| {
+        const row = &rows[@intCast(start + j)];
+        const op = isa.KeccakOp.from_op(&context.prog[row.pc]);
+        const flag_word = op.flags.word().?;
+        const fill_b, const part_b, const part_a, const fill_a = row.placed;
+        staged[keccakt.pc][j] = context.g_at(row.pc);
+        staged[keccakt.fp][j] = context.g_at(row.fp);
+        staged[keccakt.flag_word][j] = flag_word;
+        staged[keccakt.part_b][j] = part_b;
+        staged[keccakt.part_a][j] = part_a;
+        for (op.offsets, 0..) |offset, k| staged[keccakt.o_m0 + k][j] = context.g_at(offset);
+        staged[keccakt.fill_col][j] = row.fill;
+        staged[keccakt.fill_b][j] = fill_b;
+        staged[keccakt.fill_a][j] = fill_a;
+        for (row.r, 0..) |count, k| staged[keccakt.r0 + k][j] = context.g_at(count);
+        staged[keccakt.rbc][j] = context.g_at(row.bytecode_read);
+    }
 }
 
 /// The row a padding row holds, past the rows the program executed: zero, but for `KECCAK`, whose
@@ -391,12 +449,9 @@ fn padding_row(comptime opcode: Opcode) [table_widths[@backingInt(opcode)]]u64 {
     return values;
 }
 
-/// Rows staged at a time: written a column's run at a time to avoid cache-set thrashing.
-const stage_rows = 32;
-
-/// Fill table `opcode`'s windows, the table's height long, row by row on the pool: row `i` is
-/// a function of the trace's row `i` alone, so the bytes do not depend on the split. An empty
-/// window is a column this fill leaves alone (the `KECCAK` input lanes in `q_keccak`).
+/// Fill table `opcode`'s windows, the table's height long, in column-major runs on the pool:
+/// row `i` is a function of the trace's row `i` alone, so the bytes do not depend on the split.
+/// An empty window is a column this fill leaves alone (`KECCAK`'s `v_in`, `v_out` and `v_inw`).
 pub fn fill(comptime opcode: Opcode, options: struct {
     context: *const FillContext,
     windows: []const []K,
@@ -412,52 +467,74 @@ pub fn fill(comptime opcode: Opcode, options: struct {
         context: *const FillContext,
         windows: []const []K,
         rows: u64,
+        height: u64,
+        stream: bool,
         padding: [width]u64,
 
         fn run(job: *const @This(), worker: u32, range: Pool.Range) void {
             assert(worker < Pool.workers_max);
-            assert(range.end <= job.windows[0].len or job.windows[0].len == 0);
-            var staged: [stage_rows][width]u64 = undefined;
-            var row = range.start;
-            while (row < range.end) {
-                const count: u64 = @min(stage_rows, range.end - row);
-                for (staged[0..@intCast(count)], 0..) |*values, i| {
-                    if (row + i < job.rows) {
-                        row_values(opcode, job.context, row + i, values);
-                    } else {
-                        values.* = job.padding;
+            assert(range.start <= range.end);
+            var staged: [width][stage_rows]u64 align(64) = undefined;
+            const zero_line: [stage_rows]u64 align(64) = @splat(0);
+            for (range.start..range.end) |block| {
+                const start = block * stage_rows;
+                const count: u32 = @intCast(@min(stage_rows, job.height - start));
+                const active: u32 = if (start < job.rows)
+                    @intCast(@min(count, job.rows - start))
+                else
+                    0;
+                if (active > 0) {
+                    fill_run(opcode, job.context, start, active, &staged);
+                    if (active < count) {
+                        for (job.windows, 0..) |window, col| {
+                            if (window.len == 0) continue;
+                            @memset(staged[col][active..count], job.padding[col]);
+                        }
                     }
                 }
-                for (job.windows, 0..) |window, column| {
+                for (job.windows, 0..) |window, col| {
                     if (window.len == 0) continue;
-                    for (staged[0..@intCast(count)], window[@intCast(row)..][0..@intCast(count)]) |
-                        *values,
-                        *slot,
-                    | slot.* = .{ .word = values[column] };
+                    const dst: []u64 = @ptrCast(window[@intCast(start)..][0..count]);
+                    const src: []const u64 = if (active > 0)
+                        staged[col][0..count]
+                    else if (job.padding[col] == 0)
+                        zero_line[0..count]
+                    else blk: {
+                        @memset(staged[col][0..count], job.padding[col]);
+                        break :blk staged[col][0..count];
+                    };
+                    if (job.stream) kernels_ntt.stream_copy(dst, src) else @memcpy(dst, src);
                 }
-                row += count;
             }
+            if (job.stream) kernels_ntt.stream_fence();
         }
     };
     const job: Job = .{
         .context = options.context,
         .windows = options.windows,
         .rows = rows,
+        .height = options.height,
+        .stream = options.height >= stream_height_min,
         .padding = padding_row(opcode),
     };
-    options.pool.for_each_range(options.height, &job, Job.run);
+    options.pool.for_each_range(stdx.div_ceil(options.height, stage_rows), &job, Job.run);
 }
 
-fn row_values(comptime opcode: Opcode, context: *const FillContext, row: u64, values: []u64) void {
+fn fill_run(
+    comptime opcode: Opcode,
+    context: *const FillContext,
+    start: u64,
+    active: u32,
+    staged: *[table_widths[@backingInt(opcode)]][stage_rows]u64,
+) void {
     const rows = @field(context.trace, @tagName(opcode));
-    assert(row < rows.len);
-    assert(values.len == table_widths[@backingInt(opcode)]);
-    const entry = &rows[@intCast(row)];
+    assert(active > 0 and active <= stage_rows);
+    assert(start + active <= rows.len);
     switch (opcode) {
-        .xor, .mul => row_arith(context, entry, values),
-        .set => row_set(context, entry, values),
-        .deref => row_deref(context, entry, values),
-        .jump => row_jump(context, entry, values),
-        .keccak => row_keccak(context, row, entry, values),
+        .xor, .mul => fill_arith_run(context, rows, start, active, staged),
+        .set => fill_set_run(context, rows, start, active, staged),
+        .deref => fill_deref_run(context, rows, start, active, staged),
+        .jump => fill_jump_run(context, rows, start, active, staged),
+        .keccak => fill_keccak_run(context, rows, start, active, staged),
     }
 }

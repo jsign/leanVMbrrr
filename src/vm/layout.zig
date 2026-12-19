@@ -14,7 +14,8 @@ const keccak = @import("../keccak.zig");
 const primitives_field = @import("../primitives/field.zig");
 const verifier_keccak = @import("../verifier/keccak_gkr.zig");
 const verifier_layout = @import("../verifier/layout.zig");
-const keccak_gkr = @import("../keccak_gkr/keccak_gkr.zig");
+const kernels_keccak = @import("../kernels/keccak.zig");
+const kernels_ntt = @import("../kernels/pcs_ntt.zig");
 const isa = @import("../isa/isa.zig");
 const Pool = @import("../parallel/pool.zig");
 const Arena = @import("../memory/arena.zig");
@@ -325,21 +326,23 @@ pub fn build(target: *Witness, options: *const BuildOptions) void {
 
     var windows: [columns_count][]K = undefined;
     witness.split_stack(options.q, &layout.placements, &windows);
-    @memset(options.q[@intCast(layout.committed_size())..], K.zero);
+    zero_tail(options.pool, options.q[@intCast(layout.committed_size())..]);
 
     const q_keccak = windows[qkeccak];
     assert(q_keccak.len == steps << vm_keccak.slot_log);
     const states = q_keccak[0..@intCast(vm_keccak.slots * steps)];
-    build_keccak_states(options.pool, arena, options.program, execution, states);
-    assign_keccak_windows(&windows, q_keccak, options.virt, steps);
+    build_keccak_columns(options.pool, options.program, execution, .{
+        .states = states,
+        .virt = options.virt,
+        .steps = steps,
+    });
+    assign_keccak_windows(&windows, q_keccak, steps);
 
     const context: tables.FillContext = .{
         .trace = &execution.trace,
         .memory = &execution.mem,
         .gpow = gpow,
         .prog = options.program.prog,
-        .keccak_inputs = states[0..@intCast(state_lanes * steps)],
-        .keccak_height = steps,
     };
     inline for (0..tables_count) |table| {
         const opcode: isa.Opcode = @fromBackingInt(@intCast(table));
@@ -365,83 +368,215 @@ pub fn build(target: *Witness, options: *const BuildOptions) void {
     assert(target.keccak_reduction.steps <= steps);
 }
 
-/// Reconstructs each executed `KECCAK` row's input state from write-once memory and writes the
-/// committed segment states into `states` via `keccak_gkr.commit_states`.
-fn build_keccak_states(
-    pool: *Pool,
-    arena: *Arena,
-    program: *const CompiledProgram,
-    execution: *const Execution,
-    states: []K,
-) void {
-    const count = execution.trace.keccak.len;
-    const shape = keccak_gkr.Shape.init(count, vm_keccak.depth);
-    assert(states.len == shape.slots() * shape.n());
-    const mark = arena.mark();
-    defer arena.release(mark);
-    const inputs = arena.push(keccak.State, count);
-    if (count > 0) {
-        const job: KeccakInputsJob = .{
-            .rows = execution.trace.keccak,
-            .prog = program.prog,
-            .memory = &execution.mem,
-            .out = inputs,
-        };
-        pool.for_each_range(count, &job, KeccakInputsJob.run);
+/// Zeroes the stack's pad tail in parallel, streaming when large.
+fn zero_tail(pool: *Pool, tail: []K) void {
+    assert(@sizeOf(K) == @sizeOf(u64));
+    if (tail.len < 1 << 14) {
+        @memset(tail, K.zero);
+        return;
     }
-    keccak_gkr.commit_states(pool, arena, shape, inputs, states);
+    const chunk_words = 1 << 10;
+    const Job = struct {
+        words: []u64,
+        fn run(job: *const @This(), worker: u32, range: Pool.Range) void {
+            assert(worker < Pool.workers_max);
+            assert(range.start <= range.end);
+            const zeros: [64]u64 align(64) = @splat(0);
+            for (range.start..range.end) |b| {
+                const start = b * chunk_words;
+                const end = @min(start + chunk_words, job.words.len);
+                var at = start;
+                while (at < end) : (at += 64) {
+                    const take = @min(64, end - at);
+                    const dst = job.words[@intCast(at)..][0..@intCast(take)];
+                    kernels_ntt.stream_copy(dst, zeros[0..@intCast(take)]);
+                }
+            }
+            kernels_ntt.stream_fence();
+        }
+    };
+    const job: Job = .{ .words = @ptrCast(tail) };
+    pool.for_each_range(stdx.div_ceil(tail.len, chunk_words), &job, Job.run);
+    assert(tail[tail.len - 1].word == 0);
 }
 
-const KeccakInputsJob = struct {
+const KeccakTargets = struct { states: []K, virt: []K, steps: u64 };
+
+/// Reconstructs each executed `KECCAK` row's input state from memory and computes its committed
+/// segment states (`states`: round 0 and round 12), output words (`v_out`), and input words
+/// (`v_inw`) in one four-way AVX2 pass, streaming directly into `q_keccak` and `virt`.
+fn build_keccak_columns(
+    pool: *Pool,
+    program: *const CompiledProgram,
+    execution: *const Execution,
+    targets: KeccakTargets,
+) void {
+    comptime {
+        assert(vm_keccak.depth == 12);
+        assert(vm_keccak.segments == 2);
+        assert(keccak_run % kernels_keccak.states_at_once == 0);
+        assert(vm_keccak.steps_min % keccak_run == 0);
+    }
+    const steps = targets.steps;
+    assert(steps % keccak_run == 0);
+    assert(targets.states.len == vm_keccak.slots * steps);
+    assert(targets.virt.len == virtual_columns * steps);
+    var zero_states: [4]keccak.State = @splat(@splat(0));
+    var zero_mid: [4]keccak.State = undefined;
+    kernels_keccak.keccak_f_4_split(vm_keccak.depth, &zero_states, &zero_mid);
+    const job: KeccakColumnsJob = .{
+        .rows = execution.trace.keccak,
+        .prog = program.prog,
+        .memory = &execution.mem,
+        .states = @ptrCast(targets.states),
+        .virt = @ptrCast(targets.virt),
+        .steps = steps,
+        .stream = steps >= 1 << 12,
+        .pad_mid = zero_mid[0],
+        .pad_out = verifier_keccak.output_words_of(&zero_states[0]),
+    };
+    pool.for_each_range(steps / keccak_run, &job, KeccakColumnsJob.run);
+}
+
+const keccak_run = 32;
+
+const KeccakColumnsJob = struct {
     rows: []const trace_file.Krow,
     prog: []const isa.Op,
     memory: *const execute_file.Memory,
-    out: []keccak.State,
+    states: []u64,
+    virt: []u64,
+    steps: u64,
+    stream: bool,
+    pad_mid: keccak.State,
+    pad_out: [verifier_keccak.output_words]u64,
 
-    fn run(job: *const KeccakInputsJob, worker: u32, range: Pool.Range) void {
+    fn run(job: *const KeccakColumnsJob, worker: u32, range: Pool.Range) void {
         assert(worker < Pool.workers_max);
-        assert(range.end <= job.rows.len);
-        const read_cells = verifier_layout.keccak_read_cells;
-        for (range.start..range.end) |index| {
-            const row = &job.rows[index];
-            const op = isa.KeccakOp.from_op(&job.prog[row.pc]);
-            var reads: [read_cells]isa.Limbs = undefined;
-            for (&reads, 0..) |*read_limbs, c| {
-                const parts = op.cell_parts(@intCast(c));
-                const word = job.memory.word(@as(u64, row.fp) + parts.offset + parts.step);
-                assert(word.c2 == 0);
-                read_limbs.* = .{ word.c0, word.c1 };
+        assert(range.end * keccak_run <= job.steps);
+        const zero_run: [keccak_run]u64 align(64) = @splat(0);
+        for (range.start..range.end) |block| {
+            const start = block * keccak_run;
+            if (start >= job.rows.len) {
+                job.write_padding(start, &zero_run);
+            } else {
+                job.write_active(start);
             }
-            const res = isa.keccak.keccak_input(op.flags, &reads);
-            job.out[index] = res.ok.state;
         }
+        if (job.stream) kernels_ntt.stream_fence();
+    }
+
+    fn write_padding(job: *const KeccakColumnsJob, start: u64, zeros: *const [keccak_run]u64) void {
+        assert(start + keccak_run <= job.steps);
+        assert(start >= job.rows.len);
+        const steps = job.steps;
+        var run_buf: [keccak_run]u64 align(64) = undefined;
+        for (0..state_lanes) |l| {
+            job.store(job.states[@intCast(l * steps + start)..][0..keccak_run], zeros);
+            run_buf = @splat(job.pad_mid[l]);
+            job.store(
+                job.states[@intCast((state_lanes + l) * steps + start)..][0..keccak_run],
+                &run_buf,
+            );
+        }
+        for (0..verifier_keccak.output_words) |w| {
+            run_buf = @splat(job.pad_out[w]);
+            job.store(job.virt[@intCast(w * steps + start)..][0..keccak_run], &run_buf);
+        }
+        for (0..verifier_keccak.input_words) |v| {
+            const col = verifier_keccak.output_words + v;
+            job.store(job.virt[@intCast(col * steps + start)..][0..keccak_run], zeros);
+        }
+    }
+
+    fn write_active(job: *const KeccakColumnsJob, start: u64) void {
+        const active: u32 = @intCast(@min(keccak_run, job.rows.len - start));
+        assert(active > 0 and active <= keccak_run);
+        assert(start + keccak_run <= job.steps);
+        var in_buf: [state_lanes][keccak_run]u64 align(64) = undefined;
+        var mid_buf: [state_lanes][keccak_run]u64 align(64) = undefined;
+        var out_buf: [verifier_keccak.output_words][keccak_run]u64 align(64) = undefined;
+        var inw_buf: [verifier_keccak.input_words][keccak_run]u64 align(64) = undefined;
+        for (0..keccak_run / 4) |g| {
+            var four_states: [4]keccak.State = @splat(@splat(0));
+            for (0..4) |k| {
+                const j = 4 * g + k;
+                if (j < active) {
+                    const row = &job.rows[@intCast(start + j)];
+                    const op = isa.KeccakOp.from_op(&job.prog[row.pc]);
+                    four_states[k] = read_keccak_state(job.memory, row, &op);
+                    const flag_word = op.flags.word().?;
+                    const inw = verifier_keccak.input_words_of(
+                        &four_states[k],
+                        flag_word,
+                        row.placed[1],
+                        row.placed[2],
+                    );
+                    for (inw, 0..) |word, v| inw_buf[v][j] = word;
+                } else {
+                    for (0..verifier_keccak.input_words) |v| inw_buf[v][j] = 0;
+                }
+                for (0..state_lanes) |l| in_buf[l][j] = four_states[k][l];
+            }
+            var four_mid: [4]keccak.State = undefined;
+            kernels_keccak.keccak_f_4_split(vm_keccak.depth, &four_states, &four_mid);
+            for (0..4) |k| {
+                const j = 4 * g + k;
+                for (0..state_lanes) |l| mid_buf[l][j] = four_mid[k][l];
+                const outw = verifier_keccak.output_words_of(&four_states[k]);
+                for (outw, 0..) |word, w| out_buf[w][j] = word;
+            }
+        }
+        const steps = job.steps;
+        for (0..state_lanes) |l| {
+            job.store(job.states[@intCast(l * steps + start)..][0..keccak_run], &in_buf[l]);
+            job.store(
+                job.states[@intCast((state_lanes + l) * steps + start)..][0..keccak_run],
+                &mid_buf[l],
+            );
+        }
+        for (0..verifier_keccak.output_words) |w| {
+            job.store(job.virt[@intCast(w * steps + start)..][0..keccak_run], &out_buf[w]);
+        }
+        for (0..verifier_keccak.input_words) |v| {
+            const col = verifier_keccak.output_words + v;
+            job.store(job.virt[@intCast(col * steps + start)..][0..keccak_run], &inw_buf[v]);
+        }
+    }
+
+    inline fn store(job: *const KeccakColumnsJob, dst: []u64, src: *const [keccak_run]u64) void {
+        if (job.stream) kernels_ntt.stream_copy(dst, src) else @memcpy(dst, src);
     }
 };
 
-/// Assigns the KECCAK table's virtual/spare windows: `v_out` and `v_inw` into `virt`, spare
-/// slots from `q_keccak`, and leaves `v_in` empty because `commit_states` already wrote them.
-fn assign_keccak_windows(
-    windows: *[columns_count][]K,
-    q_keccak: []K,
-    virt: []K,
-    steps: u64,
-) void {
+fn read_keccak_state(
+    memory: *const execute_file.Memory,
+    row: *const trace_file.Krow,
+    op: *const isa.KeccakOp,
+) keccak.State {
+    const read_cells = verifier_layout.keccak_read_cells;
+    var reads: [read_cells]isa.Limbs = undefined;
+    for (&reads, 0..) |*read_limbs, c| {
+        const parts = op.cell_parts(@intCast(c));
+        const word = memory.word(@as(u64, row.fp) + parts.offset + parts.step);
+        assert(word.c2 == 0);
+        read_limbs.* = .{ word.c0, word.c1 };
+    }
+    const res = isa.keccak.keccak_input(op.flags, &reads);
+    assert(res == .ok);
+    return res.ok.state;
+}
+
+/// Assigns the KECCAK table's spare windows from `q_keccak`. `v_in`, `v_out` and `v_inw` stay
+/// empty because `build_keccak_columns` already wrote them.
+fn assign_keccak_windows(windows: *[columns_count][]K, q_keccak: []K, steps: u64) void {
     const base = global_column_bases[op_keccak];
     assert(q_keccak.len == steps << vm_keccak.slot_log);
-    assert(virt.len == virtual_columns * steps);
+    assert(steps >= vm_keccak.steps_min);
     for (0..verifier_layout.qkeccak_spare) |k| {
         const start = (vm_keccak.slots + k) * steps;
         windows[base + verifier_layout.spare_local(@intCast(k))] =
             q_keccak[@intCast(start)..][0..@intCast(steps)];
-    }
-    for (0..verifier_keccak.output_words) |w| {
-        windows[base + tables.keccakt.v_out + w] =
-            virt[@intCast(w * steps)..][0..@intCast(steps)];
-    }
-    for (0..verifier_keccak.input_words) |v| {
-        const start = (verifier_keccak.output_words + v) * steps;
-        windows[base + tables.keccakt.v_inw + v] =
-            virt[@intCast(start)..][0..@intCast(steps)];
     }
 }
 
@@ -453,37 +588,64 @@ fn fill_shared(
     pool: *Pool,
 ) void {
     comptime assert(verifier_layout.global_columns_count == 6);
+    const shared_block = 64;
     const Job = struct {
-        limb0: []K,
-        limb1: []K,
-        limb2: []K,
-        count: []K,
+        limb0: []u64,
+        limb1: []u64,
+        limb2: []u64,
+        count: []u64,
         memory: *const execute_file.Memory,
         gpow: []const K,
+        stream: bool,
 
         fn run(job: *const @This(), worker: u32, range: Pool.Range) void {
             assert(worker < Pool.workers_max);
-            assert(range.end <= job.limb0.len);
-            for (range.start..range.end) |index| {
-                const cell = job.memory.cell(index);
-                job.limb0[index] = .{ .word = cell.word.c0 };
-                job.limb1[index] = .{ .word = cell.word.c1 };
-                job.limb2[index] = .{ .word = cell.word.c2 };
-                job.count[index] = job.gpow[cell.count];
+            assert(range.start <= range.end);
+            var buf: [4][8]u64 align(64) = undefined;
+            for (range.start..range.end) |b| {
+                const start = b * shared_block;
+                const end = @min(start + shared_block, job.limb0.len);
+                var at = start;
+                while (at < end) : (at += 8) {
+                    const take: usize = @intCast(@min(8, end - at));
+                    for (0..take) |j| {
+                        const cell = job.memory.cell(at + j);
+                        buf[0][j] = cell.word.c0;
+                        buf[1][j] = cell.word.c1;
+                        buf[2][j] = cell.word.c2;
+                        buf[3][j] = job.gpow[cell.count].word;
+                    }
+                    const dsts = [4][]u64{
+                        job.limb0[@intCast(at)..][0..take],
+                        job.limb1[@intCast(at)..][0..take],
+                        job.limb2[@intCast(at)..][0..take],
+                        job.count[@intCast(at)..][0..take],
+                    };
+                    inline for (0..4) |c| {
+                        if (job.stream) {
+                            kernels_ntt.stream_copy(dsts[c], buf[c][0..take]);
+                        } else {
+                            @memcpy(dsts[c], buf[c][0..take]);
+                        }
+                    }
+                }
             }
+            if (job.stream) kernels_ntt.stream_fence();
         }
     };
+    const cells = execution.mem.len();
     const job: Job = .{
-        .limb0 = windows[verifier_layout.memory_0],
-        .limb1 = windows[verifier_layout.memory_1],
-        .limb2 = windows[verifier_layout.memory_2],
-        .count = windows[verifier_layout.memory_final_counters],
+        .limb0 = @ptrCast(windows[verifier_layout.memory_0]),
+        .limb1 = @ptrCast(windows[verifier_layout.memory_1]),
+        .limb2 = @ptrCast(windows[verifier_layout.memory_2]),
+        .count = @ptrCast(windows[verifier_layout.memory_final_counters]),
         .memory = &execution.mem,
         .gpow = gpow,
+        .stream = cells >= 1 << 12,
     };
-    assert(job.limb0.len == execution.mem.len());
-    assert(job.count.len == execution.mem.len());
-    pool.for_each_range(job.limb0.len, &job, Job.run);
+    assert(job.limb0.len == cells);
+    assert(job.count.len == cells);
+    pool.for_each_range(stdx.div_ceil(cells, shared_block), &job, Job.run);
     const counters = windows[verifier_layout.bytecode_final_counters];
     assert(counters.len == execution.trace.bytecode_count.len);
     for (counters, execution.trace.bytecode_count) |*counter, count| counter.* = gpow[count];

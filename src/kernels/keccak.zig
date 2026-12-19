@@ -98,19 +98,37 @@ inline fn round_rows(
     }
 }
 
+/// Rounds `start..end` (even bounds) of Keccak-f[1600], in pairs: one into each of two states.
+///
+/// Upstream: `permute`.
+pub inline fn permute_range(
+    comptime Lane: type,
+    a: *[state_lanes]Lane,
+    comptime start: u32,
+    comptime end: u32,
+) void {
+    comptime {
+        assert(start % 2 == 0);
+        assert(end % 2 == 0);
+        assert(start <= end and end <= reference.rounds);
+    }
+    if (start == end) return;
+    var c: [5]Lane = undefined;
+    inline for (0..5) |x| c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
+    var e: [state_lanes]Lane = undefined;
+    var index: u32 = start;
+    while (index < end) : (index += 2) {
+        round_rows(Lane, 5, a, &e, &c, reference.round_constants[index]);
+        round_rows(Lane, 5, &e, a, &c, reference.round_constants[index + 1]);
+    }
+    assert(index == end);
+}
+
 /// The 24 rounds, in pairs: one into each of two states.
 ///
 /// Upstream: `permute`.
 pub inline fn permute(comptime Lane: type, a: *[state_lanes]Lane) void {
-    var c: [5]Lane = undefined;
-    inline for (0..5) |x| c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
-    var e: [state_lanes]Lane = undefined;
-    var index: u32 = 0;
-    while (index < reference.rounds) : (index += 2) {
-        round_rows(Lane, 5, a, &e, &c, reference.round_constants[index]);
-        round_rows(Lane, 5, &e, a, &c, reference.round_constants[index + 1]);
-    }
-    assert(index == reference.rounds);
+    permute_range(Lane, a, 0, reference.rounds);
 }
 
 /// `permute` where only the first row of the result is read: the last round computes row 0
@@ -147,14 +165,9 @@ pub fn keccak_f(state: *State) void {
     permute(u64, state);
 }
 
-/// Keccak-f[1600] of four states.
-pub fn keccak_f_4(states: *[states_at_once]State) void {
-    if (instructions.tier == .portable) {
-        for (states) |*state| reference.keccak_f(state);
-        return;
-    }
+/// Load four states into lane-major `[25]Lanes4` via six 4x4 YMM transposes.
+inline fn load_states_4(states: *const [states_at_once]State) [state_lanes]Lanes4 {
     @setRuntimeSafety(false);
-    // Register `i` holds lane `i` of every state, transposed in 4x4 YMM blocks.
     var lanes: [state_lanes]Lanes4 = undefined;
     inline for (0..6) |g| {
         const rows = [4]Lanes4{
@@ -167,7 +180,12 @@ pub fn keccak_f_4(states: *[states_at_once]State) void {
         inline for (0..4) |k| lanes[4 * g + k] = cols[k];
     }
     lanes[24] = .{ states[0][24], states[1][24], states[2][24], states[3][24] };
-    permute(Lanes4, &lanes);
+    return lanes;
+}
+
+/// Store lane-major `[25]Lanes4` back to four states via six 4x4 YMM transposes.
+inline fn store_states_4(lanes: *const [state_lanes]Lanes4, states: *[states_at_once]State) void {
+    @setRuntimeSafety(false);
     inline for (0..6) |g| {
         const rows = transpose4(.{
             lanes[4 * g],
@@ -178,6 +196,50 @@ pub fn keccak_f_4(states: *[states_at_once]State) void {
         inline for (0..4) |l| states[l][4 * g ..][0..4].* = rows[l];
     }
     inline for (0..states_at_once) |l| states[l][24] = lanes[24][l];
+}
+
+/// Keccak-f[1600] of four states.
+pub fn keccak_f_4(states: *[states_at_once]State) void {
+    if (instructions.tier == .portable) {
+        for (states) |*state| reference.keccak_f(state);
+        return;
+    }
+    var lanes = load_states_4(states);
+    permute(Lanes4, &lanes);
+    store_states_4(&lanes, states);
+}
+
+/// Keccak-f[1600] of four states, capturing the intermediate states after `mid` rounds in
+/// `mid_out` and leaving the final 24-round states in `states`.
+pub fn keccak_f_4_split(
+    comptime mid: u32,
+    states: *[states_at_once]State,
+    mid_out: *[states_at_once]State,
+) void {
+    comptime assert(mid % 2 == 0 and mid <= reference.rounds);
+    if (instructions.tier == .portable) {
+        keccak_f_4_split_scalar(mid, states, mid_out);
+        return;
+    }
+    var lanes = load_states_4(states);
+    permute_range(Lanes4, &lanes, 0, mid);
+    store_states_4(&lanes, mid_out);
+    permute_range(Lanes4, &lanes, mid, reference.rounds);
+    store_states_4(&lanes, states);
+}
+
+/// Scalar twin of `keccak_f_4_split`.
+pub fn keccak_f_4_split_scalar(
+    comptime mid: u32,
+    states: *[states_at_once]State,
+    mid_out: *[states_at_once]State,
+) void {
+    comptime assert(mid % 2 == 0 and mid <= reference.rounds);
+    for (states, mid_out) |*state, *mid_state| {
+        permute_range(u64, state, 0, mid);
+        mid_state.* = state.*;
+        permute_range(u64, state, mid, reference.rounds);
+    }
 }
 
 /// Keccak-f[1600] of every state in place, four at a time, and the remainder one at a time.
@@ -220,5 +282,25 @@ test "kernels: Keccak-f of the zero state is the known answer" {
         try std.testing.expectEqual(0xF1258F7940E1DDE7, state[0]);
         try std.testing.expectEqual(0x84D5CCF933C0478A, state[1]);
         try std.testing.expectEqual(0xEAF1FF7B5CECA249, state[24]);
+    }
+}
+
+test "kernels: split four-way Keccak-f matches scalar twin and full reference" {
+    var random = generator.SplitMix64.init(0x73706c6974);
+    var input: [4]State = undefined;
+    for (&input) |*state| random.fill(state);
+    input[0] = @splat(0);
+    var want_final = input;
+    var want_mid: [4]State = undefined;
+    keccak_f_4_split_scalar(12, &want_final, &want_mid);
+    var got_final = input;
+    var got_mid: [4]State = undefined;
+    keccak_f_4_split(12, &got_final, &got_mid);
+    var full = input;
+    keccak_f_many_scalar(&full);
+    for (0..4) |i| {
+        try std.testing.expectEqualSlices(u64, &want_mid[i], &got_mid[i]);
+        try std.testing.expectEqualSlices(u64, &want_final[i], &got_final[i]);
+        try std.testing.expectEqualSlices(u64, &full[i], &got_final[i]);
     }
 }
