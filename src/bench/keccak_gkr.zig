@@ -15,7 +15,6 @@ const std = @import("std");
 const stdx = @import("../stdx.zig");
 const field = @import("../field.zig");
 const keccak = @import("../keccak.zig");
-const sponge = @import("../sponge.zig");
 const constants = @import("../constants.zig");
 const multilinear = @import("../primitives/multilinear.zig");
 const verifier_keccak = @import("../verifier/keccak_gkr.zig");
@@ -38,7 +37,6 @@ const Shape = keccak_gkr.Shape;
 const Witness = keccak_gkr.Witness;
 const linux = std.os.linux;
 
-const state_lanes = keccak.state_lanes;
 const n_log_default = 14;
 const n_log_max = 22;
 const repeat_max = 64;
@@ -99,7 +97,8 @@ const Bench = struct {
     arena: Arena,
     committed: []K,
     blocks: []align(64) u64,
-    stream: []E,
+    stream: []u8,
+    block_weights: []E,
     inputs: []keccak.State,
     instances: u64,
 
@@ -132,7 +131,10 @@ const Bench = struct {
         @memset(bench.blocks, 0);
         assert(bench.instances <= n);
         const scalars = verifier_keccak.stream_scalars(bench.shape.keccak_shape());
-        bench.stream = try gpa.alloc(E, 2 * (scalars + 64));
+        bench.stream = try gpa.alloc(u8, 2 * 24 * (scalars + 64));
+        const slot_bits = @as(u64, 64) << @intCast(bench.shape.slot_log());
+        bench.block_weights = try gpa.alloc(E, slot_bits);
+        @memset(bench.block_weights, E.zero);
         assert(bench.arena.used == 0);
     }
 
@@ -157,29 +159,31 @@ const Bench = struct {
             .stream = bench.stream,
             .pool = &bench.pool,
         });
-        state.grind(sponge.grinding_bits(shape.n_log));
         var instance: [constants.table_log_max]E = undefined;
         state.samples(instance[0..shape.n_log]);
         // A claim on the outputs, not the true one: the reduction's work does not depend on it.
-        var lanes: [state_lanes]E = undefined;
-        for (&lanes, 0..) |*lane, l| lane.* = .{ .c0 = l + 1, .c1 = 7 };
-        state.add_scalars(&lanes);
+        var weights: [verifier_keccak.bits]E = undefined;
+        for (&weights, 0..) |*weight, j| weight.* = .{ .c0 = j + 1, .c1 = 7, .c2 = 3 };
+        const value: E = .{ .c0 = 1, .c1 = 2, .c2 = 3 };
+        state.add_scalar(value);
         const output: keccak_gkr.OutputClaim = .{
             .instance = instance[0..shape.n_log],
-            .lanes = lanes,
+            .weights = &weights,
+            .value = value,
+            .block_weights = bench.block_weights,
         };
-        var openings: keccak_gkr.Openings = undefined;
+        var opening: keccak_gkr.Opening = undefined;
         timings.* = .{};
         keccak_gkr.prove(&witness, &bench.pool, &bench.arena, &state, .{
             .committed = bench.committed,
             .output = &output,
             .timings = timings,
-        }, &openings);
+        }, &opening);
         const elapsed = now() - start;
         timings.witness_ns = witness_ns;
         var hash: u64 = 0;
-        for (state.stream[0..state.stream_count]) |value| {
-            hash = (hash ^ value.c0 ^ (value.c1 *% 3)) *% 0x100_0000_01b3;
+        for (state.stream[0..state.stream_len]) |byte| {
+            hash = (hash ^ byte) *% 0x100_0000_01b3;
         }
         checksum.* = hash;
         assert(bench.arena.used == 0);
@@ -221,7 +225,7 @@ const Kernels = struct {
 
     block: *[keccak_gkr.witness.block_len]u64,
     weights: *[bits]E,
-    words: *[2][bits]u64,
+    words: *[3][bits]u64,
     table_rows: []u64,
     basis: basis_file.Basis,
     field: power_kernel.Field,
@@ -233,14 +237,15 @@ const Kernels = struct {
         k.block = try gpa.create([keccak_gkr.witness.block_len]u64);
         for (k.block) |*word| word.* = next(&k.seed);
         k.weights = try gpa.create([bits]E);
-        for (k.weights) |*weight| weight.* = .{ .c0 = next(&k.seed), .c1 = next(&k.seed) };
-        k.words = try gpa.create([2][bits]u64);
-        for (&k.words[0], &k.words[1]) |*low, *high| {
-            low.* = next(&k.seed);
-            high.* = next(&k.seed);
+        for (k.weights) |*weight| {
+            weight.* = .{ .c0 = next(&k.seed), .c1 = next(&k.seed), .c2 = next(&k.seed) };
         }
-        k.table_rows = try gpa.alloc(u64, 8 * bits);
-        assert(k.table_rows.len == 4 * 2 * bits);
+        k.words = try gpa.create([3][bits]u64);
+        for (k.words) |*limb| {
+            for (limb) |*word| word.* = next(&k.seed);
+        }
+        k.table_rows = try gpa.alloc(u64, 12 * bits);
+        assert(k.table_rows.len == 4 * 3 * bits);
         assert(k.seed != 3);
         try k.product(gpa);
         try k.skip(gpa);
@@ -255,7 +260,7 @@ const Kernels = struct {
         for (0..iterations) |_| product_kernel.groups_init(groups, k.weights);
         report("product: groups init", start, iterations);
         const payloads = try gpa.create([bits]product_kernel.Part);
-        const rows = try gpa.create([128]product_kernel.Part);
+        const rows = try gpa.create([192]product_kernel.Part);
         const sums = try gpa.create([product_kernel.payload_bits]product_kernel.Wide);
         @memset(sums, product_kernel.wide_zero);
         start = now();
@@ -272,28 +277,27 @@ const Kernels = struct {
 
     fn skip(k: *Kernels, gpa: std.mem.Allocator) !void {
         const skip_block = try gpa.create(skip_kernel.Skip);
-        assert(k.words.len == 2);
+        assert(k.words.len == 3);
         assert(k.words[0].len == bits);
         var start = now();
         for (0..iterations) |_| skip_kernel.run(skip_block, k.block, k.words);
         report("skip: block", start, iterations);
         std.mem.doNotOptimizeAway(skip_block);
         const basis_tables = try gpa.alloc(bit_fold.Table, basis_file.tables_count);
-        const s: E = .{ .c0 = next(&k.seed), .c1 = next(&k.seed) | 1 };
+        const s: E = .{ .c0 = next(&k.seed), .c1 = next(&k.seed), .c2 = next(&k.seed) | 1 };
         start = now();
         for (0..iterations) |_| k.basis.init(basis_tables, s);
         report("basis: init", start, iterations);
-        k.field = power_kernel.Field.init(k.basis.to_poly(s.power(128)));
+        k.field = power_kernel.Field.init(k.basis.to_poly(s.power(192)));
     }
 
     fn tables(k: *Kernels, gpa: std.mem.Allocator) !void {
         const maps = try gpa.create(rows_kernel.RowMaps);
-        assert(k.field.modulus[0] != 0 or k.field.modulus[1] != 0);
-        assert(k.table_rows.len >= 4 * 2 * bits);
-        var fold: [2][rows_kernel.RowMaps.group]u64 = undefined;
-        for (&fold[0], &fold[1]) |*low, *high| {
-            low.* = next(&k.seed);
-            high.* = next(&k.seed);
+        assert(k.field.modulus[0] != 0 or k.field.modulus[1] != 0 or k.field.modulus[2] != 0);
+        assert(k.table_rows.len >= 4 * 3 * bits);
+        var fold: [3][rows_kernel.RowMaps.group]u64 = undefined;
+        for (&fold) |*limb| {
+            for (limb) |*word| word.* = next(&k.seed);
         }
         var start = now();
         for (0..iterations) |_| maps.init(&k.field, &fold);
@@ -301,8 +305,8 @@ const Kernels = struct {
         start = now();
         for (0..iterations) |_| maps.rows(k.block, k.table_rows, 4);
         report("row maps: block", start, iterations);
-        const row = 2 * bits;
-        const split_weights = try gpa.alloc(u64, 2 * row);
+        const row = 3 * bits;
+        const split_weights = try gpa.alloc(u64, 3 * row);
         power_kernel.split_row(&k.field, k.table_rows[0..row], bits, split_weights);
         var sources: [25][2]u32 = undefined;
         for (&sources, 0..) |*source, lane| {

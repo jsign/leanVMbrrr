@@ -2,7 +2,7 @@
 
 This is a port of [leanVM](https://github.com/leanEthereum/leanVM) to Zig, written in [Tiger Style](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md). It has no dependencies.
 
-Upstream is pinned at `9d84a9bf3f07f812c6ad7b7126787defa8db61f4` (`bindings-v0.22.0`). The prover gives the same proof bytes as upstream at that commit, and the verifier the same verdicts. Any difference from upstream's behavior is a bug here.
+Upstream is pinned at `9e2be15fa108cebd2b374f20e7e5955af6cacdbf` (`bindings-v0.25.0`). The prover gives the same proof bytes as upstream at that commit, and the verifier the same verdicts. Any difference from upstream's behavior is a bug here.
 
 It's a work in progress. We're still optimizing, and we update the numbers below as we go.
 
@@ -94,7 +94,7 @@ Regenerating the vectors needs cargo and a checkout of upstream at the pin in `.
 ```bash
 mkdir -p .upstream/leanVM && cd .upstream/leanVM && git init -q
 git remote add origin https://github.com/leanEthereum/leanVM
-git fetch -q --depth 1 origin 9d84a9bf3f07f812c6ad7b7126787defa8db61f4 && git checkout -q FETCH_HEAD
+git fetch -q --depth 1 origin 9e2be15fa108cebd2b374f20e7e5955af6cacdbf && git checkout -q FETCH_HEAD
 ```
 
 Then `zig build vectors:generate` rewrites `vectors/generated/` and the manifest, which takes minutes.

@@ -41,11 +41,11 @@ const whir_lanes = 128;
 const radix8_slab_rows = [_]u32{ 3, 1 << 2, 1 << 5, 1 << 12 };
 const cache_line_words = 8;
 /// The largest benchmark holds three arrays of 2^22 elements of E.
-const words_max = 3 * 2 * (1 << 22);
+const words_max = 3 * 3 * (1 << 22);
 const name_bytes_max = 64;
 
 comptime {
-    assert(field_elements[1] * 2 * 3 == words_max);
+    assert(field_elements[1] * 3 * 3 == words_max);
     assert(keccak_states[1] * kernels.keccak.state_lanes <= words_max);
     assert(field_elements_total % field_elements[1] == 0);
     assert(keccak_states_total % keccak_states[1] == 0);
@@ -125,9 +125,9 @@ const Context = struct {
 };
 
 fn elements_of(words: []u64) []E {
-    assert(words.len % 2 == 0);
+    assert(words.len % 3 == 0);
     const elements: []E = @ptrCast(words);
-    assert(elements.len * 2 == words.len);
+    assert(elements.len * 3 == words.len);
     return elements;
 }
 
@@ -175,7 +175,7 @@ fn bench_field(context: *const Context, elements: u64) !void {
             .checksum = checksum(buffer[2]),
         });
     }
-    const buffer = context.buffers(3, 2 * elements);
+    const buffer = context.buffers(3, 3 * elements);
     var random = SplitMix64.init(seed);
     random.fill(buffer[0]);
     random.fill(buffer[1]);
@@ -209,7 +209,7 @@ fn bench_field(context: *const Context, elements: u64) !void {
             .elements = elements,
             .pass_count = pass_count,
             .nanoseconds = nanoseconds,
-            .checksum = checksum(&.{ sum.c0, sum.c1 }),
+            .checksum = checksum(&.{ sum.c0, sum.c1, sum.c2 }),
         });
     }
 }

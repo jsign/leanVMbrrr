@@ -353,7 +353,7 @@ function describe() {
   for (const e of document.querySelectorAll("#howto .commit")) e.textContent = commit;
   for (const e of document.querySelectorAll("#howto .upstream")) e.textContent = upstream;
   document.getElementById("note").textContent =
-    `leanVM is upstream's experimental prover at ${upstream.slice(0, 7)}, the commit this port follows, so the numbers here are not comparable with leanvm.org's, which measures a newer commit. ` +
+    `leanVM is upstream's prover at ${upstream.slice(0, 7)}, the commit this port follows, so the numbers here are not comparable with leanvm.org's, which measures a newer commit. ` +
     `Times are the mean of ${DATA.passes} passes after a warm-up, measured on ${DATA.date}. Peak RAM is the proving process's peak resident set. Proof size is the whole aggregate proof, as upstream reports it. Recursion times the node alone: its 16 leaves are proved beforehand.`;
 }
 

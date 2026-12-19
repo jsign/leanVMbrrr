@@ -30,7 +30,7 @@ const linux = std.os.linux;
 /// The claims of the instance: four points, each over a lane and over slices of it.
 const claims_count = 128;
 const usage = "usage: bench-pcs [--log-n n] [--lanes l] [--rate r] [--threads t] [--repeat k]\n";
-const stream_max = 1 << 15;
+const stream_max = @import("../verifier/verifier.zig").stream_bytes_max;
 
 const Arguments = struct {
     log_n: u32 = 26,
@@ -160,7 +160,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print(header, .{
         arguments.log_n, ratio, arguments.lanes, worker_count, bound_gib,
     });
-    const stream = try allocator.alloc(E, stream_max);
+    const stream = try allocator.alloc(u8, stream_max);
     const openings = try allocator.create(pcs.Openings);
     for (0..arguments.repeat + 1) |pass| {
         const resources: Resources = .{
@@ -177,7 +177,7 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-const Resources = struct { pool: *Pool, arena: *Arena, stream: []E, openings: *pcs.Openings };
+const Resources = struct { pool: *Pool, arena: *Arena, stream: []u8, openings: *pcs.Openings };
 
 /// One commit and open of the instance, their times in milliseconds.
 fn prove(instance: *const Instance, resources: Resources) [2]f64 {

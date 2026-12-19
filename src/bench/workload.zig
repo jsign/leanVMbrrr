@@ -62,8 +62,7 @@ const program_name_bytes_max = 1 << 16;
 const run_bytes = 4 + 9 * 8;
 
 /// The most a serialized proof takes: the longest stream and every phase's openings.
-pub const encoded_bytes_max: u64 =
-    @as(u64, verifier.stream_scalars_max) * @sizeOf(E) + pcs.Openings.bytes_max;
+pub const encoded_bytes_max: u64 = verifier.stream_bytes_max + pcs.Openings.bytes_max;
 
 comptime {
     assert(names_count == 6);
@@ -93,7 +92,7 @@ pub const Workload = struct {
     gpow: vm.GPow,
     stacked: []u64,
     bytecode_storage: []align(8) u8,
-    stream: []E,
+    stream: []u8,
     openings: *pcs.Openings,
     verifier_memory: *verifier.Memory,
     layout: *vm.Layout,
@@ -130,7 +129,7 @@ pub const Workload = struct {
         target.stacked = try allocator.alloc(u64, words);
         const bytecode_bytes = verifier.Bytecode.storage_size(words);
         target.bytecode_storage = try allocator.alignedAlloc(u8, .@"8", bytecode_bytes);
-        target.stream = try allocator.alloc(E, verifier.stream_scalars_max);
+        target.stream = try allocator.alloc(u8, verifier.stream_bytes_max);
         target.openings = try allocator.create(pcs.Openings);
         const verifier_limits: verifier.Limits = .{ .bytecode_log_max = limits.bytecode_log };
         const memory_bytes = verifier.Memory.size(verifier_limits);
@@ -140,7 +139,7 @@ pub const Workload = struct {
         target.proof_buffer = try allocator.alloc(u8, encoded_bytes_max);
         target.encoded = try allocator.alloc(u8, encoded_bytes_max);
         assert(target.storage.cells.len == @as(u64, 1) << @intCast(limits.cells_log));
-        assert(target.stream.len == verifier.stream_scalars_max);
+        assert(target.stream.len == verifier.stream_bytes_max);
     }
 
     /// Loads a workload's files into the buffers. The files are read with `gpa` and freed
@@ -163,10 +162,10 @@ pub const Workload = struct {
         workload.witness = try isa.dump.load_streams(&workload.streams_storage, stream_bytes);
         const public_input = try files.read("{s}/public_input.bin", @tagName(options.name));
         defer options.gpa.free(public_input);
-        if (public_input.len != 32) return error.WorkloadFile;
+        if (public_input.len != 48) return error.WorkloadFile;
         workload.public_input = .{
-            E.from_bytes(public_input[0..16]),
-            E.from_bytes(public_input[16..32]),
+            E.from_bytes(public_input[0..24]),
+            E.from_bytes(public_input[24..48]),
         };
         try workload.load_run(&files);
         try workload.program.init(.{
@@ -286,11 +285,10 @@ pub const Workload = struct {
             return error.ProofDiffers;
         }
         if (std.mem.findDiff(u8, expected, bytes)) |offset| {
-            const scalars = proved.state.stream_count;
-            const index = offset / @sizeOf(E);
-            if (index < scalars) {
-                std.debug.print("{t}: the stream differs at scalar {d} of {d}\n", .{
-                    workload.name, index, scalars,
+            const stream_len = proved.state.stream_len;
+            if (offset < stream_len) {
+                std.debug.print("{t}: the stream differs at byte {d} of {d}\n", .{
+                    workload.name, offset, stream_len,
                 });
             } else {
                 std.debug.print("{t}: the Merkle openings differ at byte {d} of {d}\n", .{

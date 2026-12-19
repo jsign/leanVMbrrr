@@ -24,7 +24,7 @@ const assert = stdx.assert;
 const Io = std.Io;
 
 /// The upstream commit the port follows. `src/scripts/vectors.zig` and `README.md` name it too.
-const upstream_commit = "9d84a9bf3f07f812c6ad7b7126787defa8db61f4";
+const upstream_commit = "9e2be15fa108cebd2b374f20e7e5955af6cacdbf";
 const upstream_path = ".upstream/leanVM";
 const upstream_bench_path = upstream_path ++ "/target/release/leanvm-bench";
 const output_path = "site/benchmarks.json";
@@ -329,7 +329,7 @@ fn measure_pair(
     const repeat = try std.fmt.allocPrint(context.arena, "{d}", .{arguments.repeat});
     const cooldown = try std.fmt.allocPrint(context.arena, "{d}", .{arguments.cooldown_seconds});
     const upstream_argv = try std.mem.concat(context.arena, []const u8, &.{
-        &.{ upstream_bench_path, "--prover", "experimental", "--threads", threads },
+        &.{ upstream_bench_path, "--threads", threads },
         &.{ "--repeat", repeat, "--cooldown", cooldown },
         benchmark.upstream,
     });
