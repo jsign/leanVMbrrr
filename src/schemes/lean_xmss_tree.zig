@@ -1,7 +1,7 @@
 //! One Merkle tree over the `2^32` one-time keys (`cached_level` up in `Tree`, the levels
 //! below hashed again per path). A pruned key has a range of its leaves: node `j` of a level
 //! is real when a leaf of the range is under it, the hash of its two children, and otherwise a
-//! surrogate node, a hash of the seed in place of its subtree.
+//! surrogate node, derived from the seed via SHAKE256 in place of its subtree.
 //!
 //! Nothing here allocates: the caller owns the storage holding `upper`, sized by
 //! `storage_nodes(leaves)`.
@@ -16,7 +16,7 @@ const xmss = @import("lean_xmss.zig");
 const assert = stdx.assert;
 const Digest = hash.Digest;
 const PublicParam = hash.PublicParam;
-const SchemeSeed = hash.SchemeSeed;
+const SecretKey = hash.SecretKey;
 const LeafIndex = xmss.LeafIndex;
 const LeafRange = xmss.LeafRange;
 
@@ -54,20 +54,45 @@ pub const NodePosition = struct {
     index: u32,
 };
 
+/// The address of node `position.index` at `position.level`. Upstream: `node_adrs`.
+pub fn node_adrs(position: NodePosition) hash.Adrs {
+    assert(position.level >= 1);
+    assert(position.level <= tree_height);
+    return hash.adrs(.{
+        .typ = hash.adrs_tree,
+        .word2 = position.level,
+        .word3 = position.index,
+    });
+}
+
 /// The Merkle parent at `position`. Upstream: `node`.
 pub fn node(
     public_parameter: *const PublicParam,
     position: NodePosition,
     children: *const [2]Digest,
 ) Digest {
-    assert(position.level >= 1);
-    assert(position.level <= tree_height);
-    const tweak: hash.Tweak = .{
-        .type = .node,
-        .hi = position.level,
-        .lo = position.index,
-    };
-    return hash.th(public_parameter, tweak, std.mem.sliceAsBytes(children));
+    const a = node_adrs(position);
+    return hash.th(public_parameter, &a, std.mem.sliceAsBytes(children));
+}
+
+/// The root that `leaf`, at leaf index `leaf_index`, and its `path` reach.
+/// Upstream: `tree_fold`.
+pub fn tree_fold(
+    public_parameter: *const PublicParam,
+    leaf_index: LeafIndex,
+    leaf: Digest,
+    path: []const Digest,
+) Digest {
+    assert(path.len <= tree_height);
+    var current = leaf;
+    for (path, 0..) |*sibling, level_below| {
+        const right = (leaf_index >> @intCast(level_below)) & 1 == 1;
+        const pair: [2]Digest = if (right) .{ sibling.*, current } else .{ current, sibling.* };
+        const level: u32 = @intCast(level_below + 1);
+        const position: NodePosition = .{ .level = level, .index = above(leaf_index, level) };
+        current = node(public_parameter, position, &pair);
+    }
+    return current;
 }
 
 /// The index of the node of `level` above `leaf`. Upstream: `above`.
@@ -114,11 +139,27 @@ pub fn cache_storage_nodes(bytes: []const u8) ?u32 {
     return storage_nodes(leaves);
 }
 
+/// The surrogate node `j` of `level`: the first `n` bytes of SHAKE256 of
+/// `P | ADRSc(SURROGATE, 0, level, j) | S`. Upstream: `surrogate`.
+fn surrogate(
+    public_parameter: *const PublicParam,
+    seed: *const SecretKey,
+    level: u32,
+    j: u32,
+) Digest {
+    assert(level <= tree_height);
+    const a = hash.adrs(.{ .typ = hash.adrs_surrogate, .word2 = level, .word3 = j });
+    var out: [1]Digest = undefined;
+    hash.secrets(public_parameter, seed, &a, &out);
+    assert(a[9] == hash.adrs_surrogate);
+    return out[0];
+}
+
 /// Node `j` of `level`: of `nodes` (starting above `first`), or a surrogate.
 /// Upstream: `node_or_surrogate`.
 fn node_or_surrogate(
     public_parameter: *const PublicParam,
-    seed: *const SchemeSeed,
+    seed: *const SecretKey,
     nodes: []const Digest,
     first: LeafIndex,
     level: u32,
@@ -130,8 +171,7 @@ fn node_or_surrogate(
         assert(@as(u64, j - base) < nodes.len);
         return nodes[j - base];
     }
-    const tweak: hash.Tweak = .{ .type = .surrogate, .hi = level, .lo = j };
-    return hash.th(public_parameter, tweak, &seed.bytes);
+    return surrogate(public_parameter, seed, level, j);
 }
 
 /// The leaves of `leaves` under the node of `cached_level` above `leaf`.
@@ -148,10 +188,10 @@ fn subtree_leaves_of(leaves: LeafRange, leaf: LeafIndex) LeafRange {
 }
 
 /// Hashes `under` (within one `cached_level` subtree) up to its root at `cached_level`.
-/// With `path`, fills `path[0..cached_level]` for `leaf`. Upstream: `subtree`.
+/// With `path_out`, fills `path_out[0..cached_level]` for `leaf`. Upstream: `subtree`.
 fn subtree(
     public_parameter: *const PublicParam,
-    seed: *const SchemeSeed,
+    seed: *const SecretKey,
     under: LeafRange,
     scratch: *Scratch,
     path_out: ?*[tree_height]Digest,
@@ -244,7 +284,7 @@ pub const Tree = struct {
     pub fn build(
         target: *Tree,
         public_parameter: *const PublicParam,
-        seed: *const SchemeSeed,
+        seed: *const SecretKey,
         leaves: LeafRange,
         storage: []Digest,
     ) void {
@@ -270,7 +310,7 @@ pub const Tree = struct {
     pub fn load(
         target: *Tree,
         public_parameter: *const PublicParam,
-        seed: *const SchemeSeed,
+        seed: *const SecretKey,
         leaves: LeafRange,
         cached_bytes: []const u8,
         storage: []Digest,
@@ -289,7 +329,7 @@ pub const Tree = struct {
     fn build_upper(
         tree: *Tree,
         public_parameter: *const PublicParam,
-        seed: *const SchemeSeed,
+        seed: *const SecretKey,
         storage: []Digest,
     ) void {
         assert(storage.len == tree.offsets[upper_levels_count]);
@@ -342,7 +382,7 @@ pub const Tree = struct {
     pub fn path(
         tree: *const Tree,
         public_parameter: *const PublicParam,
-        seed: *const SchemeSeed,
+        seed: *const SecretKey,
         leaf: LeafIndex,
         target: *[tree_height]Digest,
     ) void {
@@ -401,7 +441,7 @@ fn rule_done_push(
 
 fn by_the_rule(
     public_parameter: *const PublicParam,
-    seed: *const SchemeSeed,
+    seed: *const SecretKey,
     leaves: LeafRange,
 ) Digest {
     assert(leaves.valid());
@@ -418,7 +458,7 @@ fn by_the_rule(
         const first_j = above(leaves.first, item.level);
         const last_j = above(leaves.last, item.level);
         if (item.j < first_j or item.j > last_j) {
-            const surr = node_or_surrogate(public_parameter, seed, &.{}, 1, item.level, item.j);
+            const surr = surrogate(public_parameter, seed, item.level, item.j);
             done_count = rule_done_push(public_parameter, &done, done_count, .{
                 .level = item.level,
                 .j = item.j,
@@ -444,11 +484,10 @@ fn by_the_rule(
     return done[0].digest;
 }
 
-// Upstream: `crates/lean_xmss/src/tree.rs:165`, `root_follows_the_rule`.
+// Upstream: `crates/lean_xmss/src/tree.rs:175`, `root_follows_the_rule`.
 test "xmss: a pruned key's root follows the rule" {
     const gpa = std.testing.allocator;
-    const key_seed: hash.SecretKey = @splat(5);
-    const seed = hash.scheme_seed(&key_seed);
+    const seed: SecretKey = @splat(5);
     const max = std.math.maxInt(LeafIndex);
     const ranges = [_]LeafRange{
         .{ .first = 7, .last = 7 },
@@ -458,13 +497,15 @@ test "xmss: a pruned key's root follows the rule" {
         .{ .first = max - 300, .last = max },
     };
     for (ranges) |leaves| {
-        const pp = hash.public_param(&seed, leaves);
+        const kv = hash.key_values(&seed, leaves);
         const storage = try gpa.alloc(Digest, storage_nodes(leaves).?);
         defer gpa.free(storage);
         var built: Tree = undefined;
-        built.build(&pp, &seed, leaves, storage);
-        // Check surrogate directly (no nodes in slice even if first=1? Note base of level 32 is 0;
-        // check surrogate when item.j < first_j or > last_j separately!).
-        try std.testing.expectEqualSlices(u8, &by_the_rule(&pp, &seed, leaves), &built.root());
+        built.build(&kv.public_param, &seed, leaves, storage);
+        try std.testing.expectEqualSlices(
+            u8,
+            &by_the_rule(&kv.public_param, &seed, leaves),
+            &built.root(),
+        );
     }
 }

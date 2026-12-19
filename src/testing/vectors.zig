@@ -32,9 +32,9 @@ pub fn hex_decode(target: []u8, text: []const u8) ![]u8 {
 
 test "vectors: the upstream files are readable" {
     const gpa = std.testing.allocator;
-    const commit = try read(gpa, "upstream/lean_sphincs/ethlib/COMMIT");
-    defer gpa.free(commit);
-    try std.testing.expectEqualStrings("c4474ed422d83b6b735ef802ee43960abe1b788f\n", commit);
+    const sphincs = try read(gpa, "upstream/lean_sphincs/reference.hex");
+    defer gpa.free(sphincs);
+    try std.testing.expect(sphincs.len > 0);
     const known_answer = try read(gpa, "upstream/lean_xmss/known_answer.hex");
     defer gpa.free(known_answer);
     try std.testing.expect(known_answer.len > 0);

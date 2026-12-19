@@ -1,13 +1,13 @@
 //! The claims an aggregate proof attests, and their byte form, integers little endian:
 //!
-//!     leanXMSS claims      count (u64), then per claim: pubkey (32 bytes), message (32 bytes)
-//!     leanSPHINCS claims   count (u64), then per claim: pubkey (32 bytes), message (32 bytes)
+//!     leanXMSS claims      count (u64), then per claim: pubkey (40 bytes), message (40 bytes)
+//!     leanSPHINCS claims   count (u64), then per claim: pubkey (40 bytes), message (40 bytes)
 //!     DA commitment        u8: 0, or 1 then the root (32 bytes)
 //!
 //! Decoding is canonical: it rejects any other flag and trailing bytes. Order is kept, sorted or
 //! not.
 //!
-//! Upstream holds the claims in vectors. Here a claim in memory is its 64 bytes, so decoded
+//! Upstream holds the claims in vectors. Here a claim in memory is its 80 bytes, so decoded
 //! claims are views into the bytes they were decoded from, and nothing is allocated or copied.
 //!
 //! Upstream: `crates/claims/src/lib.rs`.
@@ -19,7 +19,7 @@ const lean_sphincs = @import("lean_sphincs.zig");
 const assert = stdx.assert;
 
 /// One claim, in bytes: a public key and a message.
-pub const claim_bytes = 64;
+pub const claim_bytes = 80;
 /// A DA commitment, in bytes.
 pub const da_commitment_bytes = 32;
 const count_bytes = @sizeOf(u64);
@@ -38,10 +38,10 @@ pub const LeanSphincsClaim = extern struct {
 };
 
 comptime {
-    assert(lean_xmss.public_key_bytes == 32);
-    assert(lean_sphincs.public_key_bytes == 32);
-    assert(lean_xmss.message_bytes == 32);
-    assert(lean_sphincs.message_bytes == 32);
+    assert(lean_xmss.public_key_bytes == 40);
+    assert(lean_sphincs.public_key_bytes == 40);
+    assert(lean_xmss.message_bytes == 40);
+    assert(lean_sphincs.message_bytes == 40);
     // A claim in memory is its encoding, at any address.
     assert(@sizeOf(LeanXmssClaim) == claim_bytes);
     assert(@sizeOf(LeanSphincsClaim) == claim_bytes);
@@ -176,14 +176,12 @@ pub const OutputClaims = union(enum) {
 
 const testing = std.testing;
 
-/// Fills `target` with bytes that differ from place to place and from one `salt` to another.
 fn test_fill(target: []u8, salt: u8) void {
     assert(target.len > 0);
     for (target, 0..) |*byte, i| byte.* = @truncate(i * 131 + @as(u32, salt) * 29 + 7);
     assert(target[0] == @as(u8, @truncate(@as(u32, salt) * 29 + 7)));
 }
 
-// The AggregateClaims wire encoding layout, field by field.
 test "claims: the bytes are the claims wire layout" {
     var xmss: [2]LeanXmssClaim = undefined;
     var sphincs: [1]LeanSphincsClaim = undefined;
@@ -200,33 +198,33 @@ test "claims: the bytes are the claims wire layout" {
 
     var buffer: [512]u8 = undefined;
     const bytes = claims.to_bytes(&buffer);
-    try testing.expectEqual(8 + 2 * 64 + 8 + 64 + 1 + 32, bytes.len);
+    const lists = 8 + 2 * claim_bytes + 8 + claim_bytes;
+    try testing.expectEqual(lists + 1 + 32, bytes.len);
     try testing.expectEqual(bytes.len, claims.encoded_bytes());
-    // The leanXMSS claims: a count, then per claim the pubkey and the message.
+    // The leanXMSS claims: a count, then per claim `P | root | message`.
     try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 0 }, bytes[0..8]);
-    try testing.expectEqualSlices(u8, &xmss[0].public_key.to_bytes(), bytes[8..40]);
-    try testing.expectEqualSlices(u8, &xmss[0].message, bytes[40..72]);
-    try testing.expectEqualSlices(u8, &xmss[1].public_key.merkle_root, bytes[72..88]);
-    try testing.expectEqualSlices(u8, &xmss[1].public_key.public_param, bytes[88..104]);
-    try testing.expectEqualSlices(u8, &xmss[1].message, bytes[104..136]);
-    // The leanSPHINCS claims, alike.
-    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 0, 0, 0, 0 }, bytes[136..144]);
-    try testing.expectEqualSlices(u8, &sphincs[0].public_key.pk_seed, bytes[144..160]);
-    try testing.expectEqualSlices(u8, &sphincs[0].public_key.root, bytes[160..176]);
-    try testing.expectEqualSlices(u8, &sphincs[0].message, bytes[176..208]);
+    try testing.expectEqualSlices(u8, &xmss[0].public_key.to_bytes(), bytes[8..48]);
+    try testing.expectEqualSlices(u8, &xmss[0].message, bytes[48..88]);
+    try testing.expectEqualSlices(u8, &xmss[1].public_key.public_param, bytes[88..108]);
+    try testing.expectEqualSlices(u8, &xmss[1].public_key.merkle_root, bytes[108..128]);
+    try testing.expectEqualSlices(u8, &xmss[1].message, bytes[128..168]);
+    // The leanSPHINCS claims: `PK.seed | PK.root | message`.
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 0, 0, 0, 0 }, bytes[168..176]);
+    try testing.expectEqualSlices(u8, &sphincs[0].public_key.pk_seed, bytes[176..196]);
+    try testing.expectEqualSlices(u8, &sphincs[0].public_key.root, bytes[196..216]);
+    try testing.expectEqualSlices(u8, &sphincs[0].message, bytes[216..256]);
     // The DA commitment: 1, then the root.
-    try testing.expectEqual(1, bytes[208]);
-    try testing.expectEqualSlices(u8, &root, bytes[209..241]);
+    try testing.expectEqual(1, bytes[lists]);
+    try testing.expectEqualSlices(u8, &root, bytes[lists + 1 .. lists + 33]);
 
-    // Without blobs the last byte is 0, and with no claim only the counts are left.
     const no_blobs: AggregateClaims = .{
         .lean_xmss = &xmss,
         .lean_sphincs = &sphincs,
         .da_commitment = null,
     };
     const no_blobs_bytes = no_blobs.to_bytes(&buffer);
-    try testing.expectEqual(209, no_blobs_bytes.len);
-    try testing.expectEqual(0, no_blobs_bytes[208]);
+    try testing.expectEqual(lists + 1, no_blobs_bytes.len);
+    try testing.expectEqual(0, no_blobs_bytes[lists]);
     const empty_bytes = AggregateClaims.empty.to_bytes(&buffer);
     try testing.expectEqualSlices(u8, &@as([17]u8, @splat(0)), empty_bytes);
     try testing.expectEqual(0, AggregateClaims.empty.signature_claims_count());
@@ -237,13 +235,12 @@ test "claims: every shape of claims round trips, in the order given" {
     var sphincs: [3]LeanSphincsClaim = undefined;
     test_fill(std.mem.sliceAsBytes(&xmss), 4);
     test_fill(std.mem.sliceAsBytes(&sphincs), 5);
-    // Not sorted: decoding keeps the order.
     try testing.expect(xmss[0].public_key.order(&xmss[1].public_key) != .eq);
     var root: [da_commitment_bytes]u8 = undefined;
     test_fill(&root, 6);
 
-    var buffer: [512]u8 = undefined;
-    var buffer_again: [512]u8 = undefined;
+    var buffer: [640]u8 = undefined;
+    var buffer_again: [640]u8 = undefined;
     for (0..4) |xmss_count| {
         for (0..4) |sphincs_count| {
             for ([_]?*const [da_commitment_bytes]u8{ null, &root }) |da_commitment| {
@@ -260,7 +257,6 @@ test "claims: every shape of claims round trips, in the order given" {
                 const claims_count = decoded.signature_claims_count();
                 try testing.expectEqual(xmss_count + sphincs_count, claims_count);
                 try testing.expectEqualSlices(u8, bytes, decoded.to_bytes(&buffer_again));
-                // The decoded claims are views into the bytes.
                 if (xmss_count > 0) {
                     const first: [*]const u8 = @ptrCast(&decoded.lean_xmss[0]);
                     try testing.expectEqual(bytes.ptr + 8, first);
@@ -293,7 +289,6 @@ test "claims: decoding is canonical" {
         const bytes = claims.to_bytes(&buffer);
         try testing.expect(AggregateClaims.from_bytes(bytes) != null);
 
-        // Trailing bytes are rejected, and so is every proper prefix.
         @memcpy(mutated[0..bytes.len], bytes);
         mutated[bytes.len] = 0;
         try testing.expect(AggregateClaims.from_bytes(mutated[0 .. bytes.len + 1]) == null);
@@ -301,8 +296,7 @@ test "claims: decoding is canonical" {
             try testing.expect(AggregateClaims.from_bytes(bytes[0..length]) == null);
         }
 
-        // Any other option tag is rejected, and so is a tag that belies what follows it.
-        const tag_at = 8 + 2 * 64 + 8 + 64;
+        const tag_at = 8 + 2 * claim_bytes + 8 + claim_bytes;
         for (2..256) |tag| {
             mutated[tag_at] = @intCast(tag);
             try testing.expect(AggregateClaims.from_bytes(mutated[0..bytes.len]) == null);
@@ -312,12 +306,10 @@ test "claims: decoding is canonical" {
         mutated[tag_at] = bytes[tag_at];
         try testing.expect(AggregateClaims.from_bytes(mutated[0..bytes.len]) != null);
 
-        // A count that claims more than the bytes hold is rejected, whatever its size.
         for ([_]u64{ 3, 4, 1 << 32, (1 << 58) + 2, std.math.maxInt(u64) }) |count| {
             std.mem.writeInt(u64, mutated[0..8], count, .little);
             try testing.expect(AggregateClaims.from_bytes(mutated[0..bytes.len]) == null);
         }
-        // A count that claims less leaves bytes over.
         std.mem.writeInt(u64, mutated[0..8], 1, .little);
         try testing.expect(AggregateClaims.from_bytes(mutated[0..bytes.len]) == null);
     }

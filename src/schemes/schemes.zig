@@ -21,6 +21,4 @@ test {
     _ = lean_sphincs.fors;
     _ = lean_vrf;
     _ = claims;
-    // The reader of the EthLib cases, which leanSPHINCS tests drive.
-    _ = @import("../testing/yaml_subset.zig");
 }

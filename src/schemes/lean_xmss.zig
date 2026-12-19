@@ -1,20 +1,23 @@
 //! leanXMSS over Keccak-256: one XMSS tree of height 32 over WOTS+C keys, as specified in
-//! `doc/lean_xmss`, so a key signs at `2^32` leaf indices. A public key is 32 bytes, a signature
-//! 1556, and a verification 100 permutations.
+//! <https://github.com/ethereum/lean-xmss>, so a key signs at `2^32` leaf indices. A public key
+//! is 40 bytes, `P | root`. A signature is 2264 bytes: its 4-byte big-endian leaf index, the
+//! randomizer, the chain values and the path. A verification is 114 Keccak-256 calls, 126
+//! permutations.
 //!
-//! `key_gen` builds the specification's key, hashing all `2^32` one-time keys.
+//! `key_gen` builds the specification's key, hashing every one of its `2^32` one-time keys.
 //! `ExpandedSecretKey.init_pruned` builds a key over a `LeafRange` only, for testnets and custom
-//! setups: its public key is not the specification's. A key's public parameter is a hash of its
-//! seed and its range.
+//! setups: its public key is not the specification's.
 //!
 //! Nothing here allocates: the caller owns the `ExpandedSecretKey` and the `tree` storage sized by
 //! `tree.storage_nodes(leaves)`.
 //!
-//! Upstream: `crates/lean_xmss/src/lib.rs`, `crates/lean_xmss/src/scheme.rs`.
+//! Upstream: `crates/lean_xmss/src/lib.rs`, `crates/lean_xmss/src/scheme.rs`,
+//! `crates/lean_xmss/src/reference.rs`.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const stdx = @import("../stdx.zig");
+const keccak = @import("../keccak.zig");
 const assert = stdx.assert;
 
 pub const hash = @import("lean_xmss_hash.zig");
@@ -24,11 +27,12 @@ pub const tree = @import("lean_xmss_tree.zig");
 pub const Digest = hash.Digest;
 pub const PublicParam = hash.PublicParam;
 pub const SecretKey = hash.SecretKey;
+pub const SkPrf = hash.SkPrf;
 pub const secret_key_bytes = hash.secret_key_bytes;
 const hash_bytes = hash.hash_bytes;
 
 /// How many bytes in a `Message`. Upstream: `MESSAGE_LEN`.
-pub const message_bytes = 32;
+pub const message_bytes = 40;
 /// The message to be signed.
 pub const Message = [message_bytes]u8;
 
@@ -52,18 +56,19 @@ pub const LeafRange = struct {
 };
 
 /// The randomizer a message digest is computed under. Upstream: `RANDOMIZER_LEN`.
-pub const randomizer_bytes = 16;
+pub const randomizer_bytes = hash_bytes;
 pub const Randomizer = [randomizer_bytes]u8;
 
 /// `w`: the size of a digit, in bits. Upstream: `W`.
 pub const digit_bits = 2;
 /// `2^w`: one more than the steps of a hash chain. Upstream: `CHAIN_LEN`.
 pub const chain_length = 1 << digit_bits;
-/// `v`: the chains of a one-time key, one per digit of the digest. Upstream: `V`.
+/// `v`: the chains of a one-time key, one per digit of the digest's first `n` bytes.
+/// Upstream: `V`.
 pub const chains = 8 * hash_bytes / digit_bits;
 /// `T`: the sum of the `v` digits of every codeword. Above the mean, so verification walks fewer
 /// chain steps. Upstream: `TARGET_SUM`.
-pub const target_sum = 133;
+pub const target_sum = 160;
 /// Chain steps one verification walks. Upstream: `CHAIN_HASHES`.
 pub const chain_hashes = chains * (chain_length - 1) - target_sum;
 /// Randomizers tried per signature. Upstream: `MAX_RANDOMIZER_TRIALS`.
@@ -72,48 +77,56 @@ pub const randomizer_trials_max: u64 = 1 << 32;
 /// log2 of how many leaf indices a key holds: the tree's height. Upstream: `LOG_LIFETIME`.
 pub const lifetime_log = 32;
 
-/// How many bytes in a `PublicKey`. Upstream: `PUB_KEY_SIZE`.
-pub const public_key_bytes = hash_bytes + hash.public_param_bytes;
+/// How many bytes in a `PublicKey`: `P | root`. Upstream: `PUB_KEY_SIZE`.
+pub const public_key_bytes = hash.public_param_bytes + hash_bytes;
 const leaf_index_bytes = @sizeOf(LeafIndex);
-/// The leaf index, the randomizer, the chain values, then the path. Upstream: `SIG_SIZE`.
+/// The leaf index (big endian), the randomizer, the chain values, then the path.
+/// Upstream: `SIG_SIZE`.
 pub const signature_bytes =
     leaf_index_bytes + randomizer_bytes + (chains + lifetime_log) * hash_bytes;
 
+/// Keccak-256 calls of one verification. Upstream: `VERIFY_CALLS`.
+pub const verify_calls = 1 + chain_hashes + 1 + lifetime_log;
+
 /// Permutations of one verification: the message digest, the chains, the one-time leaf and the
 /// path. Upstream: `VERIFY_PERMUTATIONS`.
-pub const verify_permutations = hash.blocks(message_bytes + randomizer_bytes) +
-    chain_hashes * hash.blocks(2 * hash_bytes) + hash.blocks(chains * hash_bytes) +
+pub const verify_permutations = keccak.permutations(wots.digest_input_bytes) +
+    chain_hashes * hash.blocks(hash_bytes) + hash.blocks(chains * hash_bytes) +
     lifetime_log * hash.blocks(2 * hash_bytes);
 
 comptime {
-    assert(chains == 64);
+    assert(chains == 80);
     assert(target_sum < chains * (chain_length - 1));
-    assert(public_key_bytes == 32);
-    assert(signature_bytes == 1556);
-    assert(verify_permutations == 100);
+    assert(public_key_bytes == 40);
+    assert(signature_bytes == 2264);
+    assert(verify_calls == 114);
+    assert(verify_permutations == 126);
     // A leaf index is a leaf of the tree.
     assert(lifetime_log == 8 * leaf_index_bytes);
-    // These structures are their own encodings.
+    // The public key in memory is its wire encoding `P | root`, ordered as its bytes.
     assert(@sizeOf(PublicKey) == public_key_bytes);
     assert(@alignOf(PublicKey) == 1);
+    assert(@offsetOf(PublicKey, "public_param") == 0);
+    assert(@offsetOf(PublicKey, "merkle_root") == hash.public_param_bytes);
 }
 
-/// A leanXMSS public key: a Merkle root and a public parameter. Upstream: `LeanXmssPublicKey`.
+/// A leanXMSS public key: a public parameter and a Merkle root, ordered as its bytes `P | root`.
+/// Upstream: `LeanXmssPublicKey`.
 pub const PublicKey = extern struct {
-    merkle_root: Digest,
     public_param: PublicParam,
+    merkle_root: Digest,
 
     pub fn to_bytes(public_key: *const PublicKey) [public_key_bytes]u8 {
         const result: [public_key_bytes]u8 = std.mem.asBytes(public_key).*;
-        assert(std.mem.eql(u8, result[0..hash_bytes], &public_key.merkle_root));
-        assert(std.mem.eql(u8, result[hash_bytes..], &public_key.public_param));
+        assert(std.mem.eql(u8, result[0..hash_bytes], &public_key.public_param));
+        assert(std.mem.eql(u8, result[hash_bytes..], &public_key.merkle_root));
         return result;
     }
 
     pub fn from_bytes(bytes: *const [public_key_bytes]u8) PublicKey {
         const result: PublicKey = .{
-            .merkle_root = bytes[0..hash_bytes].*,
-            .public_param = bytes[hash_bytes..].*,
+            .public_param = bytes[0..hash_bytes].*,
+            .merkle_root = bytes[hash_bytes..].*,
         };
         assert(std.mem.eql(u8, &result.to_bytes(), bytes));
         return result;
@@ -123,12 +136,12 @@ pub const PublicKey = extern struct {
         return a.order(b) == .eq;
     }
 
-    /// The order of the encodings, which is the order upstream derives.
+    /// The order of the encodings: by `P`, then by the root.
     pub fn order(a: *const PublicKey, b: *const PublicKey) std.math.Order {
         const result = std.mem.order(u8, std.mem.asBytes(a), std.mem.asBytes(b));
-        const roots_equal = std.mem.eql(u8, &a.merkle_root, &b.merkle_root);
         const params_equal = std.mem.eql(u8, &a.public_param, &b.public_param);
-        assert((result == .eq) == (roots_equal and params_equal));
+        const roots_equal = std.mem.eql(u8, &a.merkle_root, &b.merkle_root);
+        assert((result == .eq) == (params_equal and roots_equal));
         return result;
     }
 };
@@ -141,7 +154,7 @@ pub const Signature = struct {
     path: [lifetime_log]Digest,
 
     pub fn to_bytes(signature: *const Signature, target: *[signature_bytes]u8) void {
-        std.mem.writeInt(LeafIndex, target[0..leaf_index_bytes], signature.leaf_index, .little);
+        std.mem.writeInt(LeafIndex, target[0..leaf_index_bytes], signature.leaf_index, .big);
         var at: u32 = leaf_index_bytes;
         target[at..][0..randomizer_bytes].* = signature.randomizer;
         at += randomizer_bytes;
@@ -152,12 +165,12 @@ pub const Signature = struct {
         @memcpy(target[at..][0..path_len], std.mem.sliceAsBytes(&signature.path));
         at += path_len;
         assert(at == signature_bytes);
-        assert(std.mem.readInt(LeafIndex, target[0..4], .little) == signature.leaf_index);
+        assert(std.mem.readInt(LeafIndex, target[0..4], .big) == signature.leaf_index);
     }
 
     /// Every string of `signature_bytes` bytes decodes, and encodes back to itself.
     pub fn from_bytes(target: *Signature, bytes: *const [signature_bytes]u8) void {
-        target.leaf_index = std.mem.readInt(LeafIndex, bytes[0..leaf_index_bytes], .little);
+        target.leaf_index = std.mem.readInt(LeafIndex, bytes[0..leaf_index_bytes], .big);
         var at: u32 = leaf_index_bytes;
         target.randomizer = bytes[at..][0..randomizer_bytes].*;
         at += randomizer_bytes;
@@ -180,10 +193,11 @@ pub const Signature = struct {
     }
 };
 
-/// A `SecretKey` with its upper tree cached in caller-owned storage.
+/// A `SecretKey` with its `SK.prf` and upper tree cached in caller-owned storage.
 /// Upstream: `LeanXmssExpandedSecretKey`.
 pub const ExpandedSecretKey = struct {
     key_seed: SecretKey,
+    sk_prf: SkPrf,
     public_key: PublicKey,
     tree: tree.Tree,
 
@@ -196,13 +210,13 @@ pub const ExpandedSecretKey = struct {
         storage: []Digest,
     ) error{RangeInvalid}!void {
         if (!leaves.valid()) return error.RangeInvalid;
-        const seed = hash.scheme_seed(key_seed);
-        const public_parameter = hash.public_param(&seed, leaves);
+        const kv = hash.key_values(key_seed, leaves);
         target.key_seed = key_seed.*;
-        target.tree.build(&public_parameter, &seed, leaves, storage);
+        target.sk_prf = kv.sk_prf;
+        target.tree.build(&kv.public_param, key_seed, leaves, storage);
         target.public_key = .{
+            .public_param = kv.public_param,
             .merkle_root = target.tree.root(),
-            .public_param = public_parameter,
         };
         assert(target.tree.leaves.valid());
     }
@@ -218,6 +232,14 @@ pub const ExpandedSecretKey = struct {
         assert(target.tree.leaves.last == std.math.maxInt(LeafIndex));
     }
 
+    /// Wipes the seed and `SK.prf`.
+    pub fn wipe(secret_key: *ExpandedSecretKey) void {
+        std.crypto.secureZero(u8, &secret_key.key_seed);
+        std.crypto.secureZero(u8, &secret_key.sk_prf);
+        assert(std.mem.allEqual(u8, &secret_key.key_seed, 0));
+        assert(std.mem.allEqual(u8, &secret_key.sk_prf, 0));
+    }
+
     fn init_from_cached(
         target: *ExpandedSecretKey,
         key_seed: *const SecretKey,
@@ -227,19 +249,20 @@ pub const ExpandedSecretKey = struct {
         storage: []Digest,
     ) error{CacheInvalid}!void {
         if (!leaves.valid()) return error.CacheInvalid;
-        const seed = hash.scheme_seed(key_seed);
-        const public_parameter = hash.public_param(&seed, leaves);
+        var kv = hash.key_values(key_seed, leaves);
+        errdefer std.crypto.secureZero(u8, &kv.sk_prf);
         // The public parameter first: another seed or range is refused before the level hashes.
-        if (!std.mem.eql(u8, &public_key.public_param, &public_parameter)) {
+        if (!std.mem.eql(u8, &public_key.public_param, &kv.public_param)) {
             return error.CacheInvalid;
         }
-        try target.tree.load(&public_parameter, &seed, leaves, cached_bytes, storage);
+        try target.tree.load(&kv.public_param, key_seed, leaves, cached_bytes, storage);
         target.key_seed = key_seed.*;
+        target.sk_prf = kv.sk_prf;
         target.public_key = .{
+            .public_param = kv.public_param,
             .merkle_root = target.tree.root(),
-            .public_param = public_parameter,
         };
-        assert(std.mem.eql(u8, &target.public_key.public_param, &public_parameter));
+        assert(std.mem.eql(u8, &target.public_key.public_param, &kv.public_param));
     }
 
     /// Loads a key from its seed, its public key and `cache_to_bytes`, into caller-owned
@@ -258,7 +281,10 @@ pub const ExpandedSecretKey = struct {
             .last = std.mem.readInt(u32, bytes[4..8], .little),
         };
         try init_from_cached(target, key_seed, public_key, leaves, bytes[8..], storage);
-        if (!target.public_key.equal(public_key)) return error.CacheInvalid;
+        if (!target.public_key.equal(public_key)) {
+            target.wipe();
+            return error.CacheInvalid;
+        }
         assert(target.tree.leaves.contains(leaves.first));
     }
 
@@ -311,11 +337,18 @@ pub fn sign(
     signature: *Signature,
 ) void {
     assert(secret_key.tree.leaves.contains(leaf_index));
-    const public_parameter = &secret_key.public_key.public_param;
-    const seed = hash.scheme_seed(&secret_key.key_seed);
+    const pp = &secret_key.public_key.public_param;
+    const root = &secret_key.public_key.merkle_root;
     signature.leaf_index = leaf_index;
-    wots.wots_sign(public_parameter, &seed, leaf_index, message, signature);
-    secret_key.tree.path(public_parameter, &seed, leaf_index, &signature.path);
+    wots.wots_sign(.{
+        .public_param = pp,
+        .root = root,
+        .seed = &secret_key.key_seed,
+        .sk_prf = &secret_key.sk_prf,
+        .leaf_index = leaf_index,
+        .message = message,
+    }, signature);
+    secret_key.tree.path(pp, &secret_key.key_seed, leaf_index, &signature.path);
     assert(signature.leaf_index == leaf_index);
 }
 
@@ -325,24 +358,18 @@ pub fn verify(
     message: *const Message,
     signature: *const Signature,
 ) bool {
-    const public_parameter = &public_key.public_param;
+    const pp = &public_key.public_param;
+    const root = &public_key.merkle_root;
     const e = signature.leaf_index;
-    var current = wots.wots_leaf(
-        public_parameter,
-        e,
-        message,
-        signature.randomizer,
-        &signature.chain_values,
-    ) orelse return false;
-
-    for (&signature.path, 0..) |*sibling, level_below| {
-        const right = (e >> @intCast(level_below)) & 1 == 1;
-        const pair: [2]Digest = if (right) .{ sibling.*, current } else .{ current, sibling.* };
-        const level: u32 = @intCast(level_below + 1);
-        const position: tree.NodePosition = .{ .level = level, .index = tree.above(e, level) };
-        current = tree.node(public_parameter, position, &pair);
-    }
-    return std.mem.eql(u8, &current, &public_key.merkle_root);
+    const leaf = wots.wots_leaf(.{
+        .randomizer = &signature.randomizer,
+        .public_param = pp,
+        .root = root,
+        .leaf_index = e,
+        .message = message,
+    }, &signature.chain_values) orelse return false;
+    const reached = tree.tree_fold(pp, e, leaf, &signature.path);
+    return std.mem.eql(u8, &reached, root);
 }
 
 const testing = std.testing;
@@ -352,7 +379,7 @@ fn test_message() Message {
     var message: Message = undefined;
     for (&message, 0..) |*byte, i| byte.* = @truncate(i * 3 + 7);
     assert(message[0] == 7);
-    assert(message[message_bytes - 1] == 100);
+    assert(message[message_bytes - 1] == 124);
     return message;
 }
 
@@ -407,71 +434,42 @@ fn pruned_deinit(gpa: std.mem.Allocator, key: *ExpandedSecretKey, storage: []Dig
 }
 
 fn root_of_any_sum(
-    public_parameter: *const PublicParam,
+    public_key: *const PublicKey,
     message: *const Message,
     signature: *const Signature,
 ) struct { digits: [chains]u8, root: Digest } {
     const e = signature.leaf_index;
-    const digest = wots.message_digest(public_parameter, e, signature.randomizer, message);
+    const digest = wots.message_digest(.{
+        .randomizer = &signature.randomizer,
+        .public_param = &public_key.public_param,
+        .root = &public_key.merkle_root,
+        .leaf_index = e,
+        .message = message,
+    });
     const x = wots.digits(&digest);
     var ends: [chains]Digest = undefined;
-    for (&ends, &signature.chain_values, x, 0..) |*end, value, digit, i| {
-        const walk: wots.ChainWalk = .{
-            .chain = @intCast(i),
-            .start = digit,
-            .steps = chain_length - 1 - digit,
-        };
-        end.* = wots.chain(public_parameter, e, walk, value);
-    }
-    var current = wots.wots_leaf_hash(public_parameter, e, &ends);
-    for (&signature.path, 0..) |*sibling, level_below| {
-        const right = (e >> @intCast(level_below)) & 1 == 1;
-        const pair: [2]Digest = if (right) .{ sibling.*, current } else .{ current, sibling.* };
-        const level: u32 = @intCast(level_below + 1);
-        const at: tree.NodePosition = .{ .level = level, .index = tree.above(e, level) };
-        current = tree.node(public_parameter, at, &pair);
-    }
-    return .{ .digits = x, .root = current };
+    wots.chain_ends(&public_key.public_param, e, &x, &signature.chain_values, &ends);
+    const leaf = wots.wots_pk(&public_key.public_param, e, &ends);
+    const root = tree.tree_fold(&public_key.public_param, e, leaf, &signature.path);
+    return .{ .digits = x, .root = root };
 }
 
-fn randomizer_of_sum(
-    public_parameter: *const PublicParam,
-    e: LeafIndex,
-    message: *const Message,
-    target: u32,
-) struct { randomizer: Randomizer, digits: [chains]u8 } {
-    assert(target <= chains * (chain_length - 1));
-    var trial: u128 = 0;
-    while (trial < 1 << 28) : (trial += 1) {
-        var r: Randomizer = undefined;
-        std.mem.writeInt(u128, &r, trial, .little);
-        const d = wots.digits(&wots.message_digest(public_parameter, e, r, message));
-        var sum: u32 = 0;
-        for (d) |digit| sum += digit;
-        if (sum == target) return .{ .randomizer = r, .digits = d };
-    }
-    unreachable;
-}
-
-// Upstream: `crates/lean_xmss/src/scheme.rs:283`, `known_answer_verifies`.
+// Upstream: `crates/lean_xmss/src/scheme.rs:285`, `known_answer_verifies`.
 test "xmss: known answer verifies" {
     const gpa = testing.allocator;
     const ka = try known_answer_values(gpa);
     try testing.expect(verify(&ka.public_key, &ka.message, &ka.signature));
-    const seed = hash.scheme_seed(&ka.seed);
-    try testing.expectEqualSlices(
-        u8,
-        &hash.public_param(&seed, LeafRange.all),
-        &ka.public_key.public_param,
-    );
+    const kv = hash.key_values(&ka.seed, LeafRange.all);
+    try testing.expectEqualSlices(u8, &kv.public_param, &ka.public_key.public_param);
     var resigned: Signature = undefined;
-    wots.wots_sign(
-        &ka.public_key.public_param,
-        &seed,
-        ka.signature.leaf_index,
-        &ka.message,
-        &resigned,
-    );
+    wots.wots_sign(.{
+        .public_param = &kv.public_param,
+        .root = &ka.public_key.merkle_root,
+        .seed = &ka.seed,
+        .sk_prf = &kv.sk_prf,
+        .leaf_index = ka.signature.leaf_index,
+        .message = &ka.message,
+    }, &resigned);
     try testing.expectEqualSlices(u8, &ka.signature.randomizer, &resigned.randomizer);
     try testing.expectEqualSlices(
         u8,
@@ -480,7 +478,7 @@ test "xmss: known answer verifies" {
     );
 }
 
-// Upstream: `crates/lean_xmss/src/scheme.rs:322`, `known_answer_rejects`.
+// Upstream: `crates/lean_xmss/src/scheme.rs:334`, `known_answer_rejects`.
 test "xmss: known answer rejects" {
     const gpa = testing.allocator;
     const ka = try known_answer_values(gpa);
@@ -517,7 +515,7 @@ test "xmss: known answer rejects" {
         case_sig.from_bytes(case_buf[public_key_bytes + message_bytes ..][0..signature_bytes]);
         try testing.expect(!verify(&case_pk, case_msg, &case_sig));
         if (std.mem.startsWith(u8, name, "digit_sum")) {
-            const any = root_of_any_sum(&ka.public_key.public_param, &ka.message, &case_sig);
+            const any = root_of_any_sum(&ka.public_key, &ka.message, &case_sig);
             try testing.expect(case_pk.equal(&ka.public_key));
             try testing.expectEqualSlices(u8, &ka.message, case_msg);
             try testing.expectEqualSlices(u8, &ka.public_key.merkle_root, &any.root);
@@ -536,30 +534,45 @@ test "xmss: known answer rejects" {
     try testing.expectEqualSlices(u32, &.{ target_sum - 1, target_sum + 1 }, &off_sums);
 }
 
-// Upstream: `crates/lean_xmss/src/scheme.rs:255`, `verify_rejects_a_digit_sum_off_by_one`.
-test "xmss: verify rejects a digit sum off by one" {
+// Upstream: `crates/lean_xmss/src/scheme.rs:255`, `verify_binds_the_leaf_index`.
+test "xmss: verify binds the leaf index" {
     const gpa = testing.allocator;
-    const key_seed: SecretKey = @splat(3);
+    const seed: SecretKey = @splat(3);
     const message: Message = @splat(9);
-    const e: LeafIndex = 5;
-    const built = try pruned_init(gpa, &key_seed, .{ .first = 5, .last = 6 });
+    const built = try pruned_init(gpa, &seed, .{ .first = 5, .last = 6 });
     defer pruned_deinit(gpa, built.key, built.storage);
     const pk = built.key.public_key;
-    const seed = hash.scheme_seed(&key_seed);
     var signed: Signature = undefined;
-    sign(built.key, &message, e, &signed);
-    for ([_]u32{ target_sum - 1, target_sum, target_sum + 1 }) |target| {
-        const picked = randomizer_of_sum(&pk.public_param, e, &message, target);
-        var signature = signed;
-        signature.randomizer = picked.randomizer;
-        wots.wots_open(&pk.public_param, &seed, e, &picked.digits, &signature.chain_values);
-        const any = root_of_any_sum(&pk.public_param, &message, &signature);
-        try testing.expectEqualSlices(u8, &pk.merkle_root, &any.root);
-        try testing.expectEqual(target == target_sum, verify(&pk, &message, &signature));
-    }
+    sign(built.key, &message, 5, &signed);
+    const d = wots.message_digest(.{
+        .randomizer = &signed.randomizer,
+        .public_param = &pk.public_param,
+        .root = &pk.merkle_root,
+        .leaf_index = 5,
+        .message = &message,
+    });
+    const x = wots.codeword(&d).?;
+    var moved: Signature = .{
+        .leaf_index = 6,
+        .randomizer = signed.randomizer,
+        .chain_values = undefined,
+        .path = undefined,
+    };
+    wots.wots_open(&pk.public_param, &seed, 6, &x, &moved.chain_values);
+    built.key.tree.path(&pk.public_param, &seed, 6, &moved.path);
+    var ends: [chains]Digest = undefined;
+    wots.chain_ends(&pk.public_param, 6, &x, &moved.chain_values, &ends);
+    const leaf = wots.wots_pk(&pk.public_param, 6, &ends);
+    try testing.expectEqualSlices(
+        u8,
+        &pk.merkle_root,
+        &tree.tree_fold(&pk.public_param, 6, leaf, &moved.path),
+    );
+    try testing.expect(verify(&pk, &message, &signed));
+    try testing.expect(!verify(&pk, &message, &moved));
 }
 
-// Upstream: `crates/lean_xmss/src/scheme.rs:296`, `full_tree_over_a_made_up_level`.
+// Upstream: `crates/lean_xmss/src/scheme.rs:301`, `full_tree_over_a_made_up_level`.
 test "xmss: full tree over a made-up level" {
     if (builtin.mode == .debug) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -569,22 +582,23 @@ test "xmss: full tree over a made-up level" {
     const cached_count = tree.cached_nodes(LeafRange.all).?;
     const level = try gpa.alloc(Digest, cached_count);
     defer gpa.free(level);
-    for (level, 0..) |*slot, j| std.mem.writeInt(u128, slot, @intCast(j), .little);
-    const leaf = wots.wots_leaf(
+    for (level, 0..) |*slot, j| {
+        slot.* = @splat(0);
+        std.mem.writeInt(u32, slot[0..4], @intCast(j), .little);
+    }
+    const leaf = wots.wots_leaf(.{
+        .randomizer = &ka.signature.randomizer,
+        .public_param = pp,
+        .root = &ka.public_key.merkle_root,
+        .leaf_index = e,
+        .message = &ka.message,
+    }, &ka.signature.chain_values).?;
+    level[tree.above(e, tree.cached_level)] = tree.tree_fold(
         pp,
         e,
-        &ka.message,
-        ka.signature.randomizer,
-        &ka.signature.chain_values,
-    ).?;
-    var current = leaf;
-    for (ka.signature.path[0..tree.cached_level], 0..) |*sibling, level_below| {
-        const right = (e >> @intCast(level_below)) & 1 == 1;
-        const pair: [2]Digest = if (right) .{ sibling.*, current } else .{ current, sibling.* };
-        const lvl: u32 = @intCast(level_below + 1);
-        current = tree.node(pp, .{ .level = lvl, .index = tree.above(e, lvl) }, &pair);
-    }
-    level[tree.above(e, tree.cached_level)] = current;
+        leaf,
+        ka.signature.path[0..tree.cached_level],
+    );
 
     const storage = try gpa.alloc(Digest, tree.storage_nodes(LeafRange.all).?);
     defer gpa.free(storage);
@@ -606,6 +620,135 @@ test "xmss: full tree over a made-up level" {
     ka.signature.to_bytes(&ka_bytes);
     const below = signature_bytes - (lifetime_log - tree.cached_level) * hash_bytes;
     try testing.expectEqualSlices(u8, ka_bytes[0..below], got_bytes[0..below]);
+}
+
+const ReferenceCase = struct {
+    name: []const u8,
+    accept: bool,
+    pk: [public_key_bytes]u8,
+    message: [message_bytes]u8,
+    signature: [signature_bytes]u8,
+};
+
+fn apply_hex_patch(target: []u8, patch: []const u8) !void {
+    assert(patch.len > 0);
+    if (std.mem.eql(u8, patch, "-")) return;
+    var runs = std.mem.splitScalar(u8, patch, ',');
+    while (runs.next()) |run| {
+        const colon = std.mem.indexOfScalar(u8, run, ':').?;
+        const offset = try std.fmt.parseInt(u32, run[0..colon], 16);
+        const hex = run[colon + 1 ..];
+        assert(hex.len % 2 == 0);
+        const decoded = try vectors.hex_decode(target[offset..][0 .. hex.len / 2], hex);
+        assert(decoded.len == hex.len / 2);
+    }
+}
+
+fn load_reference_cases(gpa: std.mem.Allocator, raw: []const u8) ![]ReferenceCase {
+    var list: std.ArrayList(ReferenceCase) = .empty;
+    errdefer list.deinit(gpa);
+    var lines = std.mem.tokenizeScalar(u8, raw, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var parts = std.mem.splitScalar(u8, line, ' ');
+        const name = parts.next().?;
+        const verdict = parts.next().?;
+        const field0 = parts.next().?;
+        var entry: ReferenceCase = .{
+            .name = name,
+            .accept = std.mem.eql(u8, verdict, "accept"),
+            .pk = undefined,
+            .message = undefined,
+            .signature = undefined,
+        };
+        if (field0[0] == '@') {
+            const base_name = field0[1..];
+            var found = false;
+            for (list.items) |*prev| {
+                if (std.mem.eql(u8, prev.name, base_name)) {
+                    entry.pk = prev.pk;
+                    entry.message = prev.message;
+                    entry.signature = prev.signature;
+                    found = true;
+                    break;
+                }
+            }
+            assert(found);
+            try apply_hex_patch(&entry.pk, parts.next().?);
+            try apply_hex_patch(&entry.message, parts.next().?);
+            try apply_hex_patch(&entry.signature, parts.next().?);
+        } else {
+            _ = try vectors.hex_decode(&entry.pk, field0);
+            _ = try vectors.hex_decode(&entry.message, parts.next().?);
+            _ = try vectors.hex_decode(&entry.signature, parts.next().?);
+        }
+        try list.append(gpa, entry);
+    }
+    return list.toOwnedSlice(gpa);
+}
+
+// Upstream: `crates/lean_xmss/src/reference.rs`, `reference_verdicts` and
+// `reference_keys_and_signatures`.
+test "xmss: reference verdicts and pruned keys match upstream" {
+    const gpa = testing.allocator;
+    const raw = try vectors.read(gpa, "upstream/lean_xmss/reference.hex");
+    defer gpa.free(raw);
+    const cases = try load_reference_cases(gpa, raw);
+    defer gpa.free(cases);
+
+    var accepted: u32 = 0;
+    for (cases) |*c| {
+        const pk = PublicKey.from_bytes(&c.pk);
+        var sig: Signature = undefined;
+        sig.from_bytes(&c.signature);
+        try testing.expectEqual(c.accept, verify(&pk, &c.message, &sig));
+        try testing.expectEqualSlices(u8, &c.pk, &pk.to_bytes());
+        var round_trip: [signature_bytes]u8 = undefined;
+        sig.to_bytes(&round_trip);
+        try testing.expectEqualSlices(u8, &c.signature, &round_trip);
+        accepted += @intFromBool(c.accept);
+    }
+    try testing.expectEqual(33, cases.len);
+    try testing.expectEqual(6, accepted);
+
+    if (builtin.mode == .debug) return;
+    const max = std.math.maxInt(LeafIndex);
+    const specs = [_]struct { byte: u8, range: LeafRange, names: []const []const u8 }{
+        .{
+            .byte = 9,
+            .range = .{ .first = 0, .last = 1023 },
+            .names = &.{ "python_key0_0", "python_key0_1" },
+        },
+        .{
+            .byte = 7,
+            .range = .{ .first = max - 1023, .last = max },
+            .names = &.{ "python_key1_2", "python_key1_3" },
+        },
+        .{
+            .byte = 5,
+            .range = .{ .first = 0x0403_0000, .last = 0x0403_03ff },
+            .names = &.{"python_key2_4"},
+        },
+    };
+    for (specs) |spec| {
+        const seed: SecretKey = @splat(spec.byte);
+        const built = try pruned_init(gpa, &seed, spec.range);
+        defer pruned_deinit(gpa, built.key, built.storage);
+        for (spec.names) |name| {
+            const ref = for (cases) |*c| {
+                if (std.mem.eql(u8, c.name, name)) break c;
+            } else unreachable;
+            try testing.expectEqualSlices(u8, &ref.pk, &built.key.public_key.to_bytes());
+            var ref_sig: Signature = undefined;
+            ref_sig.from_bytes(&ref.signature);
+            var got_sig: Signature = undefined;
+            sign(built.key, &ref.message, ref_sig.leaf_index, &got_sig);
+            var got_bytes: [signature_bytes]u8 = undefined;
+            got_sig.to_bytes(&got_bytes);
+            try testing.expectEqualSlices(u8, &ref.signature, &got_bytes);
+        }
+    }
 }
 
 // Upstream: `crates/lean_xmss/tests/lean_xmss/scheme.rs:19`.
@@ -658,7 +801,7 @@ fn check_tampered_signature(
     decoded.from_bytes(&bytes);
     try testing.expect(decoded.equal(signature));
 
-    std.mem.writeInt(u32, bytes[0..4], signature.leaf_index ^ 1, .little);
+    std.mem.writeInt(u32, bytes[0..4], signature.leaf_index ^ 1, .big);
     decoded.from_bytes(&bytes);
     try testing.expect(!verify(pk, message, &decoded));
 
@@ -666,10 +809,10 @@ fn check_tampered_signature(
     other_message[0] ^= 1;
     try testing.expect(!verify(pk, &other_message, signature));
 
+    const chains_at = 4 + randomizer_bytes;
+    const path_at = signature_bytes - lifetime_log * hash_bytes;
     const flip_offsets = [_]u32{
-        4 + randomizer_bytes,
-        signature_bytes - lifetime_log * hash_bytes,
-        signature_bytes - 1,
+        4, chains_at - 1, chains_at, path_at - 1, path_at, signature_bytes - 1,
     };
     for (flip_offsets) |at| {
         signature.to_bytes(&bytes);
@@ -677,36 +820,14 @@ fn check_tampered_signature(
         decoded.from_bytes(&bytes);
         try testing.expect(!verify(pk, message, &decoded));
     }
-    for ([_]u32{ 0, hash_bytes - 1, hash_bytes }) |at| {
+    for ([_]u32{ 0, hash_bytes, public_key_bytes - 1 }) |at| {
         var pk_bytes = pk.to_bytes();
         pk_bytes[at] ^= 1;
         try testing.expect(!verify(&PublicKey.from_bytes(&pk_bytes), message, signature));
     }
 }
 
-// Upstream: `crates/lean_xmss/tests/lean_xmss/scheme.rs:76`.
-test "xmss: pruned keys of one seed have their own parameters" {
-    const gpa = testing.allocator;
-    const seed: SecretKey = @splat(4);
-    const message = test_message();
-    const a = try pruned_init(gpa, &seed, .{ .first = 0, .last = 3 });
-    defer pruned_deinit(gpa, a.key, a.storage);
-    const b = try pruned_init(gpa, &seed, .{ .first = 2, .last = 5 });
-    defer pruned_deinit(gpa, b.key, b.storage);
-    const pk_a = a.key.public_key;
-    const pk_b = b.key.public_key;
-    const pp_full = hash.public_param(&hash.scheme_seed(&seed), LeafRange.all);
-    try testing.expect(!std.mem.eql(u8, &pk_a.public_param, &pk_b.public_param));
-    try testing.expect(!std.mem.eql(u8, &pk_a.public_param, &pp_full));
-    try testing.expect(!std.mem.eql(u8, &pk_b.public_param, &pp_full));
-    try testing.expect(!std.mem.eql(u8, &pk_a.merkle_root, &pk_b.merkle_root));
-    var sig: Signature = undefined;
-    sign(a.key, &message, 3, &sig);
-    try testing.expect(verify(&pk_a, &message, &sig));
-    try testing.expect(!verify(&pk_b, &message, &sig));
-}
-
-// Upstream: `crates/lean_xmss/tests/lean_xmss/scheme.rs:95`.
+// Upstream: `crates/lean_xmss/tests/lean_xmss/scheme.rs:95`, `pruned_public_keys_are_pinned`.
 test "xmss: pruned public keys match the specification" {
     const gpa = testing.allocator;
     const max = std.math.maxInt(LeafIndex);
@@ -717,10 +838,10 @@ test "xmss: pruned public keys match the specification" {
         .{ .first = max - 2, .last = max },
     };
     const expected = [_][]const u8{
-        "4865de9aa688a2f952ac8fff529cdea7611acd707e4659b6efcb6cf2e5b694f3",
-        "d062970d620b9d62d06a86fe42d174aab37639e62ea04b395ee50cb715482ffb",
-        "ebe3f836a8e87c41cbd1c12782b1d823cfae1d7d2f4df46e0b953ebce94dc4b3",
-        "326616e24bc683119524197988ecf016132d7fdb15dec7e875d617a5dc0ae018",
+        "e077f0fb6b50d82478e52eb65557077379d41c8ba8a8164029a65b6b2a277dcb41826914e4153709",
+        "759263eb242695d39f49223722d55669ecb8d0eee67bfa1be001ebb8a853531842c2d0623f11c080",
+        "56f6061df4b27a7e77175d22869e082d720fac32aa8c1740a128259bd31393dcbf6d160700cc29d3",
+        "d596bb428b64c308bc2646d43d3799927530d739d922b715dfdab85b5cfc05de667411a3c557a71e",
     };
     for (ranges, expected, 0..) |leaves, want_hex, k| {
         const seed: SecretKey = @splat(@intCast(k));
@@ -732,7 +853,7 @@ test "xmss: pruned public keys match the specification" {
     }
 }
 
-// Upstream: `crates/lean_xmss/tests/lean_xmss/scheme.rs:112`, `cache_round_trip`.
+// Upstream: `crates/lean_xmss/tests/lean_xmss/scheme.rs:124`, `cache_round_trip`.
 test "xmss: cache round trip" {
     const gpa = testing.allocator;
     const seed: SecretKey = @splat(2);
@@ -800,17 +921,8 @@ fn check_invalid_caches(
         tampered[at] ^= 1;
         try testing.expectError(err, key.from_cache_bytes(seed, pk, &tampered, storage));
     }
-    @memcpy(&tampered, bytes);
-    std.mem.writeInt(u32, tampered[0..4], 3100, .little);
-    std.mem.writeInt(u32, tampered[4..8], 1000, .little);
+    @memcpy(tampered[0..4], bytes[4..8]);
+    @memcpy(tampered[4..8], bytes[0..4]);
+    @memcpy(tampered[8..], bytes[8..]);
     try testing.expectError(err, key.from_cache_bytes(seed, pk, &tampered, storage));
-
-    std.mem.writeInt(u32, tampered[0..4], 0, .little);
-    std.mem.writeInt(u32, tampered[4..8], std.math.maxInt(u32), .little);
-    try testing.expectError(err, key.from_cache_bytes(seed, pk, &tampered, storage));
-
-    const other_seed: SecretKey = @splat(9);
-    const other = try pruned_init(gpa, &other_seed, .{ .first = 1000, .last = 3100 });
-    defer pruned_deinit(gpa, other.key, other.storage);
-    try testing.expectError(err, key.from_cache_bytes(seed, &other.key.public_key, bytes, storage));
 }

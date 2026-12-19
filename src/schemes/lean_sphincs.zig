@@ -1,24 +1,14 @@
-//! leanSPHINCS over Keccak-256: the stateless scheme, SLH-DSA (FIPS 205) with WOTS+C as its
-//! one-time signature and a hypertree of layers of different heights. A message digest picks a
-//! FORS instance, and one leaf in each of its 24 trees. The FORS signature signs the message, and
-//! a hypertree of three layers of WOTS+C keys, of heights 8, 8 and 10 from the bottom, signs the
-//! FORS public key up to the public key. A public key is 32 bytes, a signature 7740, and a
-//! verification 515 permutations.
+//! leanSPHINCS over Keccak-256: the stateless scheme specified in
+//! <https://github.com/ethereum/lean-sphincs>, SLH-DSA (FIPS 205) with WOTS+C as its one-time
+//! signature and a hypertree of three layers (heights 5, 5 and 20). A public key is 40 bytes, a
+//! signature 6772, and a verification 900 Keccak-256 calls, 920 permutations.
 //!
-//! The message digest picks a bottom leaf, and so a FORS instance and the one-time key on every
-//! layer above it. Nothing is reserved and nothing is spent, which is what makes the scheme
-//! stateless. The bottom key signs the FORS public key, the middle key the bottom tree's root,
-//! the top key the middle tree's root, and the top tree's root is `PK.root`.
+//! A key keeps the first `2^10` leaves of the top tree (`kept_height`), and the nodes above them
+//! are surrogates derived from the seed. `ExpandedSecretKey` builds the kept part once and reuses
+//! it across signatures. Nothing here allocates.
 //!
-//! The secret key is `SK.seed`, 32 bytes and the only secret: two hashes of it under the scheme's
-//! tag give `PK.seed` and a 32-byte `SK.prf`. Key generation builds the top tree, and signing
-//! builds it again for `PK.root`, then the FORS instance and the two trees below it.
-//!
-//! Nothing here allocates. Upstream builds every level of a tree in vectors. Here a tree's
-//! leaves are hashed into scratch space the caller owns, each level over the one below, and a
-//! path takes its sibling from each level before the next one overwrites it.
-//!
-//! Upstream: `crates/lean_sphincs/src/lib.rs`, `crates/lean_sphincs/src/scheme.rs`.
+//! Upstream: `crates/lean_sphincs/src/lib.rs`, `crates/lean_sphincs/src/scheme.rs`,
+//! `crates/lean_sphincs/src/reference.rs`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -41,52 +31,48 @@ pub const ForsOpening = fors.ForsOpening;
 pub const ForsLeaves = fors.ForsLeaves;
 const hash_bytes = hash.hash_bytes;
 
-/// A key should sign no more than `2^lifetime_log` messages, to keep 127 bits of security.
-/// Upstream: `LOG_LIFETIME`.
-pub const lifetime_log = 30;
+/// `b`: the height of the subtree of the top tree a key keeps, its first `2^b` leaves.
+/// Upstream: `KEPT_HEIGHT`.
+pub const kept_height = 10;
 
-/// `C_max`: encoding counters tried per one-time signature. Upstream: `MAX_ENCODING_ATTEMPTS`.
-pub const encoding_attempts_max: u64 = 1 << 32;
-/// The serialized width of an encoding counter. Upstream: `COUNTER_LEN`.
+/// The most signing requests a key may take. Upstream: `SIGNATURE_LIMIT`.
+pub const signature_limit: u64 = 130_687;
+
+/// Attempts of each search of the signer (randomizer and encoding counter).
+/// Upstream: `MAX_ATTEMPTS`.
+pub const max_attempts: u64 = 1 << 32;
+
+/// Serialized width of an encoding counter. Upstream: `COUNTER_LEN`.
 pub const counter_bytes = 4;
 
-/// `w`: the size of a chunk, in bits. Upstream: `W`.
-pub const digit_bits = 2;
-/// `2^w`: one more than the steps of a hash chain. Upstream: `CHAIN_LEN`.
+/// `w`: bits of a digit. Upstream: `W`.
+pub const digit_bits = 4;
+/// `2^w`: positions of a hash chain. Upstream: `CHAIN_LEN`.
 pub const chain_length = 1 << digit_bits;
-/// `v`: the code length, one hash chain per chunk. Upstream: `V`.
-pub const chains = 64;
-/// `T`: the sum every codeword has. Above the mean, so verification walks fewer chain steps and
-/// the signer grinds a counter for it. Upstream: `TARGET_SUM`.
-pub const target_sum = 128;
+/// `v`: code length, one hash chain per digit. Upstream: `V`.
+pub const chains = 40;
+/// `T`: the sum every codeword has. Upstream: `TARGET_SUM`.
+pub const target_sum = 375;
 
-/// `d`: the layers of the hypertree. Upstream: `LAYERS`.
+/// `d`: layers of the hypertree. Upstream: `LAYERS`.
 pub const layers = 3;
-/// The height of each layer's trees, bottom first. Upstream: `LAYER_HEIGHTS`.
-pub const layer_heights = [layers]u32{ 8, 8, 10 };
-/// `h`: the bits of an index, which names a bottom leaf and its FORS instance. Upstream: `H`.
+/// Height of each layer's trees, bottom first. Upstream: `LAYER_HEIGHTS`.
+pub const layer_heights = [layers]u32{ 5, 5, 20 };
+/// `h`: bits of an index. Upstream: `H`.
 pub const height_total = layer_heights[0] + layer_heights[1] + layer_heights[2];
 
-/// `k`: the trees of a FORS instance. Upstream: `FORS_TREES`.
-pub const fors_trees = 24;
-/// `a`: the height of a FORS tree. Upstream: `FORS_HEIGHT`.
+/// `k`: trees of a FORS instance. Upstream: `FORS_TREES`.
+pub const fors_trees = 17;
+/// `a`: height of a FORS tree. Upstream: `FORS_HEIGHT`.
 pub const fors_height = 10;
 
-/// The digest's parts, in bytes (FIPS 205 Algorithm 19): the FORS message `md`, then the tree
-/// index, then the bottom leaf index. Upstream: `MD_BYTES`, `TREE_INDEX_BYTES`, `LEAF_INDEX_BYTES`.
+/// Digest bytes that hold the FORS leaves. Upstream: `MD_BYTES`.
 pub const md_bytes = (fors_trees * fors_height + 7) / 8;
-pub const tree_index_bytes = (height_total - layer_heights[0] + 7) / 8;
-pub const leaf_index_bytes = (layer_heights[0] + 7) / 8;
-/// `m`: the bytes `H_msg` outputs. Upstream: `DIGEST_BYTES`.
-pub const digest_bytes = md_bytes + tree_index_bytes + leaf_index_bytes;
-/// The `H_msg` calls that give them. Upstream: `DIGEST_CALLS`.
-pub const digest_calls = (digest_bytes + keccak.digest_bytes - 1) / keccak.digest_bytes;
 
-/// One FORS tree's opening: the secret, then the path. Upstream: `FORS_OPENING_SIZE`.
+/// One FORS tree's opening: secret, then path. Upstream: `FORS_OPENING_SIZE`.
 pub const fors_opening_bytes = hash_bytes + fors_height * hash_bytes;
 
-/// One layer's signature on trees of height `height`: the counter, the chain values and the
-/// path. Upstream: `layer_sig_size`.
+/// One layer's signature on trees of height `height`. Upstream: `layer_sig_size`.
 pub fn layer_signature_bytes(height: u32) u32 {
     assert(height > 0);
     assert(height <= height_total);
@@ -100,35 +86,38 @@ pub const signature_bytes = hash_bytes + fors_trees * fors_opening_bytes +
     layer_signature_bytes(layer_heights[0]) + layer_signature_bytes(layer_heights[1]) +
     layer_signature_bytes(layer_heights[2]);
 
-/// The height of the tallest tree, of the hypertree or of a FORS instance.
-const tree_height_max = @max(fors_height, layer_heights[0], layer_heights[1], layer_heights[2]);
-/// The most leaves a tree has.
-const tree_leaves_max = 1 << tree_height_max;
-const top_leaves = 1 << layer_heights[layers - 1];
+const kept_leaves = 1 << kept_height;
+const kept_tree_nodes = 2 * kept_leaves - 1;
+const top_surrogates_count = layer_heights[layers - 1] - kept_height;
+const lower_leaves_max = 1 << @max(layer_heights[0], layer_heights[1]);
 
-/// Permutations of one verification: `H_msg`, the FORS leaves and nodes, the FORS key, the
-/// encodings, the chains, the one-time keys and the paths. Upstream: `VERIFY_PERMUTATIONS`.
+/// Keccak-256 calls of one verification. Upstream: `VERIFY_CALLS`.
+pub const verify_calls = 1 + fors_trees * (1 + fors_height) + 1 +
+    layers * (1 + chains * (chain_length - 1) - target_sum + 1) + height_total;
+
+/// Permutations of one verification. Upstream: `VERIFY_PERMUTATIONS`.
 pub const verify_permutations =
-    digest_calls * keccak.permutations(3 * hash_bytes + message_bytes + 4) +
+    keccak.permutations(hash.digest_input_bytes) +
     fors_trees * (keccak.permutations(hash.prefix_bytes + hash_bytes) +
         fors_height * keccak.permutations(hash.prefix_bytes + 2 * hash_bytes)) +
     keccak.permutations(hash.prefix_bytes + fors_trees * hash_bytes) +
-    layers * keccak.permutations(hash.prefix_bytes + hash_bytes + counter_bytes) +
+    layers * keccak.permutations(wots.encoding_input_bytes) +
     layers * (chains * (chain_length - 1) - target_sum +
         keccak.permutations(hash.prefix_bytes + chains * hash_bytes)) +
     height_total * keccak.permutations(hash.prefix_bytes + 2 * hash_bytes);
 
 comptime {
     assert(digit_bits * chains == 8 * hash_bytes);
+    assert(8 % digit_bits == 0);
     assert(target_sum < chains * (chain_length - 1));
-    assert(height_total == 26);
-    assert(digest_bytes == 34);
-    assert(digest_calls == 2);
-    assert(public_key_bytes == 32);
-    assert(signature_bytes == 7740);
-    assert(verify_permutations == 515);
-    assert(tree_leaves_max == 1024);
-    // These structures are their own encodings.
+    assert(height_total == 30);
+    assert(md_bytes == 22);
+    assert(message_bytes == 40);
+    assert(kept_height < layer_heights[layers - 1]);
+    assert(public_key_bytes == 40);
+    assert(signature_bytes == 6772);
+    assert(verify_calls == 900);
+    assert(verify_permutations == 920);
     assert(@sizeOf(PublicKey) == public_key_bytes);
     assert(@alignOf(PublicKey) == 1);
     assert(@offsetOf(PublicKey, "root") == hash_bytes);
@@ -139,7 +128,6 @@ pub const PublicKey = extern struct {
     pk_seed: PkSeed,
     root: Digest,
 
-    /// `PK.seed | PK.root`.
     pub fn to_bytes(public_key: *const PublicKey) [public_key_bytes]u8 {
         const result: [public_key_bytes]u8 = std.mem.asBytes(public_key).*;
         assert(std.mem.eql(u8, result[0..hash_bytes], &public_key.pk_seed));
@@ -160,7 +148,6 @@ pub const PublicKey = extern struct {
         return a.order(b) == .eq;
     }
 
-    /// The order of the encodings, which is the order upstream derives.
     pub fn order(a: *const PublicKey, b: *const PublicKey) std.math.Order {
         const result = std.mem.order(u8, std.mem.asBytes(a), std.mem.asBytes(b));
         const seeds_equal = std.mem.eql(u8, &a.pk_seed, &b.pk_seed);
@@ -170,47 +157,51 @@ pub const PublicKey = extern struct {
     }
 };
 
-/// A `SecretKey` with what `slh_keygen_internal` derives from it, derived again by each call:
-/// `PK.seed = Trunc_n(H(tag | SK.seed | 0))` and `SK.prf = H(tag | SK.seed | 1)`, 32 bytes.
-/// Upstream: `ExpandedKey`.
+/// A `SecretKey` with what key derivation gives:
+/// `PK.seed | SK.prf = SHAKE256(KEYS_PREFIX | ADRSc(KEYS) | SK.seed)`. Upstream: `ExpandedKey`.
 pub const ExpandedKey = struct {
     sk_seed: SecretKey,
     sk_prf: [keccak.digest_bytes]u8,
     pk_seed: PkSeed,
 
     pub fn init(target: *ExpandedKey, sk_seed: *const SecretKey) void {
-        var prefix: keccak.Hasher = undefined;
-        prefix.init();
-        prefix.update(hash.seed_tag);
-        prefix.update(sk_seed);
-        assert(prefix.offset == hash.seed_tag.len + secret_key_bytes);
-
-        var derived: [2]keccak.Digest = undefined;
-        for (&derived, 0..) |*output, domain| {
-            var stream = prefix;
-            stream.update(&.{@as(u8, @intCast(domain))});
-            output.* = stream.finalize();
-        }
+        const keys_adrs = keccak.adrs(.{
+            .layer = 0,
+            .tree = 0,
+            .typ = hash.adrs_keys,
+            .keypair = 0,
+            .word2 = 0,
+            .word3 = 0,
+        });
+        var out: [hash_bytes + keccak.digest_bytes]u8 = undefined;
+        keccak.shake256(&.{ &hash.keys_prefix, &keys_adrs, sk_seed }, &out);
         target.* = .{
             .sk_seed = sk_seed.*,
-            .sk_prf = derived[1].bytes,
-            .pk_seed = hash.truncate(&derived[0]),
+            .pk_seed = out[0..hash_bytes].*,
+            .sk_prf = out[hash_bytes..].*,
         };
-        assert(!std.mem.eql(u8, &derived[0].bytes, &derived[1].bytes));
+        std.crypto.secureZero(u8, &out);
+        assert(keys_adrs[9] == hash.adrs_keys);
+        assert(std.mem.eql(u8, &target.sk_seed, sk_seed));
+    }
+
+    pub fn wipe(key: *ExpandedKey) void {
+        std.crypto.secureZero(u8, &key.sk_seed);
+        std.crypto.secureZero(u8, &key.sk_prf);
+        assert(std.mem.allEqual(u8, &key.sk_seed, 0));
+        assert(std.mem.allEqual(u8, &key.sk_prf, 0));
     }
 };
 
-/// What a signature carries for one layer: the one-time signature of what the layer below
-/// gives. Its key's path is `Signature.path`. Upstream: `LayerSignature`.
+/// What a signature carries for one layer: counter and WOTS+C chain values.
+/// Upstream: `LayerSignature`.
 pub const LayerSignature = struct {
     counter: u32,
     wots: [chains]Digest,
 };
 
-/// Where a layer's path sits among a signature's path nodes.
 const PathRange = struct { start: u32, end: u32 };
 
-/// Where layer `layer`'s path sits: after every layer below it. Upstream: `path_range`.
 fn path_range(layer: u32) PathRange {
     assert(layer < layers);
     var start: u32 = 0;
@@ -220,26 +211,20 @@ fn path_range(layer: u32) PathRange {
     return result;
 }
 
-/// A leanSPHINCS signature: a randomizer, a FORS opening and one signature per layer.
+/// A leanSPHINCS signature: randomizer, FORS opening and one signature per layer.
 /// Upstream: `LeanSphincsSignature`.
 pub const Signature = struct {
     randomizer: Digest,
     fors: ForsOpening,
-    /// Bottom first.
     layers: [layers]LayerSignature,
-    /// The layers' paths one after the other, bottom first.
     paths: [height_total]Digest,
 
-    /// Layer `layer`'s path in its tree, from the leaf up. Upstream: `sig_path`.
     pub fn path(signature: *const Signature, layer: u32) []const Digest {
         const range = path_range(layer);
         assert(range.end - range.start == layer_heights[layer]);
         return signature.paths[range.start..range.end];
     }
 
-    /// The specification's serialization, exactly `signature_bytes` bytes: the randomizer, the
-    /// FORS openings, then each layer from the bottom up, its counter (big endian), chain values
-    /// and path.
     pub fn to_bytes(signature: *const Signature, target: *[signature_bytes]u8) void {
         target[0..hash_bytes].* = signature.randomizer;
         var offset: u32 = hash_bytes;
@@ -257,7 +242,6 @@ pub const Signature = struct {
         assert(offset == signature_bytes);
     }
 
-    /// Every string of `signature_bytes` bytes decodes, and encodes back to itself.
     pub fn from_bytes(target: *Signature, bytes: *const [signature_bytes]u8) void {
         target.randomizer = bytes[0..hash_bytes].*;
         var offset: u32 = hash_bytes;
@@ -281,10 +265,10 @@ pub const Signature = struct {
         if (!std.mem.eql(u8, std.mem.asBytes(&a.fors), std.mem.asBytes(&b.fors))) return false;
         for (&a.layers, &b.layers) |*a_layer, *b_layer| {
             if (a_layer.counter != b_layer.counter) return false;
-            const a_wots = std.mem.asBytes(&a_layer.wots);
-            if (!std.mem.eql(u8, a_wots, std.mem.asBytes(&b_layer.wots))) return false;
+            const a_wots = std.mem.sliceAsBytes(&a_layer.wots);
+            if (!std.mem.eql(u8, a_wots, std.mem.sliceAsBytes(&b_layer.wots))) return false;
         }
-        return std.mem.eql(u8, std.mem.asBytes(&a.paths), std.mem.asBytes(&b.paths));
+        return std.mem.eql(u8, std.mem.sliceAsBytes(&a.paths), std.mem.sliceAsBytes(&b.paths));
     }
 };
 
@@ -294,254 +278,297 @@ pub const DigestFields = struct {
     leaves: ForsLeaves,
 };
 
-/// A big-endian integer cut to its low `bits` bits.
-fn integer_low_bits(bytes: []const u8, bits: u32) u64 {
-    assert(bytes.len <= 8);
-    assert(bits <= 8 * bytes.len);
-    assert(bits < 64);
-    var value: u64 = 0;
-    for (bytes) |byte| value = value << 8 | byte;
-    return value & ((@as(u64, 1) << @intCast(bits)) - 1);
-}
-
-/// The index and the FORS leaves a digest spells (FIPS 205 Algorithm 19): the first `md_bytes`
-/// give each tree's leaf, `fors_height` bits a tree, most significant first (`base_2b`), the next
-/// `tree_index_bytes` the tree, and the last `leaf_index_bytes` its leaf, each a big-endian
-/// integer cut to its bits. The index is the tree then the leaf. Upstream: `digest_fields`.
-pub fn digest_fields(digest: *const [keccak.digest_bytes * digest_calls]u8) DigestFields {
+/// The index and FORS leaves a digest spells (FIPS 205 Algorithm 19). Upstream: `digest_fields`.
+pub fn digest_fields(digest: *const keccak.Digest) DigestFields {
     var result: DigestFields = undefined;
-    for (&result.leaves, 0..) |*leaf, tree| {
+    for (&result.leaves, 0..) |*leaf, c| {
         var value: u16 = 0;
-        for (0..fors_height) |bit_index| {
-            const position = fors_height * tree + bit_index;
-            const bit: u1 = @truncate(digest[position / 8] >> @intCast(7 - position % 8));
+        for (0..fors_height) |j| {
+            const p = fors_height * c + j;
+            const bit: u1 = @truncate(digest.bytes[p / 8] >> @intCast(7 - p % 8));
             value = value << 1 | bit;
         }
         assert(value < 1 << fors_height);
         leaf.* = value;
     }
     const tree_bits = height_total - layer_heights[0];
-    const tree = integer_low_bits(digest[md_bytes..][0..tree_index_bytes], tree_bits);
-    const leaf = integer_low_bits(
-        digest[md_bytes + tree_index_bytes .. digest_bytes],
-        layer_heights[0],
-    );
-    result.index = tree << layer_heights[0] | leaf;
+    const raw_tree = std.mem.readInt(u32, digest.bytes[md_bytes..][0..4], .big);
+    const tree: u64 = raw_tree & ((@as(u64, 1) << tree_bits) - 1);
+    const leaf: u64 = digest.bytes[md_bytes + 4] & ((@as(u64, 1) << layer_heights[0]) - 1);
+    result.index = (tree << layer_heights[0]) | leaf;
     assert(result.index < 1 << height_total);
     return result;
 }
 
-/// The message digest read as the index and the FORS leaves. Upstream: `message_digest`.
-fn message_digest(
+fn index_and_leaves(
     public_key: *const PublicKey,
     randomizer: *const Digest,
     message: *const Message,
 ) DigestFields {
-    var digest: [keccak.digest_bytes * digest_calls]u8 = undefined;
-    hash.h_msg(randomizer, public_key, message, &digest);
-    return digest_fields(&digest);
+    const d = hash.message_digest(randomizer, public_key, message);
+    return digest_fields(&d);
 }
 
-/// A node of a tree: its height, 0 the leaves, and its index at that height.
+/// Position of a node in a hypertree tree.
 pub const NodePosition = struct { height: u32, index: u32 };
 
-/// A Merkle tree as the hashes of its nodes see it: its address, of type `tree` or `fors_tree`,
-/// and the tree index of its first leaf, which is zero in the hypertree and counts across the
-/// trees of a FORS instance.
-pub const MerkleTree = struct {
-    adrs: hash.Adrs,
-    index_base: u32,
-
-    /// The tree holding the hypertree key `key`.
-    pub fn of_key(key: OtsKey) MerkleTree {
-        assert(key.layer < layers);
-        return .{ .adrs = key.tree_adrs().with_type(.tree), .index_base = 0 };
-    }
-
-    pub fn node_adrs(tree: *const MerkleTree, position: NodePosition) hash.Adrs {
-        assert(position.height <= tree_height_max);
-        assert(position.index < @as(u32, tree_leaves_max) >> @intCast(position.height));
-        const index = (tree.index_base >> @intCast(position.height)) + position.index;
-        return tree.adrs.with(.tree_height, position.height).with(.tree_index, index);
-    }
-
-    /// The node at `position`, from its two children. Upstream: `node`, `fors_node`.
-    fn node(
-        tree: *const MerkleTree,
-        pk_seed: *const PkSeed,
-        position: NodePosition,
-        children: *const [2]Digest,
-    ) Digest {
-        assert(position.height >= 1);
-        const adrs = tree.node_adrs(position);
-        return hash.th(pk_seed, &adrs, std.mem.sliceAsBytes(children));
-    }
-
-    /// Hashes the leaves in `nodes` up to the root, each level over the one below. With a
-    /// `path`, the sibling of `leaf`'s ancestor at each height goes to it, from the leaf up.
-    /// Upstream: `merkle_levels`, and the paths `fors_open` and `sign` read off its levels.
-    pub fn fold(
-        tree: *const MerkleTree,
-        pk_seed: *const PkSeed,
-        nodes: []Digest,
-        leaf: u32,
-        path: ?[]Digest,
-    ) Digest {
-        const height = stdx.log2_exact(nodes.len);
-        assert(height != null);
-        assert(height.? <= tree_height_max);
-        assert(leaf < nodes.len);
-        if (path) |siblings| assert(siblings.len == height.?);
-
-        var count: u32 = @intCast(nodes.len);
-        for (0..height.?) |height_below| {
-            if (path) |siblings| {
-                siblings[height_below] = nodes[(leaf >> @intCast(height_below)) ^ 1];
-            }
-            count /= 2;
-            for (0..count) |index| {
-                const position: NodePosition = .{
-                    .height = @intCast(height_below + 1),
-                    .index = @intCast(index),
-                };
-                // The parent overwrites its left child when the index is zero, so it is whole
-                // first.
-                const parent = tree.node(pk_seed, position, nodes[2 * index ..][0..2]);
-                nodes[index] = parent;
-            }
-        }
-        assert(count == 1);
-        return nodes[0];
-    }
-
-    /// The root that `leaf`, at index `leaf_index`, and its authentication `path` reach.
-    /// `children`, if given, takes the two children of every node on the way up, which upstream
-    /// shows to a closure. Upstream: `keccak256::path_fold`.
-    pub fn path_fold(
-        tree: *const MerkleTree,
-        pk_seed: *const PkSeed,
-        leaf_index: u32,
-        leaf: Digest,
-        path: []const Digest,
-        children: ?[][2]Digest,
-    ) Digest {
-        assert(path.len <= tree_height_max);
-        assert(leaf_index < @as(u32, 1) << @intCast(path.len));
-        if (children) |pairs| assert(pairs.len == path.len);
-
-        var current = leaf;
-        for (path, 0..) |*sibling, height_below| {
-            // Bit `height_below` of the index says whether the node is the right child.
-            const right = (leaf_index >> @intCast(height_below)) & 1 == 1;
-            const pair: [2]Digest = if (right) .{ sibling.*, current } else .{ current, sibling.* };
-            if (children) |pairs| pairs[height_below] = pair;
-            const position: NodePosition = .{
-                .height = @intCast(height_below + 1),
-                .index = leaf_index >> @intCast(height_below + 1),
-            };
-            current = tree.node(pk_seed, position, &pair);
-        }
-        return current;
-    }
-};
-
-/// The scratch space of key generation and signing, which the caller owns.
-pub const Scratch = struct {
-    /// The top tree's leaves, which signing hashes once, for `PK.root` and for the top path.
-    top_leaves: [top_leaves]Digest,
-    /// Where a tree's levels are hashed.
-    nodes: [tree_leaves_max]Digest,
-};
-
-/// The leaves of the tree holding `key`: its one-time keys. Upstream: the leaves of `tree_levels`.
-fn tree_leaves(secret_key: *const ExpandedKey, key: OtsKey, leaves: []Digest) void {
+/// Address of node `pos.index` at height `pos.height` of the tree holding `key`.
+/// Upstream: `tree_adrs`.
+pub fn tree_adrs(key: OtsKey, pos: NodePosition) hash.Adrs {
     assert(key.layer < layers);
-    assert(leaves.len == @as(u32, 1) << @intCast(layer_heights[key.layer]));
-    for (leaves, 0..) |*leaf, index| {
-        const leaf_key: OtsKey = .{ .layer = key.layer, .tree = key.tree, .leaf = @intCast(index) };
-        leaf.* = wots.wots_public_leaf(secret_key, leaf_key);
-    }
-}
-
-/// The public key of `secret_key`. Upstream: `key_gen`.
-pub fn key_gen(secret_key: *const SecretKey, scratch: *Scratch) PublicKey {
-    var expanded: ExpandedKey = undefined;
-    expanded.init(secret_key);
-    const public_key = keygen(&expanded, scratch);
-    assert(std.mem.eql(u8, &public_key.pk_seed, &expanded.pk_seed));
-    return public_key;
-}
-
-/// `slh_keygen_internal`: the public key, `PK.seed` and the top tree's root. The top tree's
-/// leaves stay in `scratch.top_leaves`, which signing reuses. Upstream: `keygen`.
-fn keygen(secret_key: *const ExpandedKey, scratch: *Scratch) PublicKey {
-    const top_key = OtsKey.of_index(layers - 1, 0);
-    assert(top_key.tree == 0);
-    assert(top_key.leaf == 0);
-    tree_leaves(secret_key, top_key, &scratch.top_leaves);
-    const nodes = scratch.nodes[0..top_leaves];
-    nodes.* = scratch.top_leaves;
-    const root = MerkleTree.of_key(top_key).fold(&secret_key.pk_seed, nodes, 0, null);
-    return .{ .pk_seed = secret_key.pk_seed, .root = root };
-}
-
-/// What `sign` signs, and with which key. Both are 32 bytes, so they are named.
-pub const Signing = struct {
-    secret_key: *const SecretKey,
-    message: *const Message,
-};
-
-/// `Sign`. Deterministic and stateless. A key signs at most `2^lifetime_log` messages.
-///
-/// Panics where the specification's `Sign` fails: when all `C_max` encoding counters of a layer
-/// miss a codeword, which happens with probability below `2^-378193`: impossible in practice.
-///
-/// `slh_sign_internal`, deterministic (`opt_rand = PK.seed`): it builds the top tree for
-/// `PK.root` and the top path, then the FORS instance and the two trees below. Upstream: `sign`.
-pub fn sign(signing: Signing, scratch: *Scratch, signature: *Signature) void {
-    const message = signing.message;
-    var expanded: ExpandedKey = undefined;
-    expanded.init(signing.secret_key);
-    const pk_seed = &expanded.pk_seed;
-    const public_key = keygen(&expanded, scratch);
-    signature.randomizer = hash.prf_msg(.{
-        .sk_prf = &expanded.sk_prf,
-        .opt_rand = pk_seed,
-        .message = message,
+    assert(pos.height <= layer_heights[key.layer]);
+    return keccak.adrs(.{
+        .layer = @intCast(key.layer),
+        .tree = key.tree,
+        .typ = hash.adrs_tree,
+        .keypair = 0,
+        .word2 = pos.height,
+        .word3 = pos.index,
     });
-    const fields = message_digest(&public_key, &signature.randomizer, message);
-
-    const nodes = scratch.nodes[0..fors.fors_leaves];
-    var signed = fors.fors_open(&expanded, fields.index, &fields.leaves, nodes, &signature.fors);
-    for (&signature.layers, 0..) |*layer_signature, layer| {
-        const key = OtsKey.of_index(@intCast(layer), fields.index);
-        wots.wots_sign(&expanded, key, signed, layer_signature);
-        const range = path_range(@intCast(layer));
-        // The top tree's leaves are already hashed, and nothing needs them after its path.
-        const leaves: []Digest = if (layer == layers - 1) &scratch.top_leaves else built: {
-            const tree_nodes = scratch.nodes[0 .. @as(u32, 1) << @intCast(layer_heights[layer])];
-            tree_leaves(&expanded, key, tree_nodes);
-            break :built tree_nodes;
-        };
-        const path = signature.paths[range.start..range.end];
-        signed = MerkleTree.of_key(key).fold(pk_seed, leaves, key.leaf, path);
-    }
-    assert(std.mem.eql(u8, &signed, &public_key.root));
-    assert(verify(&public_key, message, signature));
 }
 
-/// `Tree.fold`: the root a key's leaf and its path reach. `children`, if given, takes the two
-/// children of every node on the way up. Upstream: `tree_fold`.
+/// Node `pos.index` at height `pos.height` of the tree holding `key`. Upstream: `tree_node`.
+pub fn tree_node(
+    pk_seed: *const PkSeed,
+    key: OtsKey,
+    pos: NodePosition,
+    children: *const [2]Digest,
+) Digest {
+    assert(pos.height >= 1);
+    const a = tree_adrs(key, pos);
+    return hash.th(pk_seed, &a, std.mem.sliceAsBytes(children));
+}
+
+/// `Tree.fold`: the root a key's leaf and its path reach. Upstream: `tree_fold`.
 pub fn tree_fold(
     pk_seed: *const PkSeed,
     key: OtsKey,
     leaf: Digest,
     path: []const Digest,
-    children: ?[][2]Digest,
 ) Digest {
     assert(key.layer < layers);
     assert(path.len == layer_heights[key.layer]);
-    return MerkleTree.of_key(key).path_fold(pk_seed, key.leaf, leaf, path, children);
+    var current = leaf;
+    for (path, 0..) |*sibling, z| {
+        const right = (key.leaf >> @intCast(z)) & 1 == 1;
+        const pair: [2]Digest = if (right) .{ sibling.*, current } else .{ current, sibling.* };
+        const pos: NodePosition = .{
+            .height = @intCast(z + 1),
+            .index = key.leaf >> @intCast(z + 1),
+        };
+        current = tree_node(pk_seed, key, pos, &pair);
+    }
+    return current;
+}
+
+/// Offset of level `z` inside a flat kept tree of height `kept_height`.
+fn kept_level_offset(z: u32) u32 {
+    assert(z <= kept_height);
+    const remaining = (@as(u32, 1) << @intCast(kept_height + 1 - z)) - 1;
+    const offset = kept_tree_nodes - remaining;
+    assert(offset < kept_tree_nodes);
+    return offset;
+}
+
+/// The top tree as a key keeps it: the levels of its first `2^b` leaves' subtree, the surrogates
+/// above them and `PK.root`. Upstream: `TopTree`.
+pub const TopTree = struct {
+    /// Flat levels `0..=kept_height`: leaves first, kept subtree root last.
+    kept: [kept_tree_nodes]Digest,
+    /// Surrogates from height `kept_height` up.
+    surrogates: [top_surrogates_count]Digest,
+    root: Digest,
+
+    pub fn build(target: *TopTree, secret_key: *const ExpandedKey) void {
+        const top = OtsKey.of_index(layers - 1, 0);
+        assert(top.tree == 0);
+        for (target.kept[0..kept_leaves], 0..) |*leaf, i| {
+            const k: OtsKey = .{ .layer = top.layer, .tree = 0, .leaf = @intCast(i) };
+            leaf.* = wots.wots_public_leaf(secret_key, k);
+        }
+        for (0..kept_height) |z_idx| {
+            const z: u32 = @intCast(z_idx);
+            const src_off = kept_level_offset(z);
+            const dst_off = kept_level_offset(z + 1);
+            const count = @as(u32, 1) << @intCast(kept_height - 1 - z);
+            for (0..count) |i| {
+                const pos: NodePosition = .{ .height = z + 1, .index = @intCast(i) };
+                const pair = target.kept[src_off + 2 * i ..][0..2];
+                target.kept[dst_off + i] = tree_node(&secret_key.pk_seed, top, pos, pair);
+            }
+        }
+        const surr_adrs = top.adrs(.{ .typ = hash.adrs_surrogate });
+        hash.secrets(&secret_key.pk_seed, &secret_key.sk_seed, &surr_adrs, &target.surrogates);
+        var root = target.kept[kept_tree_nodes - 1];
+        for (&target.surrogates, 0..) |*surr, k| {
+            const height = kept_height + 1 + @as(u32, @intCast(k));
+            const pos: NodePosition = .{ .height = height, .index = 0 };
+            root = tree_node(&secret_key.pk_seed, top, pos, &.{ root, surr.* });
+        }
+        target.root = root;
+        assert(kept_level_offset(kept_height) == kept_tree_nodes - 1);
+    }
+
+    pub fn path(top: *const TopTree, leaf: u32, target: []Digest) void {
+        assert(leaf >> kept_height == 0);
+        assert(target.len == layer_heights[layers - 1]);
+        for (0..kept_height) |z_idx| {
+            const z: u32 = @intCast(z_idx);
+            const off = kept_level_offset(z);
+            target[z] = top.kept[off + ((leaf >> @intCast(z)) ^ 1)];
+        }
+        @memcpy(target[kept_height..], &top.surrogates);
+    }
+};
+
+/// `R + 1` modulo `2^(8 n)`, `R` read big endian. Upstream: `next_randomizer`.
+pub fn next_randomizer(r: Digest) Digest {
+    var out = r;
+    var i: u32 = hash_bytes;
+    while (i > 0) {
+        i -= 1;
+        const added = @addWithOverflow(out[i], 1);
+        out[i] = added[0];
+        if (added[1] == 0) break;
+    }
+    assert(out.len == hash_bytes);
+    assert(!std.mem.eql(u8, &out, &r));
+    return out;
+}
+
+/// Scratch space for signing (FORS + lower hypertree layers).
+pub const SignScratch = struct {
+    fors: fors.OpenScratch,
+    lower_nodes: [lower_leaves_max]Digest,
+};
+
+/// A key that signs: what key derivation gives, and the kept part of the top tree.
+/// Upstream: `LeanSphincsExpandedSecretKey`.
+pub const ExpandedSecretKey = struct {
+    key: ExpandedKey,
+    top: TopTree,
+
+    pub fn init(target: *ExpandedSecretKey, secret_key: *const SecretKey) void {
+        target.key.init(secret_key);
+        target.top.build(&target.key);
+        assert(std.mem.eql(u8, &target.key.sk_seed, secret_key));
+    }
+
+    pub fn wipe(expanded: *ExpandedSecretKey) void {
+        expanded.key.wipe();
+        assert(std.mem.allEqual(u8, &expanded.key.sk_seed, 0));
+    }
+
+    pub fn public_key(expanded: *const ExpandedSecretKey) PublicKey {
+        const pk: PublicKey = .{ .pk_seed = expanded.key.pk_seed, .root = expanded.top.root };
+        assert(std.mem.eql(u8, &pk.pk_seed, &expanded.key.pk_seed));
+        assert(std.mem.eql(u8, &pk.root, &expanded.top.root));
+        return pk;
+    }
+
+    /// `sign`. Deterministic and stateless. Upstream: `LeanSphincsExpandedSecretKey::sign`.
+    pub fn sign(
+        expanded: *const ExpandedSecretKey,
+        message: *const Message,
+        scratch: *SignScratch,
+        signature: *Signature,
+    ) void {
+        const key = &expanded.key;
+        const pk = expanded.public_key();
+        var r = hash.prf_msg(.{
+            .sk_prf = &key.sk_prf,
+            .opt_rand = &key.pk_seed,
+            .message = message,
+        });
+        var fields: DigestFields = undefined;
+        var attempts: u64 = 1;
+        while (true) {
+            fields = index_and_leaves(&pk, &r, message);
+            if (OtsKey.of_index(layers - 1, fields.index).leaf >> kept_height == 0) break;
+            assert(attempts < max_attempts);
+            attempts += 1;
+            r = next_randomizer(r);
+        }
+        signature.randomizer = r;
+        var signed = fors.fors_open(
+            key,
+            OtsKey.of_index(0, fields.index),
+            &fields.leaves,
+            &scratch.fors,
+            &signature.fors,
+        );
+        for (&signature.layers, 0..) |*layer_sig, layer_idx| {
+            const layer: u32 = @intCast(layer_idx);
+            const ots = OtsKey.of_index(layer, fields.index);
+            wots.wots_sign(key, ots, &signed, layer_sig);
+            const range = path_range(layer);
+            const path_out = signature.paths[range.start..range.end];
+            if (layer + 1 < layers) {
+                signed = build_lower_tree(key, ots, &scratch.lower_nodes, path_out);
+            } else {
+                expanded.top.path(ots.leaf, path_out);
+                signed = expanded.top.root;
+            }
+        }
+        assert(std.mem.eql(u8, &signed, &pk.root));
+        assert(verify(&pk, message, signature));
+    }
+};
+
+fn build_lower_tree(
+    secret_key: *const ExpandedKey,
+    ots: OtsKey,
+    nodes: *[lower_leaves_max]Digest,
+    path_out: []Digest,
+) Digest {
+    const height = layer_heights[ots.layer];
+    const n: u32 = @as(u32, 1) << @intCast(height);
+    assert(path_out.len == height);
+    assert(n <= lower_leaves_max);
+    for (nodes[0..n], 0..) |*leaf, i| {
+        const k: OtsKey = .{ .layer = ots.layer, .tree = ots.tree, .leaf = @intCast(i) };
+        leaf.* = wots.wots_public_leaf(secret_key, k);
+    }
+    var count = n;
+    for (0..height) |z| {
+        path_out[z] = nodes[(ots.leaf >> @intCast(z)) ^ 1];
+        count /= 2;
+        for (0..count) |i| {
+            const pos: NodePosition = .{ .height = @intCast(z + 1), .index = @intCast(i) };
+            const parent = tree_node(&secret_key.pk_seed, ots, pos, nodes[2 * i ..][0..2]);
+            nodes[i] = parent;
+        }
+    }
+    assert(count == 1);
+    return nodes[0];
+}
+
+/// The public key of `secret_key`. Upstream: `key_gen`.
+pub fn key_gen(secret_key: *const SecretKey, expanded_scratch: *ExpandedSecretKey) PublicKey {
+    expanded_scratch.init(secret_key);
+    defer expanded_scratch.wipe();
+    const pk = expanded_scratch.public_key();
+    assert(std.mem.eql(u8, &pk.root, &expanded_scratch.top.root));
+    return pk;
+}
+
+/// What `sign` signs, and with which key.
+pub const Signing = struct {
+    secret_key: *const SecretKey,
+    message: *const Message,
+};
+
+/// `sign` from the seed (rebuilds the top tree). Upstream: `sign`.
+pub fn sign(
+    signing: Signing,
+    expanded_scratch: *ExpandedSecretKey,
+    sign_scratch: *SignScratch,
+    signature: *Signature,
+) void {
+    expanded_scratch.init(signing.secret_key);
+    defer expanded_scratch.wipe();
+    expanded_scratch.sign(signing.message, sign_scratch, signature);
+    assert(verify(&expanded_scratch.public_key(), signing.message, signature));
 }
 
 /// Whether `signature` signs `message` under `public_key`. Upstream: `verify`.
@@ -551,66 +578,29 @@ pub fn verify(
     signature: *const Signature,
 ) bool {
     const pk_seed = &public_key.pk_seed;
-    const fields = message_digest(public_key, &signature.randomizer, message);
+    const fields = index_and_leaves(public_key, &signature.randomizer, message);
     assert(fields.index < 1 << height_total);
-    var signed = fors.fors_recover(pk_seed, fields.index, &fields.leaves, &signature.fors, null);
-    for (&signature.layers, 0..) |*layer_signature, layer| {
-        const key = OtsKey.of_index(@intCast(layer), fields.index);
-        var digits: [chains]u8 = undefined;
-        const leaf = wots.wots_leaf(pk_seed, key, signed, layer_signature, &digits) orelse {
-            return false;
-        };
-        signed = tree_fold(pk_seed, key, leaf, signature.path(@intCast(layer)), null);
+    var signed = fors.fors_recover(
+        pk_seed,
+        OtsKey.of_index(0, fields.index),
+        &fields.leaves,
+        &signature.fors,
+    );
+    for (&signature.layers, 0..) |*layer_sig, layer_idx| {
+        const layer: u32 = @intCast(layer_idx);
+        const key = OtsKey.of_index(layer, fields.index);
+        var x: [chains]u8 = undefined;
+        const leaf = wots.wots_leaf(pk_seed, key, &signed, layer_sig, &x) orelse return false;
+        signed = tree_fold(pk_seed, key, leaf, signature.path(layer));
     }
     return std.mem.eql(u8, &signed, &public_key.root);
 }
 
 const testing = std.testing;
 const vectors = @import("../testing/vectors.zig");
-const yaml = @import("../testing/yaml_subset.zig");
 
-/// How many EthLib cases each handler has: 35 in all.
-const ethlib_cases = struct {
-    const key_gen = 4;
-    const sign = 5;
-    const verify = 26;
-};
-
-comptime {
-    assert(ethlib_cases.key_gen + ethlib_cases.sign + ethlib_cases.verify == 35);
-}
-
-/// Key generation hashes a tree of `2^10` one-time keys, and signing that tree and more, which a
-/// Debug build is too slow to do in every test run.
 const trees_in_tests = builtin.mode != .debug;
 
-/// A public key and a signature, one line of hex each, as upstream's known answers are stored.
-const KnownAnswer = struct {
-    public_key: PublicKey,
-    signature: Signature,
-
-    fn read(target: *KnownAnswer, path: []const u8) !void {
-        assert(path.len > 0);
-        const gpa = testing.allocator;
-        const text = try vectors.read(gpa, path);
-        defer gpa.free(text);
-        var lines = std.mem.splitScalar(u8, text, '\n');
-        var public_key_bytes_read: [public_key_bytes]u8 = undefined;
-        var signature_bytes_read: [signature_bytes]u8 = undefined;
-        const public_key_line = lines.next() orelse return error.InvalidKnownAnswer;
-        const signature_line = lines.next() orelse return error.InvalidKnownAnswer;
-        if (lines.rest().len != 0) return error.InvalidKnownAnswer;
-        const key_read = try vectors.hex_decode(&public_key_bytes_read, public_key_line);
-        const signature_read = try vectors.hex_decode(&signature_bytes_read, signature_line);
-        if (key_read.len != public_key_bytes) return error.InvalidKnownAnswer;
-        if (signature_read.len != signature_bytes) return error.InvalidKnownAnswer;
-        target.public_key = PublicKey.from_bytes(&public_key_bytes_read);
-        target.signature.from_bytes(&signature_bytes_read);
-        assert(target.signature.randomizer[0] == signature_bytes_read[0]);
-    }
-};
-
-/// The known answer's `SK.seed`, `S[i] = 37 i + 11`.
 fn known_answer_seed() SecretKey {
     var seed: SecretKey = undefined;
     for (&seed, 0..) |*byte, i| byte.* = @truncate(37 * i + 11);
@@ -619,7 +609,6 @@ fn known_answer_seed() SecretKey {
     return seed;
 }
 
-/// The known answer's message, `m[i] = 7 i + 3`.
 fn known_answer_message() Message {
     var message: Message = undefined;
     for (&message, 0..) |*byte, i| byte.* = @truncate(7 * i + 3);
@@ -628,329 +617,269 @@ fn known_answer_message() Message {
     return message;
 }
 
-test "sphincs: ethlib key_gen" {
-    const gpa = testing.allocator;
-    const scratch = try gpa.create(Scratch);
-    defer gpa.destroy(scratch);
-
-    var cases: yaml.Cases = undefined;
-    try cases.open(gpa, "upstream/lean_sphincs/ethlib/key_gen");
-    defer cases.close();
-    var count: u32 = 0;
-    var skipped: u32 = 0;
-    while (try cases.next()) |named| : (count += 1) {
-        errdefer std.debug.print("case {s}\n", .{named.name});
-        var seed_buffer: [secret_key_bytes + 16]u8 = undefined;
-        const seed = try named.case.bytes("seed", &seed_buffer);
-        if (seed.len != secret_key_bytes) {
-            // A seed of any other length is rejected.
-            try testing.expect(named.case.output == .null);
-        } else if (!trees_in_tests) {
-            skipped += 1;
-        } else {
-            const public_key = key_gen(seed[0..secret_key_bytes], scratch);
-            try named.case.output.expect_bytes(&public_key.to_bytes());
-        }
-    }
-    try testing.expectEqual(ethlib_cases.key_gen, count);
-    if (skipped > 0) return error.SkipZigTest;
+fn load_known_answer(gpa: std.mem.Allocator) !struct { pk: PublicKey, sig: Signature } {
+    const raw = try vectors.read(gpa, "upstream/lean_sphincs/known_answer.hex");
+    defer gpa.free(raw);
+    var lines = std.mem.tokenizeScalar(u8, std.mem.trimEnd(u8, raw, "\r\n"), '\n');
+    var pk_bytes: [public_key_bytes]u8 = undefined;
+    var sig_bytes: [signature_bytes]u8 = undefined;
+    _ = try vectors.hex_decode(&pk_bytes, lines.next().?);
+    _ = try vectors.hex_decode(&sig_bytes, lines.next().?);
+    assert(lines.next() == null);
+    var sig: Signature = undefined;
+    sig.from_bytes(&sig_bytes);
+    return .{ .pk = PublicKey.from_bytes(&pk_bytes), .sig = sig };
 }
 
-test "sphincs: ethlib sign" {
-    const gpa = testing.allocator;
-    const scratch = try gpa.create(Scratch);
-    defer gpa.destroy(scratch);
-
-    var cases: yaml.Cases = undefined;
-    try cases.open(gpa, "upstream/lean_sphincs/ethlib/sign");
-    defer cases.close();
-    var count: u32 = 0;
-    var skipped: u32 = 0;
-    while (try cases.next()) |named| : (count += 1) {
-        errdefer std.debug.print("case {s}\n", .{named.name});
-        var seed_buffer: [secret_key_bytes + 16]u8 = undefined;
-        var message_buffer: [message_bytes + 16]u8 = undefined;
-        const seed = try named.case.bytes("seed", &seed_buffer);
-        const message = try named.case.bytes("message", &message_buffer);
-        if (seed.len != secret_key_bytes or message.len != message_bytes) {
-            try testing.expect(named.case.output == .null);
-        } else if (!trees_in_tests) {
-            skipped += 1;
-        } else {
-            var signature: Signature = undefined;
-            sign(.{
-                .secret_key = seed[0..secret_key_bytes],
-                .message = message[0..message_bytes],
-            }, scratch, &signature);
-            var signature_encoded: [signature_bytes]u8 = undefined;
-            signature.to_bytes(&signature_encoded);
-            try named.case.output.expect_bytes(&signature_encoded);
-        }
-    }
-    try testing.expectEqual(ethlib_cases.sign, count);
-    if (skipped > 0) return error.SkipZigTest;
-}
-
-test "sphincs: ethlib verify" {
-    var cases: yaml.Cases = undefined;
-    try cases.open(testing.allocator, "upstream/lean_sphincs/ethlib/verify");
-    defer cases.close();
-    var count: u32 = 0;
-    var accepted: u32 = 0;
-    while (try cases.next()) |named| : (count += 1) {
-        errdefer std.debug.print("case {s}\n", .{named.name});
-        var public_key_buffer: [public_key_bytes + 16]u8 = undefined;
-        var message_buffer: [message_bytes + 16]u8 = undefined;
-        var signature_buffer: [signature_bytes + 16]u8 = undefined;
-        const public_key_encoded = try named.case.bytes("public_key", &public_key_buffer);
-        const message = try named.case.bytes("message", &message_buffer);
-        const signature_encoded = try named.case.bytes("signature", &signature_buffer);
-        if (public_key_encoded.len != public_key_bytes or message.len != message_bytes or
-            signature_encoded.len != signature_bytes)
-        {
-            try testing.expect(named.case.output == .null);
-            continue;
-        }
-        const public_key = PublicKey.from_bytes(public_key_encoded[0..public_key_bytes]);
-        var signature: Signature = undefined;
-        signature.from_bytes(signature_encoded[0..signature_bytes]);
-        const valid = verify(&public_key, message[0..message_bytes], &signature);
-        try testing.expect(named.case.output == .boolean);
-        try testing.expectEqual(named.case.output.boolean, valid);
-        accepted += @intFromBool(valid);
-
-        // Every signature and key encodes back to the bytes it came from.
-        var signature_again: [signature_bytes]u8 = undefined;
-        signature.to_bytes(&signature_again);
-        try testing.expectEqualSlices(u8, signature_encoded, &signature_again);
-        try testing.expectEqualSlices(u8, public_key_encoded, &public_key.to_bytes());
-    }
-    try testing.expectEqual(ethlib_cases.verify, count);
-    // The three cases named `valid`.
-    try testing.expectEqual(3, accepted);
-}
-
-// Upstream: `crates/lean_sphincs/tests/lean_sphincs/scheme.rs:47`, `known_answer`. The verifying
-// half needs no tree, so it runs in every build.
-test "sphincs: the known answer verifies" {
-    const gpa = testing.allocator;
-    const known = try gpa.create(KnownAnswer);
-    defer gpa.destroy(known);
-    try known.read("upstream/lean_sphincs/known_answer.hex");
-    const message = known_answer_message();
-    try testing.expect(verify(&known.public_key, &message, &known.signature));
-
-    // Upstream: `bindings/rust/tests/sphincs_known_answer.rs:77`,
-    // `rejects_a_key_with_its_halves_swapped`: `PK.root | PK.seed`, the previous order.
-    const swapped: PublicKey = .{
-        .pk_seed = known.public_key.root,
-        .root = known.public_key.pk_seed,
-    };
-    try testing.expect(!verify(&swapped, &message, &known.signature));
-}
-
-// Upstream: `crates/lean_sphincs/tests/lean_sphincs/scheme.rs:47`, `known_answer`: the key whose
-// `SK.seed` is `S[i] = 37 i + 11` and its signature of `m[i] = 7 i + 3`, byte for byte.
-test "sphincs: known answer" {
-    if (!trees_in_tests) return error.SkipZigTest;
-    const gpa = testing.allocator;
-    const known = try gpa.create(KnownAnswer);
-    defer gpa.destroy(known);
-    try known.read("upstream/lean_sphincs/known_answer.hex");
-    const scratch = try gpa.create(Scratch);
-    defer gpa.destroy(scratch);
-
-    const seed = known_answer_seed();
-    const message = known_answer_message();
-    const public_key = key_gen(&seed, scratch);
-    try testing.expectEqualSlices(u8, &known.public_key.to_bytes(), &public_key.to_bytes());
-    var signature: Signature = undefined;
-    sign(.{ .secret_key = &seed, .message = &message }, scratch, &signature);
-    try testing.expect(signature.equal(&known.signature));
-    try testing.expect(verify(&public_key, &message, &signature));
-}
-
-// Upstream: `bindings/rust/tests/sphincs_known_answer.rs:60`, `rejects_the_previous_layout`: the
-// same seed and message in the layout before FIPS 205, `root | public parameter`.
-test "sphincs: the layout before FIPS 205 is rejected" {
-    const gpa = testing.allocator;
-    const previous = try gpa.create(KnownAnswer);
-    defer gpa.destroy(previous);
-    try previous.read("upstream/lean_sphincs/lean_sphincs_pre_fips205.hex");
-    const known = try gpa.create(KnownAnswer);
-    defer gpa.destroy(known);
-    try known.read("upstream/lean_sphincs/known_answer.hex");
-
-    // Its signature no longer verifies.
-    const message = known_answer_message();
-    try testing.expect(!verify(&previous.public_key, &message, &previous.signature));
-    try testing.expect(!verify(&known.public_key, &message, &previous.signature));
-    try testing.expect(!verify(&previous.public_key, &message, &known.signature));
-
-    // The previous layout grew another public key from the same seed.
-    try testing.expect(!previous.public_key.equal(&known.public_key));
-    if (!trees_in_tests) return error.SkipZigTest;
-    const scratch = try gpa.create(Scratch);
-    defer gpa.destroy(scratch);
-    const public_key = key_gen(&known_answer_seed(), scratch);
-    try testing.expect(!public_key.equal(&previous.public_key));
-}
-
-// Upstream: `crates/lean_sphincs/tests/lean_sphincs/scheme.rs:8`,
-// `signatures_verify_and_tampered_ones_do_not`.
-test "sphincs: signatures verify and tampered ones do not" {
-    if (!trees_in_tests) return error.SkipZigTest;
-    const gpa = testing.allocator;
-    const scratch = try gpa.create(Scratch);
-    defer gpa.destroy(scratch);
-
-    // Upstream's `seed(3)`.
-    var seed: SecretKey = undefined;
-    for (&seed, 0..) |*byte, i| byte.* = @truncate(3 * 31 + i);
-    const public_key = key_gen(&seed, scratch);
-    // The seed is `SK.seed`, and `PK.seed = H("leanSPHINCS" | SK.seed | 0)` cut to `n` bytes.
-    const derive_input = "leanSPHINCS".* ++ seed ++ [1]u8{0};
-    try testing.expectEqualSlices(
-        u8,
-        keccak.keccak256(&derive_input).bytes[0..hash_bytes],
-        &public_key.pk_seed,
-    );
-    var message: Message = undefined;
-    for (&message, 0..) |*byte, i| byte.* = @intCast(3 + i);
-    var signature: Signature = undefined;
-    sign(.{ .secret_key = &seed, .message = &message }, scratch, &signature);
-    try testing.expect(verify(&public_key, &message, &signature));
-    var bytes: [signature_bytes]u8 = undefined;
-    signature.to_bytes(&bytes);
-    var decoded: Signature = undefined;
-    decoded.from_bytes(&bytes);
-    try testing.expect(decoded.equal(&signature));
-
-    var other = message;
-    other[0] ^= 1;
-    try testing.expect(!verify(&public_key, &other, &signature));
-    var key_bytes = public_key.to_bytes();
-    key_bytes[0] ^= 1;
-    try testing.expect(!verify(&PublicKey.from_bytes(&key_bytes), &message, &signature));
-
-    // Every value of the signature is bound: a flipped bit in any of them, or in a counter, is
-    // refused.
-    var values_checked: u32 = 0;
-    var at: u32 = 0;
-    while (at < hash_bytes + fors_trees * fors_opening_bytes) : (at += hash_bytes) {
-        try expect_tampered_refused(&public_key, &message, &bytes, at);
-        values_checked += 1;
-    }
-    for (layer_heights) |height| {
-        for (at..at + counter_bytes) |counter_at| {
-            try expect_tampered_refused(&public_key, &message, &bytes, @intCast(counter_at));
-        }
-        var value_at = at + counter_bytes;
-        while (value_at < at + layer_signature_bytes(height)) : (value_at += hash_bytes) {
-            try expect_tampered_refused(&public_key, &message, &bytes, value_at);
-            values_checked += 1;
-        }
-        at += layer_signature_bytes(height);
-    }
-    try testing.expectEqual(signature_bytes, at);
-    const values = 1 + fors_trees * (1 + fors_height) + layers * chains + height_total;
-    try testing.expectEqual(values, values_checked);
-}
-
-/// A signature with the low bit of byte `at` flipped does not verify.
-fn expect_tampered_refused(
-    public_key: *const PublicKey,
+fn root_of_any_sum(
+    pk: *const PublicKey,
     message: *const Message,
-    bytes: *const [signature_bytes]u8,
-    at: u32,
-) !void {
-    assert(at < signature_bytes);
-    var tampered = bytes.*;
-    tampered[at] ^= 1;
-    var signature: Signature = undefined;
-    signature.from_bytes(&tampered);
-    assert(signature.randomizer[0] == tampered[0]);
-    if (verify(public_key, message, &signature)) {
-        std.debug.print("byte {d}\n", .{at});
-        return error.TestUnexpectedResult;
-    }
-}
-
-// The children are what the aggregation's prover reads off a signature. They are checked here
-// from every leaf to the root of the known answer, which its public key pins.
-test "sphincs: a signature's paths show the children of every node" {
-    const gpa = testing.allocator;
-    const known = try gpa.create(KnownAnswer);
-    defer gpa.destroy(known);
-    try known.read("upstream/lean_sphincs/known_answer.hex");
-    const message = known_answer_message();
-    const public_key = &known.public_key;
-    const signature = &known.signature;
-    const pk_seed = &public_key.pk_seed;
-    const fields = message_digest(public_key, &signature.randomizer, &message);
-
-    // Each FORS tree: the pairs lead from the picked leaf's level to the tree's root.
-    var fors_children: [fors_trees][fors_height][2]Digest = undefined;
-    const fors_key = fors.fors_recover(
-        pk_seed,
-        fields.index,
+    signature: *const Signature,
+) struct { sums: [layers]u32, root: Digest } {
+    const fields = index_and_leaves(pk, &signature.randomizer, message);
+    var signed = fors.fors_recover(
+        &pk.pk_seed,
+        OtsKey.of_index(0, fields.index),
         &fields.leaves,
         &signature.fors,
-        &fors_children,
     );
-    const leaves = &fields.leaves;
-    const fors_key_plain = fors.fors_recover(pk_seed, fields.index, leaves, &signature.fors, null);
-    try testing.expectEqualSlices(u8, &fors_key_plain, &fors_key);
-    for (&fors_children, &signature.fors, leaves, 0..) |*pairs, *opening, picked, tree_index| {
-        const merkle = fors.fors_tree(fields.index, @intCast(tree_index));
-        try expect_children_chain(&merkle, pk_seed, picked, pairs, &opening.path);
-    }
-
-    // Each layer: the pairs lead from the one-time key to the root of its tree.
-    var signed = fors_key;
-    for (&signature.layers, 0..) |*layer_signature, layer| {
-        const key = OtsKey.of_index(@intCast(layer), fields.index);
-        var digits: [chains]u8 = undefined;
-        const leaf = wots.wots_leaf(pk_seed, key, signed, layer_signature, &digits).?;
+    var sums: [layers]u32 = undefined;
+    for (&signature.layers, &sums, 0..) |*layer_sig, *sum_out, layer_idx| {
+        const layer: u32 = @intCast(layer_idx);
+        const key = OtsKey.of_index(layer, fields.index);
+        const x = wots.digits(&wots.encoding(&pk.pk_seed, key, &signed, layer_sig.counter));
+        var ends: [chains]Digest = undefined;
+        wots.chain_ends(&pk.pk_seed, key, &x, &layer_sig.wots, &ends);
+        const leaf = wots.wots_pk(&pk.pk_seed, key, &ends);
         var sum: u32 = 0;
-        for (digits) |digit| sum += digit;
-        try testing.expectEqual(target_sum, sum);
-
-        var children_buffer: [tree_height_max][2]Digest = undefined;
-        const children = children_buffer[0..layer_heights[layer]];
-        const path = signature.path(@intCast(layer));
-        signed = tree_fold(pk_seed, key, leaf, path, children);
-        const merkle = MerkleTree.of_key(key);
-        try expect_children_chain(&merkle, pk_seed, key.leaf, children, path);
-        const last = merkle.node(
-            pk_seed,
-            .{ .height = @intCast(children.len), .index = 0 },
-            &children[children.len - 1],
-        );
-        try testing.expectEqualSlices(u8, &signed, &last);
+        for (x) |d| sum += d;
+        sum_out.* = sum;
+        signed = tree_fold(&pk.pk_seed, key, leaf, signature.path(layer));
     }
-    try testing.expectEqualSlices(u8, &public_key.root, &signed);
+    return .{ .sums = sums, .root = signed };
 }
 
-/// The pairs of a path hold its siblings, and each pair hashes to a child of the next.
-fn expect_children_chain(
-    merkle: *const MerkleTree,
-    pk_seed: *const PkSeed,
-    leaf_index: u32,
-    children: []const [2]Digest,
-    path: []const Digest,
-) !void {
-    assert(children.len == path.len);
-    assert(children.len > 0);
-    for (children, path, 0..) |*pair, *sibling, height_below| {
-        const side = (leaf_index >> @intCast(height_below)) & 1;
-        try testing.expectEqualSlices(u8, sibling, &pair[side ^ 1]);
-        if (height_below + 1 == children.len) break;
-        const parent = merkle.node(pk_seed, .{
-            .height = @intCast(height_below + 1),
-            .index = leaf_index >> @intCast(height_below + 1),
-        }, pair);
-        const side_above = (leaf_index >> @intCast(height_below + 1)) & 1;
-        try testing.expectEqualSlices(u8, &children[height_below + 1][side_above], &parent);
+// Upstream: `crates/lean_sphincs/src/scheme.rs:480`, `known_answer_rejects`.
+test "sphincs: known answer verifies and rejects every reject case" {
+    const gpa = testing.allocator;
+    const ka = try load_known_answer(gpa);
+    const message = known_answer_message();
+    try testing.expect(verify(&ka.pk, &message, &ka.sig));
+
+    const swapped: PublicKey = .{ .pk_seed = ka.pk.root, .root = ka.pk.pk_seed };
+    try testing.expect(!verify(&swapped, &message, &ka.sig));
+
+    var known: [public_key_bytes + message_bytes + signature_bytes]u8 = undefined;
+    known[0..public_key_bytes].* = ka.pk.to_bytes();
+    known[public_key_bytes..][0..message_bytes].* = message;
+    ka.sig.to_bytes(known[public_key_bytes + message_bytes ..][0..signature_bytes]);
+
+    const raw = try vectors.read(gpa, "upstream/lean_sphincs/known_answer_rejects.hex");
+    defer gpa.free(raw);
+    const hex_buf = try gpa.alloc(u8, 2 * known.len);
+    defer gpa.free(hex_buf);
+    const case_buf = try gpa.alloc(u8, known.len);
+    defer gpa.free(case_buf);
+
+    var lines = std.mem.tokenizeScalar(u8, std.mem.trimEnd(u8, raw, "\r\n"), '\n');
+    var count: u32 = 0;
+    var off_sums: [6][layers]u32 = undefined;
+    var off_count: u32 = 0;
+    while (lines.next()) |line| : (count += 1) {
+        const space = std.mem.indexOfScalar(u8, line, ' ').?;
+        const name = line[0..space];
+        var hex_len: u32 = 0;
+        for (line[space + 1 ..]) |c| {
+            if (c == ' ') continue;
+            hex_buf[hex_len] = c;
+            hex_len += 1;
+        }
+        try testing.expectEqual(2 * known.len, hex_len);
+        _ = try vectors.hex_decode(case_buf, hex_buf[0..hex_len]);
+        const case_pk = PublicKey.from_bytes(case_buf[0..public_key_bytes]);
+        const case_msg = case_buf[public_key_bytes..][0..message_bytes];
+        var case_sig: Signature = undefined;
+        case_sig.from_bytes(case_buf[public_key_bytes + message_bytes ..][0..signature_bytes]);
+        try testing.expect(!verify(&case_pk, case_msg, &case_sig));
+        if (std.mem.startsWith(u8, name, "digit_sum")) {
+            const any = root_of_any_sum(&ka.pk, &message, &case_sig);
+            try testing.expect(case_pk.equal(&ka.pk));
+            try testing.expectEqualSlices(u8, &message, case_msg);
+            try testing.expectEqualSlices(u8, &ka.pk.root, &any.root);
+            off_sums[off_count] = any.sums;
+            off_count += 1;
+        } else {
+            var diffs: u32 = 0;
+            for (known, case_buf) |a, b| {
+                if (a != b) {
+                    try testing.expectEqual(1, a ^ b);
+                    diffs += 1;
+                }
+            }
+            try testing.expectEqual(1, diffs);
+        }
     }
+    try testing.expectEqual(21, count);
+    try testing.expectEqual(6, off_count);
+    const t = target_sum;
+    const want = [6][layers]u32{
+        .{ t - 1, t, t }, .{ t + 1, t, t },
+        .{ t, t - 1, t }, .{ t, t + 1, t },
+        .{ t, t, t - 1 }, .{ t, t, t + 1 },
+    };
+    try testing.expectEqual(want, off_sums);
+}
+
+test "sphincs: known answer key_gen and sign" {
+    if (!trees_in_tests) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const ka = try load_known_answer(gpa);
+    const expanded = try gpa.create(ExpandedSecretKey);
+    defer gpa.destroy(expanded);
+    const sign_scratch = try gpa.create(SignScratch);
+    defer gpa.destroy(sign_scratch);
+    const seed = known_answer_seed();
+    const message = known_answer_message();
+    expanded.init(&seed);
+    defer expanded.wipe();
+    try testing.expectEqualSlices(u8, &ka.pk.to_bytes(), &expanded.public_key().to_bytes());
+    var sig: Signature = undefined;
+    expanded.sign(&message, sign_scratch, &sig);
+    try testing.expect(sig.equal(&ka.sig));
+}
+
+const ReferenceCase = struct {
+    name: []const u8,
+    accept: bool,
+    pk: [public_key_bytes]u8,
+    message: [message_bytes]u8,
+    signature: [signature_bytes]u8,
+};
+
+fn apply_hex_patch(target: []u8, patch: []const u8) !void {
+    assert(patch.len > 0);
+    if (std.mem.eql(u8, patch, "-")) return;
+    var runs = std.mem.splitScalar(u8, patch, ',');
+    while (runs.next()) |run| {
+        const colon = std.mem.indexOfScalar(u8, run, ':').?;
+        const offset = try std.fmt.parseInt(u32, run[0..colon], 16);
+        const hex = run[colon + 1 ..];
+        assert(hex.len % 2 == 0);
+        _ = try vectors.hex_decode(target[offset..][0 .. hex.len / 2], hex);
+    }
+}
+
+fn load_reference_cases(gpa: std.mem.Allocator, raw: []const u8) ![]ReferenceCase {
+    var list: std.ArrayList(ReferenceCase) = .empty;
+    errdefer list.deinit(gpa);
+    var lines = std.mem.tokenizeScalar(u8, raw, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var parts = std.mem.splitScalar(u8, line, ' ');
+        const name = parts.next().?;
+        const verdict = parts.next().?;
+        const field0 = parts.next().?;
+        var entry: ReferenceCase = .{
+            .name = name,
+            .accept = std.mem.eql(u8, verdict, "accept"),
+            .pk = undefined,
+            .message = undefined,
+            .signature = undefined,
+        };
+        if (field0[0] == '@') {
+            const base_name = field0[1..];
+            var found = false;
+            for (list.items) |*prev| {
+                if (std.mem.eql(u8, prev.name, base_name)) {
+                    entry.pk = prev.pk;
+                    entry.message = prev.message;
+                    entry.signature = prev.signature;
+                    found = true;
+                    break;
+                }
+            }
+            assert(found);
+            try apply_hex_patch(&entry.pk, parts.next().?);
+            try apply_hex_patch(&entry.message, parts.next().?);
+            try apply_hex_patch(&entry.signature, parts.next().?);
+        } else {
+            _ = try vectors.hex_decode(&entry.pk, field0);
+            _ = try vectors.hex_decode(&entry.message, parts.next().?);
+            _ = try vectors.hex_decode(&entry.signature, parts.next().?);
+        }
+        try list.append(gpa, entry);
+    }
+    return list.toOwnedSlice(gpa);
+}
+
+// Upstream: `crates/lean_sphincs/src/reference.rs`, `reference_verdicts` and
+// `reference_keys_and_signatures`.
+test "sphincs: reference verdicts and keys match upstream" {
+    const gpa = testing.allocator;
+    const raw = try vectors.read(gpa, "upstream/lean_sphincs/reference.hex");
+    defer gpa.free(raw);
+    const cases = try load_reference_cases(gpa, raw);
+    defer gpa.free(cases);
+
+    var accepted: u32 = 0;
+    for (cases) |*c| {
+        const pk = PublicKey.from_bytes(&c.pk);
+        var sig: Signature = undefined;
+        sig.from_bytes(&c.signature);
+        try testing.expectEqual(c.accept, verify(&pk, &c.message, &sig));
+        try testing.expectEqualSlices(u8, &c.pk, &pk.to_bytes());
+        var round_trip: [signature_bytes]u8 = undefined;
+        sig.to_bytes(&round_trip);
+        try testing.expectEqualSlices(u8, &c.signature, &round_trip);
+        accepted += @intFromBool(c.accept);
+    }
+    try testing.expectEqual(37, cases.len);
+    try testing.expectEqual(10, accepted);
+
+    if (!trees_in_tests) return;
+    const expanded = try gpa.create(ExpandedSecretKey);
+    defer gpa.destroy(expanded);
+    const sign_scratch = try gpa.create(SignScratch);
+    defer gpa.destroy(sign_scratch);
+    const specs = [_]struct { byte: u8, names: [2][]const u8 }{
+        .{ .byte = 9, .names = .{ "python_key0_0", "python_key0_1" } },
+        .{ .byte = 7, .names = .{ "python_key1_2", "python_key1_3" } },
+    };
+    for (specs) |spec| {
+        const seed: SecretKey = @splat(spec.byte);
+        expanded.init(&seed);
+        defer expanded.wipe();
+        for (spec.names) |name| {
+            const ref = for (cases) |*c| {
+                if (std.mem.eql(u8, c.name, name)) break c;
+            } else unreachable;
+            try testing.expectEqualSlices(u8, &ref.pk, &expanded.public_key().to_bytes());
+            var got_sig: Signature = undefined;
+            expanded.sign(&ref.message, sign_scratch, &got_sig);
+            var got_bytes: [signature_bytes]u8 = undefined;
+            got_sig.to_bytes(&got_bytes);
+            try testing.expectEqualSlices(u8, &ref.signature, &got_bytes);
+        }
+    }
+}
+
+// Upstream: `crates/lean_sphincs/src/scheme.rs:519`, `next_randomizer_carries`.
+test "sphincs: next_randomizer carries across bytes and wraps at 2^160" {
+    var a: Digest = @splat(0xff);
+    a[0..3].* = .{ 1, 2, 3 };
+    var want_a: Digest = @splat(0);
+    want_a[0..3].* = .{ 1, 2, 4 };
+    try testing.expectEqualSlices(u8, &want_a, &next_randomizer(a));
+
+    a[0..3].* = .{ 1, 2, 0xff };
+    want_a[0..3].* = .{ 1, 3, 0 };
+    try testing.expectEqualSlices(u8, &want_a, &next_randomizer(a));
+
+    const all_ff: Digest = @splat(0xff);
+    const zero: Digest = @splat(0);
+    try testing.expectEqualSlices(u8, &zero, &next_randomizer(all_ff));
+    var one: Digest = @splat(0);
+    one[hash_bytes - 1] = 1;
+    try testing.expectEqualSlices(u8, &one, &next_randomizer(zero));
 }
