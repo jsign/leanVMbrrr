@@ -1,5 +1,5 @@
 {
-  "commit": "a893f815b377a6fa39b4376eb35e4b59195617e1",
+  "commit": "4653608c1e1a21048c243c41b5843bd653ef4cf9",
   "dirty": false,
   "upstream_commit": "9e2be15fa108cebd2b374f20e7e5955af6cacdbf",
   "date": "2026-12-19",
@@ -20,76 +20,76 @@
     "aggregation": {
       "4": {
         "upstream": {
-          "time": 5.032,
-          "interval_percent": 2.8,
-          "ram": 4.515
+          "time": 5.014,
+          "interval_percent": 1.4,
+          "ram": 4.579
         },
         "ours": {
-          "time": 5.091,
-          "interval_percent": 0.6,
-          "ram": 5.434
+          "time": 4.655,
+          "interval_percent": 0.3,
+          "ram": 4.53
         }
       },
       "8": {
         "upstream": {
-          "time": 3.198,
-          "interval_percent": 5.2,
-          "ram": 4.607
+          "time": 3.042,
+          "interval_percent": 1.6,
+          "ram": 4.686
         },
         "ours": {
-          "time": 3.14,
-          "interval_percent": 2.5,
-          "ram": 5.439
+          "time": 2.767,
+          "interval_percent": 0.4,
+          "ram": 4.531
         }
       },
       "full": {
         "upstream": {
-          "time": 3.619,
-          "interval_percent": 2.8,
-          "ram": 4.615
+          "time": 3.098,
+          "interval_percent": 4.2,
+          "ram": 4.682
         },
         "ours": {
-          "time": 3.21,
-          "interval_percent": 9.5,
-          "ram": 5.439
+          "time": 2.768,
+          "interval_percent": 2.4,
+          "ram": 4.531
         }
       }
     },
     "recursion": {
       "4": {
         "upstream": {
-          "time": 5.845,
-          "interval_percent": 2.3,
-          "ram": 6.58
+          "time": 5.85,
+          "interval_percent": 2.8,
+          "ram": 6.552
         },
         "ours": {
-          "time": 5.68,
-          "interval_percent": 0.1,
-          "ram": 7.336
+          "time": 5.406,
+          "interval_percent": 0.7,
+          "ram": 6.151
         }
       },
       "8": {
         "upstream": {
-          "time": 4.136,
-          "interval_percent": 6.4,
-          "ram": 6.568
+          "time": 4.109,
+          "interval_percent": 9.9,
+          "ram": 6.573
         },
         "ours": {
-          "time": 3.763,
-          "interval_percent": 0.4,
-          "ram": 7.341
+          "time": 3.555,
+          "interval_percent": 6.5,
+          "ram": 6.152
         }
       },
       "full": {
         "upstream": {
-          "time": 4.008,
-          "interval_percent": 3,
-          "ram": 6.572
+          "time": 3.881,
+          "interval_percent": 3.7,
+          "ram": 6.568
         },
         "ours": {
-          "time": 3.783,
-          "interval_percent": 1.3,
-          "ram": 7.341
+          "time": 3.489,
+          "interval_percent": 0.6,
+          "ram": 6.152
         }
       }
     }
