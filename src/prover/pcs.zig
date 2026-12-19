@@ -40,6 +40,8 @@ pub const OpenShape = struct {
     lanes_count: u32,
     /// The point claims, the OOD sample's not counted, and the ring-switched ones.
     claims_count: u32,
+    /// Upper bound on distinct low-point patterns among the point claims (OOD included), if known.
+    patterns_count_max: ?u32 = null,
     rings_count: u32,
     low_memory: bool = false,
 };
@@ -77,12 +79,13 @@ pub fn open_arena_bytes(shape: OpenShape, worker_count: u32) u64 {
     }) catch unreachable;
     const lane_vars = shape.log_n - log_batch;
     const claims = shape.claims_count + 1;
-    // Every claim its own pattern, at most.
+    const patterns = shape.patterns_count_max orelse claims;
+    assert(patterns >= 1 and patterns <= claims);
     const basis_shape: pcs.basis.Shape = .{
         .log_n = shape.log_n,
         .lane_vars = lane_vars,
         .claims_count = claims,
-        .patterns_count = claims,
+        .patterns_count = patterns,
         .rings_count = shape.rings_count,
         .stack_lanes = shape.lanes_count,
     };

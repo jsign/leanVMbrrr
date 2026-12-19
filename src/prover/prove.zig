@@ -813,11 +813,15 @@ pub fn arena_bytes(layout: *const Layout, sizes: Sizes) u64 {
     const keccak_claim = eq.bytes_of([verifier_keccak.bits]E, 1) +
         eq.bytes_of([64 * qkeccak_slots_total]E, 1);
     stages = @max(stages, keccak_claim + prover_keccak.arena_bytes(reduction, workers));
+    // Distinct point-claim patterns: OOD (1), bus boundary claims (at most `leaf.claims_max`),
+    // one shared point per table (`tables_count`), and the public-input point (1).
+    const stack_patterns_max = 1 + leaf.claims_max + tables_count + 1;
     stages = @max(stages, prover_pcs.open_arena_bytes(.{
         .log_n = layout.shape.mu,
         .log_inv_rate = sizes.log_inv_rate,
         .lanes_count = layout.shape.n_lanes,
         .claims_count = stack_claims_max,
+        .patterns_count_max = stack_patterns_max,
         .rings_count = 1,
         .low_memory = sizes.low_memory,
     }, workers));

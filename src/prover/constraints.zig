@@ -292,6 +292,75 @@ const Summand = struct {
         assert(target.groups_count <= groups_max);
     }
 
+    /// If greedy cover exceeded a table's static vertex-cover bound (possible in theory if zeroed
+    /// edges alter tie-breaking), rebuild the groups using the static monomial cover first so the
+    /// arena bound always holds.
+    fn clamp_to_cover(
+        target: *Summand,
+        form: *const Form,
+        cover: []const u32,
+        bound: u32,
+    ) void {
+        assert(bound <= groups_max);
+        if (target.groups_count <= bound) return;
+        var edges: [products_max]Form.Product = undefined;
+        var edges_count: u32 = 0;
+        for (form.products[0..form.products_count]) |product| {
+            if (product.weight.equal(E.zero)) continue;
+            edges[edges_count] = product;
+            edges_count += 1;
+        }
+        target.groups_count = 0;
+        var rights_count: u32 = 0;
+        for (cover) |left| {
+            if (edges_count == 0) break;
+            var matched: u32 = 0;
+            var kept: u32 = 0;
+            for (edges[0..edges_count]) |edge| {
+                if (edge.left != left and edge.right != left) {
+                    edges[kept] = edge;
+                    kept += 1;
+                    continue;
+                }
+                const partner = if (edge.left == left) edge.right else edge.left;
+                target.rights[rights_count + matched] = .{
+                    .column = partner,
+                    .weight = edge.weight,
+                };
+                matched += 1;
+            }
+            if (matched == 0) continue;
+            target.lefts[target.groups_count] = left;
+            target.group_starts[target.groups_count] = rights_count;
+            target.groups_count += 1;
+            rights_count += matched;
+            edges_count = kept;
+        }
+        for (0..products_max + 1) |_| {
+            if (edges_count == 0) break;
+            const left = most_products(edges[0..edges_count], form.width);
+            target.lefts[target.groups_count] = left;
+            target.group_starts[target.groups_count] = rights_count;
+            target.groups_count += 1;
+            var kept: u32 = 0;
+            for (edges[0..edges_count]) |edge| {
+                if (edge.left != left and edge.right != left) {
+                    edges[kept] = edge;
+                    kept += 1;
+                    continue;
+                }
+                const partner = if (edge.left == left) edge.right else edge.left;
+                target.rights[rights_count] = .{ .column = partner, .weight = edge.weight };
+                rights_count += 1;
+            }
+            edges_count = kept;
+        }
+        assert(edges_count == 0);
+        assert(target.groups_count <= bound);
+        target.group_starts[target.groups_count] = rights_count;
+        target.init_used();
+    }
+
     fn group_rights(summand: *const Summand, group: u32) []const Linear {
         assert(group < summand.groups_count);
         const start = summand.group_starts[group];
@@ -384,9 +453,15 @@ pub fn prove(
     const mark = arena.mark();
     defer arena.release(mark);
     const tables = arena.push(Table, tables_count);
-    for (tables, airs, 0..) |*table, *air, index| {
-        assert(air.columns.len == verifier_layout.table_widths[index]);
-        table.init(air);
+    inline for (0..tables_count) |index| {
+        assert(airs[index].columns.len == verifier_layout.table_widths[index]);
+        tables[index].init(&airs[index]);
+        const cover = comptime table_monomial_cover(index);
+        tables[index].summand.clamp_to_cover(
+            airs[index].form,
+            cover.vertices[0..cover.count],
+            comptime table_groups_bound(index),
+        );
     }
     var eqr: []E = arena.push(E, @as(u64, 1) << @intCast(n - 1));
     multilinear.eq_table(context.pool, arena, zeta[0 .. n - 1], eqr);
@@ -919,6 +994,56 @@ fn evaluations(
     assert(target.chi_count >= target.taus[0]);
 }
 
+/// Greedy vertex cover of a table's comptime degree-two flush monomials.
+fn table_monomial_cover(comptime table: u32) struct { vertices: [width_max]u32, count: u32 } {
+    @setEvalBranchQuota(100_000);
+    const meta = verifier_layout.tables[table];
+    const width = meta.width();
+    var edges: [verifier_layout.monomials_max][2]u32 = undefined;
+    var edges_count: u32 = 0;
+    for (meta.monomials) |monomial| {
+        if (monomial.a == verifier_layout.Monomial.none or
+            monomial.b == verifier_layout.Monomial.none) continue;
+        edges[edges_count] = .{ monomial.a, monomial.b };
+        edges_count += 1;
+    }
+    var vertices: [width_max]u32 = @splat(0);
+    var count: u32 = 0;
+    while (edges_count > 0) {
+        var degrees: [width_max]u32 = @splat(0);
+        for (edges[0..edges_count]) |edge| {
+            degrees[edge[0]] += 1;
+            if (edge[1] != edge[0]) degrees[edge[1]] += 1;
+        }
+        var best: u32 = 0;
+        for (1..width) |c| {
+            if (degrees[c] > degrees[best]) best = @intCast(c);
+        }
+        vertices[count] = best;
+        count += 1;
+        var kept: u32 = 0;
+        for (edges[0..edges_count]) |edge| {
+            if (edge[0] != best and edge[1] != best) {
+                edges[kept] = edge;
+                kept += 1;
+            }
+        }
+        edges_count = kept;
+    }
+    return .{ .vertices = vertices, .count = count };
+}
+
+/// Upper bound on the number of product groups a table's summand can have: a vertex cover of its
+/// degree-two flush monomials plus one group per AIR identity.
+fn table_groups_bound(comptime table: u32) u32 {
+    const meta = verifier_layout.tables[table];
+    const cover = table_monomial_cover(table);
+    const bound = @min(meta.width(), cover.count + meta.constraints_count);
+    assert(bound <= width_max);
+    assert(bound >= cover.count);
+    return bound;
+}
+
 /// The bytes `prove` pushes on the arena for tables of log heights `taus` on `worker_count`
 /// workers: the tables and the eq table, then the larger of every state with the first round's
 /// scratch, and the evaluations' scratch.
@@ -929,16 +1054,18 @@ pub fn arena_bytes(taus: [tables_count]u32, worker_count: u32) u64 {
     assert(worker_count >= 1);
     var states: u64 = 0;
     var scratch: u64 = 0;
-    for (taus, 0..) |tau, table| {
+    inline for (0..tables_count) |table| {
+        const tau = taus[table];
         // A table of one row never joins: no round binds a variable of it.
-        if (tau == 0) continue;
-        const width = verifier_layout.table_widths[table];
-        // A state column for the linear part, and two per group, each group a distinct column.
-        const state_width: u32 = @intCast(@min(state_width_max, 1 + 2 * @as(u64, width)));
-        states += eq.bytes_of(E8, state_vectors(tau, state_width));
-        const values = eq.bytes_of(K8, @as(u64, worker_count) * 2 * width * expand_task_blocks);
-        const sums = eq.bytes_of([3]Acc8, worker_count);
-        scratch = @max(scratch, values + sums);
+        if (tau != 0) {
+            const width = verifier_layout.table_widths[table];
+            const groups = comptime table_groups_bound(table);
+            const state_width: u32 = 1 + 2 * groups;
+            states += eq.bytes_of(E8, state_vectors(tau, state_width));
+            const values = eq.bytes_of(K8, @as(u64, worker_count) * 2 * width * expand_task_blocks);
+            const sums = eq.bytes_of([3]Acc8, worker_count);
+            scratch = @max(scratch, values + sums);
+        }
     }
     const eq_table = eq.eq_table_bytes(n - 1);
     const evaluations_bytes = eq.eq_sums_arena_bytes(n, width_max, worker_count);

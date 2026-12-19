@@ -173,6 +173,13 @@ const Level = struct {
     }
 };
 
+/// Arena marks captured just before pushing `fours` and `sixteens`, so `prove_products` can
+/// release each prebuilt level once the layer above it finishes.
+pub const LevelMarks = struct {
+    fours: Arena.Mark,
+    sixteens: Arena.Mark,
+};
+
 /// Prove the bus's grand products as one batched radix-four GKR: push, pull, then count. Push
 /// and pull have one product by construction, so one root is sent for both, then the count's.
 /// `leaves[t]` is tree `t`'s leaves, at most `2^mu`, the identity past them; the folds overwrite
@@ -181,6 +188,7 @@ const Level = struct {
 pub fn prove_products(
     context: *const pcs.Context,
     leaves: *const [trees_count]Leaves,
+    prebuilt: LevelMarks,
     point: []E,
 ) [trees_count]E {
     const mu: u32 = @intCast(point.len);
@@ -190,16 +198,19 @@ pub fn prove_products(
         assert(tree.count <= @as(u64, 1) << @intCast(mu));
     }
     const arena = context.arena;
-    const mark = arena.mark();
-    defer arena.release(mark);
+    assert(prebuilt.fours.used <= prebuilt.sixteens.used);
+    assert(prebuilt.sixteens.used <= arena.used);
+    defer arena.release(prebuilt.fours);
     // Levels `0, 2, 4, ...` of each tree, as nodes, up to the top, which has one node, or two
     // when `mu` is odd.
     var levels: [levels_max][trees_count]Level = undefined;
     var marks: [levels_max]Arena.Mark = undefined;
+    marks[1] = prebuilt.fours;
+    marks[2] = prebuilt.sixteens;
     const top = mu / 2;
     for (&levels[0], leaves) |*level, *tree| level.* = .of(tree.values, tree.count);
     for (1..top + 1) |index| {
-        marks[index] = arena.mark();
+        if (index > 2) marks[index] = arena.mark();
         for (&levels[index], levels[index - 1], leaves) |*level, below, *tree| {
             const count = stdx.div_ceil(below.count, 4);
             if (index <= 2) {
@@ -224,8 +235,9 @@ pub fn prove_products(
     var index = top;
     while (index > 0) {
         index -= 1;
-        // The levels above the one this layer reads are done with.
-        if (index + 1 > 2) arena.release(marks[index + 1]);
+        // Release the level above (including prebuilt `sixteens` and `fours`) before this layer
+        // pushes its spare buffer.
+        arena.release(marks[index + 1]);
         layer(context, .{
             .levels = &levels[index],
             .leaves = leaves,
@@ -362,6 +374,26 @@ const LayerInput = struct {
     point_count: u32,
 };
 
+/// Elements needed to hold `ceil(rows / 2)` folded rows of four children.
+fn half_elements(rows: u64) u64 {
+    assert(rows >= 1);
+    const result = stdx.div_ceil(rows, 2) * 4;
+    assert(result % 4 == 0);
+    return result;
+}
+
+/// Tree indices sorted by descending row count so each tree's freed buffer can hold the next
+/// tree's folded rows.
+fn descending_rows(trees: *const [trees_count]LayerTree) [trees_count]u32 {
+    var order: [trees_count]u32 = .{ 0, 1, 2 };
+    if (trees[order[0]].rows < trees[order[1]].rows) std.mem.swap(u32, &order[0], &order[1]);
+    if (trees[order[1]].rows < trees[order[2]].rows) std.mem.swap(u32, &order[1], &order[2]);
+    if (trees[order[0]].rows < trees[order[1]].rows) std.mem.swap(u32, &order[0], &order[1]);
+    assert(trees[order[0]].rows >= trees[order[1]].rows);
+    assert(trees[order[1]].rows >= trees[order[2]].rows);
+    return order;
+}
+
 /// One layer: the trees' claims `values` at the point become their children's at the next one,
 /// `(u_0, u_1)` then the sumcheck's `chi`. Per layer: a grind and the combiner `lambda`, the
 /// sumcheck rounds, the trees' children, then a grind and `(u_0, u_1)`.
@@ -380,9 +412,18 @@ fn layer(context: *const pcs.Context, input: LayerInput, values: *[trees_count]E
             .values = level.values,
             .rows = padded / 4,
             .ones = leaves.ones.coarsen(input.shift),
-            .spare = arena.push(E, stdx.div_ceil(padded / 4, 2) * 4),
+            .spare = &.{},
         };
         assert(tree.rows <= @as(u64, 1) << @intCast(rounds));
+    }
+    const order = descending_rows(&trees);
+    // When at least two trees have 2+ rows, push only one spare of the largest tree's folded size
+    // and recycle the dead halves of the original buffers after folding round 0 one tree at a time.
+    var shared_spare: ?[]E = null;
+    if (rounds > 0 and trees[order[1]].rows >= 2) {
+        shared_spare = arena.push(E, half_elements(trees[order[0]].rows));
+    } else {
+        for (&trees) |*tree| tree.spare = arena.push(E, half_elements(tree.rows));
     }
     const lambda = state.sample();
     var chi: [depth_max]E = undefined;
@@ -390,6 +431,8 @@ fn layer(context: *const pcs.Context, input: LayerInput, values: *[trees_count]E
         .point = input.point[0..rounds],
         .lambda = lambda,
         .chi = chi[0..rounds],
+        .shared_spare = shared_spare,
+        .order = order,
     });
     var children: [trees_count][4]E = undefined;
     for (&children, &trees) |*four, *tree| {
@@ -414,11 +457,67 @@ const SumcheckInput = struct {
     point: []const E,
     lambda: E,
     chi: []E,
+    /// When set, round 0 folds one tree at a time into `shared_spare` and dead value buffers, then
+    /// partitions the remaining free halves as disjoint spares for all later rounds.
+    shared_spare: ?[]E,
+    order: [trees_count]u32,
 };
 
 /// A round's message of one tree: `[q(0) + q(1), c2, c3, c4]`, `q` its round polynomial without
 /// the eq line of the round's own coordinate, which the verifier multiplies in.
 const Message = [4]E;
+
+/// Fold round 0 one tree at a time in descending size order so one spare of `max_t(half_t)`
+/// suffices, then give every tree a non-overlapping spare inside the freed halves for round 1+.
+fn fold_round_zero_shared(
+    pool: *Pool,
+    trees: *[trees_count]LayerTree,
+    options: struct {
+        shared_spare: []E,
+        order: [trees_count]u32,
+        weights: ?*const SplitEq,
+        r: E,
+    },
+) [trees_count]Message {
+    const a, const b, const c = options.order;
+    const orig_a = trees[a].values;
+    const orig_b = trees[b].values;
+    const orig_c = trees[c].values;
+    const half_a = half_elements(trees[a].rows);
+    const half_b = half_elements(trees[b].rows);
+    const half_c = half_elements(trees[c].rows);
+    assert(options.shared_spare.len >= half_a);
+    assert(orig_a.len >= half_b and orig_b.len >= half_c);
+
+    var messages: [trees_count]Message = @splat(@splat(E.zero));
+    trees[a].spare = options.shared_spare[0..@intCast(half_a)];
+    messages[a] = pass(pool, trees, .{
+        .weights = options.weights,
+        .fold = options.r,
+        .only_tree = a,
+    })[a];
+    trees[b].spare = orig_a[0..@intCast(half_b)];
+    messages[b] = pass(pool, trees, .{
+        .weights = options.weights,
+        .fold = options.r,
+        .only_tree = b,
+    })[b];
+    trees[c].spare = orig_b[0..@intCast(half_c)];
+    messages[c] = pass(pool, trees, .{
+        .weights = options.weights,
+        .fold = options.r,
+        .only_tree = c,
+    })[c];
+
+    // Partition the dead memory into three pairwise-disjoint spares for rounds 1..rounds-1.
+    trees[a].spare = orig_a[@intCast(half_b)..];
+    trees[b].spare = orig_b[@intCast(half_c)..];
+    trees[c].spare = orig_c;
+    assert(trees[a].spare.len >= half_elements(trees[a].rows));
+    assert(trees[b].spare.len >= half_elements(trees[b].rows));
+    assert(trees[c].spare.len >= half_elements(trees[c].rows));
+    return messages;
+}
 
 /// The sumcheck rounds of the claim, the trees batched by `lambda`: their challenges `chi`, each
 /// tree's rows folded to one. Round `j` weights each pair of rows by `eq(point[j + 1..], .)`,
@@ -444,11 +543,20 @@ fn sumcheck(
         input.chi[round] = r;
         const mark = arena.mark();
         defer arena.release(mark);
-        if (round + 1 < rounds) {
-            const weights = SplitEq.push(arena, input.point[round + 2 ..]);
-            messages = pass(context.pool, trees, .{ .weights = &weights, .fold = r });
+        const weights_value = if (round + 1 < rounds)
+            SplitEq.push(arena, input.point[round + 2 ..])
+        else
+            null;
+        const weights_ptr: ?*const SplitEq = if (weights_value) |*w| w else null;
+        if (round == 0 and input.shared_spare != null) {
+            messages = fold_round_zero_shared(context.pool, trees, .{
+                .shared_spare = input.shared_spare.?,
+                .order = input.order,
+                .weights = weights_ptr,
+                .r = r,
+            });
         } else {
-            _ = pass(context.pool, trees, .{ .weights = null, .fold = r });
+            messages = pass(context.pool, trees, .{ .weights = weights_ptr, .fold = r });
         }
     }
 }
@@ -586,25 +694,29 @@ const PassOptions = struct {
     weights: ?*const SplitEq,
     /// With a challenge, the rows are folded by it first, pair `(2i, 2i + 1)` to row `i`.
     fold: ?E,
+    /// When set, run the pass on this tree alone (used on round 0 to fold into recycled buffers).
+    only_tree: ?u32 = null,
 };
 
-/// One pass over every tree's rows, in one dispatch: the fold if any, then the message of what
-/// it leaves. A fold leaves each tree's rows in its spare buffer and swaps the two.
+/// One pass over every active tree's rows, in one dispatch: the fold if any, then the message of
+/// what it leaves. A fold leaves each active tree's rows in its spare buffer and swaps the two.
 fn pass(pool: *Pool, trees: *[trees_count]LayerTree, options: PassOptions) [trees_count]Message {
     var job: PassJob = .{
         .trees = trees,
         .weights = options.weights,
         .r = if (options.fold) |r| kernel.from(r) else E.zero,
         .fold = options.fold != null,
+        .only_tree = options.only_tree,
         .task_pairs = if (options.fold != null) fold_task_pairs else message_task_pairs,
-        .tasks_first = undefined,
-        .identity = undefined,
-        .identity_pairs = undefined,
+        .tasks_first = @splat(0),
+        .identity = @splat(.none),
+        .identity_pairs = @splat(.none),
         .partials = undefined,
     };
     var tasks: u64 = 0;
     var rows_total: u64 = 0;
     for (trees, 0..) |*tree, t| {
+        if (options.only_tree) |only| if (t != only) continue;
         job.tasks_first[t] = tasks;
         tasks += stdx.div_ceil(job.pairs_of(tree), job.task_pairs);
         rows_total += tree.rows;
@@ -613,7 +725,7 @@ fn pass(pool: *Pool, trees: *[trees_count]LayerTree, options: PassOptions) [tree
         job.identity_pairs[t] = if (job.fold) job.identity[t].coarsen(1) else job.identity[t];
     }
     for (job.partials[0..pool.worker_count]) |*partial| partial.messages = @splat(@splat(E.zero));
-    assert(tasks >= trees_count);
+    assert(tasks >= 1);
     assert(pool.worker_count <= Pool.workers_max);
     if (rows_total < serial_rows_below) {
         if (tasks > 0) job.run(0, .{ .start = 0, .end = tasks });
@@ -627,7 +739,8 @@ fn pass(pool: *Pool, trees: *[trees_count]LayerTree, options: PassOptions) [tree
         }
     }
     if (job.fold) {
-        for (trees) |*tree| {
+        for (trees, 0..) |*tree, t| {
+            if (options.only_tree) |only| if (t != only) continue;
             const rows = stdx.div_ceil(tree.rows, 2);
             const values = tree.values;
             tree.values = tree.spare;
@@ -644,6 +757,7 @@ const PassJob = struct {
     weights: ?*const SplitEq,
     r: Element,
     fold: bool,
+    only_tree: ?u32,
     task_pairs: u64,
     /// Each tree's first task: tasks run through the trees in order.
     tasks_first: [trees_count]u64,
@@ -666,8 +780,11 @@ const PassJob = struct {
         assert(worker < Pool.workers_max);
         var messages = job.partials[worker].messages;
         for (range.start..range.end) |task| {
-            var t: u32 = trees_count - 1;
-            while (job.tasks_first[t] > task) t -= 1;
+            const t: u32 = job.only_tree orelse blk: {
+                var idx: u32 = trees_count - 1;
+                while (job.tasks_first[idx] > task) idx -= 1;
+                break :blk idx;
+            };
             const tree = &job.trees[t];
             const first = (task - job.tasks_first[t]) * job.task_pairs;
             const end = @min(first + job.task_pairs, job.pairs_of(tree));
@@ -766,49 +883,82 @@ fn fold_rows(values: []const E, rows: u64, range: Range, r: Element, target: []E
     }
 }
 
-/// The bytes `prove_products` pushes on the arena, past the leaves and the two levels above them
-/// that the caller pushed, for trees of `leaves[t]` leaves at depth `mu`: every level above those,
-/// then the largest layer's spare rows and eq tables.
+/// The total arena bytes live during `prove_products` (including the caller-pushed `values`,
+/// `fours` and `sixteens`), accounting for releasing `sixteens` after layer 2, `fours` after
+/// layer 1, and sharing one spare buffer on tall layers.
 pub fn arena_bytes(leaves: [trees_count]u64, mu: u32) u64 {
     assert(mu <= depth_max);
-    var levels: u64 = 0;
-    var spares: u64 = 0;
-    for (leaves) |count| {
+    const top = mu / 2;
+    var level_counts: [levels_max][trees_count]u64 = undefined;
+    var level_bytes: [levels_max]u64 = @splat(0);
+    for (leaves, 0..) |count, t| {
         assert(count >= 1);
         var nodes = count;
-        spares += eq.bytes_of(E, stdx.div_ceil(Leaves.capacity(count) / 4, 2) * 4);
-        for (0..mu / 2) |index| {
+        for (0..@max(top + 1, 3)) |index| {
+            level_counts[index][t] = nodes;
+            level_bytes[index] += eq.bytes_of(E, Leaves.capacity(nodes));
             nodes = stdx.div_ceil(nodes, 4);
-            if (index + 1 > 2) levels += eq.bytes_of(E, Leaves.capacity(nodes));
         }
     }
-    const rounds = mu -| 2;
-    const weights = SplitEq.arena_bytes(rounds);
-    const result = levels + spares + weights;
-    assert(result >= spares);
-    return result;
+    // Upward pass: `values`, `fours`, `sixteens`, and every level pushed above them.
+    var peak: u64 = level_bytes[0] + level_bytes[1] + level_bytes[2];
+    for (3..top + 1) |index| peak += level_bytes[index];
+    // Downward layers: levels above `index` have been released.
+    var live: u64 = 0;
+    for (0..top) |index| {
+        live += level_bytes[index];
+        var rows: [trees_count]u64 = undefined;
+        for (&rows, level_counts[index]) |*r, count| r.* = Leaves.capacity(count) / 4;
+        if (rows[0] < rows[1]) std.mem.swap(u64, &rows[0], &rows[1]);
+        if (rows[1] < rows[2]) std.mem.swap(u64, &rows[1], &rows[2]);
+        if (rows[0] < rows[1]) std.mem.swap(u64, &rows[0], &rows[1]);
+        const rounds: u32 = mu - 2 * @as(u32, @intCast(index)) - 2;
+        const spare = if (rounds > 0 and rows[1] >= 2)
+            eq.bytes_of(E, half_elements(rows[0]))
+        else
+            eq.bytes_of(E, half_elements(rows[0])) + eq.bytes_of(E, half_elements(rows[1])) +
+                eq.bytes_of(E, half_elements(rows[2]));
+        const weights = if (rounds > 0) SplitEq.arena_bytes(rounds - 1) else 0;
+        peak = @max(peak, live + spare + weights);
+    }
+    assert(peak >= level_bytes[0] + level_bytes[1] + level_bytes[2]);
+    return peak;
 }
 
-/// The leaves of a dense tree with no identity runs, and the two levels above them, on the
-/// arena: what a test hands `prove_products`.
-fn test_leaves(arena: *Arena, values: []const E) Leaves {
-    assert(values.len >= 1);
-    const count: u64 = values.len;
-    const leaves = arena.push(E, Leaves.capacity(count));
-    @memcpy(leaves[0..values.len], values);
-    const fours_count = stdx.div_ceil(count, 4);
-    const fours = arena.push(E, Leaves.capacity(fours_count));
-    const sixteens = arena.push(E, Leaves.capacity(stdx.div_ceil(fours_count, 4)));
-    test_products(leaves, count, fours);
-    test_products(fours, fours_count, sixteens);
-    assert(fours.len >= fours_count);
-    return .{
-        .values = leaves,
-        .count = count,
-        .fours = fours,
-        .sixteens = sixteens,
-        .ones = .none,
-    };
+/// All three trees' leaves, fours, and sixteens pushed in level order on the arena, with marks
+/// matching `leaf.leaves_and_products`.
+fn test_all_leaves(
+    arena: *Arena,
+    trees: [trees_count][]const E,
+    out: *[trees_count]Leaves,
+) LevelMarks {
+    for (out, trees) |*tree, values| {
+        assert(values.len >= 1);
+        const count: u64 = values.len;
+        const buf = arena.push(E, Leaves.capacity(count));
+        @memcpy(buf[0..values.len], values);
+        tree.* = .{
+            .values = buf,
+            .count = count,
+            .fours = &.{},
+            .sixteens = &.{},
+            .ones = .none,
+        };
+    }
+    const fours_mark = arena.mark();
+    for (out) |*tree| {
+        const fours_count = stdx.div_ceil(tree.count, 4);
+        tree.fours = arena.push(E, Leaves.capacity(fours_count));
+        test_products(tree.values, tree.count, tree.fours);
+    }
+    const sixteens_mark = arena.mark();
+    for (out) |*tree| {
+        const fours_count = stdx.div_ceil(tree.count, 4);
+        tree.sixteens = arena.push(E, Leaves.capacity(stdx.div_ceil(fours_count, 4)));
+        test_products(tree.fours, fours_count, tree.sixteens);
+    }
+    assert(sixteens_mark.used > fours_mark.used);
+    return .{ .fours = fours_mark, .sixteens = sixteens_mark };
 }
 
 fn test_products(values: []const E, count: u64, target: []E) void {
@@ -884,11 +1034,11 @@ fn test_depth(pool: *Pool, arena: *Arena, mu: u32, streams: [2][]u8) !void {
         const context: pcs.Context = .{ .state = &state, .pool = pool, .arena = arena };
         point.* = arena.push(E, mu);
         var leaves: [trees_count]Leaves = undefined;
-        for (&leaves, trees, runs) |*tree, values, tree_runs| {
-            tree.* = test_leaves(arena, values);
-            if (trees[0].ptr == sparse[0].ptr) tree.ones = tree_runs;
+        const marks = test_all_leaves(arena, trees, &leaves);
+        if (trees[0].ptr == sparse[0].ptr) {
+            for (&leaves, runs) |*tree, tree_runs| tree.ones = tree_runs;
         }
-        const values = prove_products(&context, &leaves, point.*);
+        const values = prove_products(&context, &leaves, marks, point.*);
         for (dense, values) |tree, value| {
             const want = test_mle(arena, tree, point.*);
             try std.testing.expect(want.equal(value));

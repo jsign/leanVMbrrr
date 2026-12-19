@@ -215,15 +215,20 @@ fn leaves_and_products(
         tree_leaves.count = tree.leaves;
         tree_leaves.ones = .none;
     }
+    const fours_mark = arena.mark();
     for (&leaves) |*tree_leaves| {
         tree_leaves.fours = arena.push(E, Leaves.capacity(stdx.div_ceil(tree_leaves.count, 4)));
     }
+    const sixteens_mark = arena.mark();
     for (&leaves) |*tree_leaves| {
         const count = stdx.div_ceil(tree_leaves.count, 16);
         tree_leaves.sixteens = arena.push(E, Leaves.capacity(count));
     }
     build_leaves(context, input, trees, &leaves);
-    _ = gkr.prove_products(context, &leaves, point);
+    _ = gkr.prove_products(context, &leaves, .{
+        .fours = fours_mark,
+        .sixteens = sixteens_mark,
+    }, point);
     assert(point.len == trees[0].depth);
 }
 
@@ -972,16 +977,22 @@ pub fn arena_bytes(layout: *const Layout, worker_count: u32) u64 {
         leaves_bytes += eq.bytes_of(E, Leaves.capacity(stdx.div_ceil(tree.leaves, 16)));
     }
     const mu = trees[0].depth;
-    // The plan: the blocks and their differences, the groups' members and the groups, and at
-    // most a task per sixteen leaves of every block.
+    // The plan: the blocks and their differences, the groups' members and the groups, and a tight
+    // bound on the task count (each chunked block adds at most `2 * ceil(2^kappa / task_leaves)`
+    // tasks once grouped).
     var tasks: u64 = 0;
-    for (&trees) |*tree| tasks += stdx.div_ceil(tree.leaves, 16);
+    for (&trees) |*tree| {
+        for (tree.blocks) |*block| {
+            if (block.kappa < chunked_kappa_min) continue;
+            tasks += 2 * stdx.div_ceil(@as(u64, 1) << @intCast(block.kappa), task_leaves);
+        }
+    }
     const plan = 2 * eq.bytes_of(LeafBlock, blocks_max) +
         eq.bytes_of(*const LeafBlock, blocks_max) +
         eq.bytes_of([]const *const LeafBlock, blocks_max) + eq.bytes_of(Plan.Task, tasks);
     const stages = eq.bytes_of(E, @as(u64, worker_count) * ChunkJob.stage_elements);
-    const build = plan + stages;
-    const products = leaves_bytes + @max(build, gkr.arena_bytes(leaves, mu));
+    const build = leaves_bytes + plan + stages;
+    const products = @max(build, gkr.arena_bytes(leaves, mu));
     const sums = eq.eq_sums_arena_bytes(mu, bus_slots, worker_count);
     const result = @max(products, sums);
     assert(result >= leaves_bytes);
