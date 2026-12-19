@@ -140,6 +140,15 @@ pub fn ELanes(comptime count: u32) type {
             return result;
         }
 
+        /// Multiplication by `y` in `K[y] / (y^3 + y + 1)`: one XOR per lane.
+        pub fn mul_y(a: *const Lanes) Lanes {
+            var result: Lanes = undefined;
+            for (&result.values, a.values) |*slot, x| {
+                slot.* = .{ .c0 = x.c2, .c1 = x.c0 ^ x.c2, .c2 = x.c1 };
+            }
+            return result;
+        }
+
         /// The products `a[i] * b[i]`.
         pub fn multiply(a: *const Lanes, b: *const Lanes) Lanes {
             return a.multiply_unreduced(b).reduce();

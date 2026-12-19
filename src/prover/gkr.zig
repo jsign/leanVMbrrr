@@ -37,6 +37,7 @@ const pcs = @import("../pcs/pcs.zig");
 const kernel = @import("../kernels/prover_field.zig");
 const streaming = @import("../kernels/prover_stream.zig");
 const eq = @import("eq.zig");
+const two_rounds = @import("gkr_two_rounds.zig");
 const assert = stdx.assert;
 const E = field.E;
 const Element = kernel.Element;
@@ -104,15 +105,15 @@ pub const Runs = struct {
 
 /// A range split at the edges of runs into maximal pieces, each tagged with whether a run covers
 /// it. Upstream: `runs`.
-const Pieces = struct {
+pub const Pieces = struct {
     runs: []const Range,
     next_run: u64,
     at: u64,
     end: u64,
 
-    const Piece = struct { range: Range, ones: bool };
+    pub const Piece = struct { range: Range, ones: bool };
 
-    fn init(range: Range, runs: []const Range) Pieces {
+    pub fn init(range: Range, runs: []const Range) Pieces {
         assert(range.start <= range.end);
         var first: u64 = 0;
         while (first < runs.len and runs[@intCast(first)].end <= range.start) first += 1;
@@ -120,7 +121,7 @@ const Pieces = struct {
         return .{ .runs = runs, .next_run = first, .at = range.start, .end = range.end };
     }
 
-    fn next(pieces: *Pieces) ?Piece {
+    pub fn next(pieces: *Pieces) ?Piece {
         assert(pieces.next_run <= pieces.runs.len);
         if (pieces.at >= pieces.end) return null;
         var piece: Piece = .{ .range = .{ .start = pieces.at, .end = pieces.end }, .ones = false };
@@ -339,7 +340,7 @@ pub fn products_into(values: []const E, out: []E) void {
 
 /// One tree's level as a layer's sumcheck holds it: rows of four children, the identity past
 /// `rows`, and the runs of rows known to be the identity. Upstream: `QuaternaryLayerState`.
-const LayerTree = struct {
+pub const LayerTree = struct {
     values: []E,
     rows: u64,
     ones: Runs,
@@ -378,6 +379,14 @@ const LayerInput = struct {
 fn half_elements(rows: u64) u64 {
     assert(rows >= 1);
     const result = stdx.div_ceil(rows, 2) * 4;
+    assert(result % 4 == 0);
+    return result;
+}
+
+/// Elements needed to hold `ceil(rows / 4)` twice-folded rows of four children.
+fn quarter_elements(rows: u64) u64 {
+    assert(rows >= 1);
+    const result = stdx.div_ceil(rows, 4) * 4;
     assert(result % 4 == 0);
     return result;
 }
@@ -519,26 +528,139 @@ fn fold_round_zero_shared(
     return messages;
 }
 
+/// Fold rounds 0 and 1 together one tree at a time in descending size order so one spare suffices,
+/// then partition the freed value buffers into pairwise-disjoint spares for rounds 2+.
+fn fold_round_zero_two_shared(
+    pool: *Pool,
+    trees: *[trees_count]LayerTree,
+    options: struct {
+        shared_spare: []E,
+        order: [trees_count]u32,
+        weights: ?*const SplitEq,
+        r: [2]E,
+    },
+) [trees_count]two_rounds.RoundPair {
+    const a, const b, const c = options.order;
+    const orig_a = trees[a].values;
+    const orig_b = trees[b].values;
+    const orig_c = trees[c].values;
+    const q_a = quarter_elements(trees[a].rows);
+    const q_b = quarter_elements(trees[b].rows);
+    const q_c = quarter_elements(trees[c].rows);
+    assert(options.shared_spare.len >= q_a);
+    assert(orig_a.len >= q_b and orig_b.len >= q_c);
+
+    var pairs: [trees_count]two_rounds.RoundPair = undefined;
+    trees[a].spare = options.shared_spare[0..@intCast(q_a)];
+    pairs[a] = two_rounds.pass(pool, trees, .{
+        .weights = options.weights,
+        .fold = options.r,
+        .only_tree = a,
+    })[a];
+    trees[b].spare = orig_a[0..@intCast(q_b)];
+    pairs[b] = two_rounds.pass(pool, trees, .{
+        .weights = options.weights,
+        .fold = options.r,
+        .only_tree = b,
+    })[b];
+    trees[c].spare = orig_b[0..@intCast(q_c)];
+    pairs[c] = two_rounds.pass(pool, trees, .{
+        .weights = options.weights,
+        .fold = options.r,
+        .only_tree = c,
+    })[c];
+
+    trees[a].spare = orig_a[@intCast(q_b)..];
+    trees[b].spare = orig_b[@intCast(q_c)..];
+    trees[c].spare = orig_c;
+    assert(trees[a].spare.len >= half_elements(trees[a].rows));
+    assert(trees[b].spare.len >= half_elements(trees[b].rows));
+    assert(trees[c].spare.len >= half_elements(trees[c].rows));
+    return pairs;
+}
+
+/// Run two-round passes while the tallest tree has at least `two_rounds.min_rows` rows and at
+/// least two rounds remain. Returns the number of rounds completed.
+fn sumcheck_two_rounds(
+    context: *const pcs.Context,
+    trees: *[trees_count]LayerTree,
+    input: SumcheckInput,
+    min_rows: u64,
+) u32 {
+    const rounds: u32 = @intCast(input.point.len);
+    const tallest = input.order[0];
+    if (rounds < 2 or trees[tallest].rows < min_rows) return 0;
+    const arena = context.arena;
+    var pairs: [trees_count]two_rounds.RoundPair = undefined;
+    {
+        const mark = arena.mark();
+        defer arena.release(mark);
+        const weights = SplitEq.push(arena, input.point[2..]);
+        pairs = two_rounds.pass(context.pool, trees, .{ .weights = &weights, .fold = null });
+    }
+    var round: u32 = 0;
+    while (round + 2 <= rounds) {
+        var first_msgs: [trees_count][4]E = undefined;
+        for (&first_msgs, &pairs) |*msg, *pair| msg.* = pair.first_round(input.point[round + 1]);
+        const r0 = round_send_coeffs(context.state, &first_msgs, input.lambda);
+        input.chi[round] = r0;
+        var second_msgs: [trees_count][4]E = undefined;
+        for (&second_msgs, &pairs) |*msg, *pair| msg.* = pair.second_round(r0);
+        const r1 = round_send_coeffs(context.state, &second_msgs, input.lambda);
+        input.chi[round + 1] = r1;
+
+        const next_two = round + 4 <= rounds and
+            stdx.div_ceil(trees[tallest].rows, 4) >= min_rows;
+        const mark = arena.mark();
+        defer arena.release(mark);
+        const weights_value = if (next_two)
+            SplitEq.push(arena, input.point[round + 4 ..])
+        else
+            null;
+        const weights_ptr: ?*const SplitEq = if (weights_value) |*w| w else null;
+        if (round == 0 and input.shared_spare != null) {
+            pairs = fold_round_zero_two_shared(context.pool, trees, .{
+                .shared_spare = input.shared_spare.?,
+                .order = input.order,
+                .weights = weights_ptr,
+                .r = .{ r0, r1 },
+            });
+        } else {
+            pairs = two_rounds.pass(context.pool, trees, .{
+                .weights = weights_ptr,
+                .fold = .{ r0, r1 },
+            });
+        }
+        round += 2;
+        if (!next_two) break;
+    }
+    assert(round <= rounds);
+    assert(round % 2 == 0);
+    return round;
+}
+
 /// The sumcheck rounds of the claim, the trees batched by `lambda`: their challenges `chi`, each
-/// tree's rows folded to one. Round `j` weights each pair of rows by `eq(point[j + 1..], .)`,
-/// and its fold writes the next round's messages too.
+/// tree's rows folded to one. Tall rounds run two per pass (`gkr_two_rounds.zig`); shorter rounds
+/// run one per pass.
 fn sumcheck(
     context: *const pcs.Context,
     trees: *[trees_count]LayerTree,
     input: SumcheckInput,
 ) void {
-    const rounds = input.point.len;
+    const rounds: u32 = @intCast(input.point.len);
     assert(input.chi.len == rounds);
     assert(rounds < depth_max);
+    const start_round = sumcheck_two_rounds(context, trees, input, two_rounds.min_rows);
+    if (start_round == rounds) return;
     const arena = context.arena;
     var messages: [trees_count]Message = @splat(@splat(E.zero));
-    if (rounds > 0) {
+    {
         const mark = arena.mark();
         defer arena.release(mark);
-        const weights = SplitEq.push(arena, input.point[1..]);
+        const weights = SplitEq.push(arena, input.point[start_round + 1 ..]);
         messages = pass(context.pool, trees, .{ .weights = &weights, .fold = null });
     }
-    for (0..rounds) |round| {
+    for (start_round..rounds) |round| {
         const r = round_send(context.state, &messages, input.lambda);
         input.chi[round] = r;
         const mark = arena.mark();
@@ -559,6 +681,24 @@ fn sumcheck(
             messages = pass(context.pool, trees, .{ .weights = weights_ptr, .fold = r });
         }
     }
+}
+
+/// Send wire coefficients `[c1, c2, c3, c4]` batched by `lambda` and return the challenge.
+fn round_send_coeffs(state: *ProverState, messages: *const [trees_count][4]E, lambda: E) E {
+    var coefficients: [4]E = undefined;
+    for (&coefficients, 0..) |*coefficient, c| {
+        var sum = E.zero;
+        var tree: u32 = trees_count;
+        while (tree > 0) {
+            tree -= 1;
+            sum = messages[tree][c].add(lambda.multiply(sum));
+        }
+        coefficient.* = sum;
+    }
+    state.add_scalars(&coefficients);
+    assert(coefficients.len == 4);
+    assert(state.stream_len >= 4 * @sizeOf(E));
+    return state.sample();
 }
 
 /// Send a round's batched message `sum_t lambda^t message_t`, by Horner, then grind, and return
@@ -584,12 +724,12 @@ fn round_send(state: *ProverState, messages: *const [trees_count]Message, lambda
 /// `eq(point, .)` as the tensor product of a table over its low `low_bits` variables and one
 /// over the rest. A sum against it weights each term by the low factor and each block of
 /// `2^low_bits` terms by the high one. Upstream: `SplitEq` of `gkr.rs`.
-const SplitEq = struct {
+pub const SplitEq = struct {
     low: []const E,
     high: []const E,
     low_bits: u32,
 
-    fn push(arena: *Arena, point: []const E) SplitEq {
+    pub fn push(arena: *Arena, point: []const E) SplitEq {
         assert(point.len < depth_max);
         const half: u32 = @intCast(stdx.div_ceil(point.len, 2));
         const low_bits: u32 = @max(half, @min(@as(u32, @intCast(point.len)), 3));
@@ -976,6 +1116,7 @@ test "prover: the radix-four claims are the leaves' values, a short prefix as th
     // `implicit_identity_suffix_matches_dense_padding`.
     _ = kernel;
     _ = streaming;
+    _ = two_rounds;
     var pool: Pool = undefined;
     try pool.init(.{ .worker_count = 2 });
     defer pool.deinit();
@@ -1133,6 +1274,99 @@ fn test_direct(rows: []const E, eq_table: []const E, x: E) E {
         sum = sum.add(product);
     }
     return sum;
+}
+
+test "prover: two-round passes produce the exact same transcript as one-round passes" {
+    var pool: Pool = undefined;
+    try pool.init(.{ .worker_count = 3 });
+    defer pool.deinit();
+    var arena: Arena = undefined;
+    try arena.init(.{ .bytes = 1 << 24 });
+    defer arena.deinit();
+    const gpa = std.testing.allocator;
+    const streams = [2][]u8{ try gpa.alloc(u8, 1 << 16), try gpa.alloc(u8, 1 << 16) };
+    defer for (streams) |s| gpa.free(s);
+    for ([_]u32{ 4, 5, 6, 8, 12 }) |rounds| {
+        const width = @as(u64, 1) << @intCast(rounds);
+        const point = arena.push(E, rounds);
+        for (point, 0..) |*c, i| c.* = .{ .c0 = 13 * i + 5, .c1 = 7 * i + 2, .c2 = i + 9 };
+        var lengths: [2]u64 = undefined;
+        var finals: [2][trees_count][4]E = undefined;
+        for (0..2) |mode| {
+            const mark = arena.mark();
+            defer arena.release(mark);
+            var trees: [trees_count]LayerTree = undefined;
+            for (&trees, 0..) |*tree, t| {
+                const rows = if (t == 2 and width >= 8) width - 3 else width - t;
+                const vals = arena.push(E, 4 * rows);
+                for (vals, 0..) |*v, i| {
+                    v.* = .{ .c0 = i + 3 * t + 1, .c1 = i * 5 + t, .c2 = i ^ t };
+                }
+                var ones = Runs.none;
+                if (rows >= 16) {
+                    const r: Range = .{ .start = rows / 4 + t, .end = rows / 2 + 2 };
+                    @memset(vals[@intCast(4 * r.start)..@intCast(4 * r.end)], E.one);
+                    ones.push(r);
+                }
+                tree.* = .{ .values = vals, .rows = rows, .ones = ones, .spare = &.{} };
+            }
+            const order = descending_rows(&trees);
+            const shared = arena.push(E, half_elements(trees[order[0]].rows));
+            var state: ProverState = undefined;
+            state.init(.{
+                .fiat_shamir_iv = .{ .bytes = @splat(9) },
+                .public_input = .{ .bytes = @splat(4) },
+                .stream = streams[mode],
+                .pool = &pool,
+            });
+            const ctx: pcs.Context = .{ .state = &state, .pool = &pool, .arena = &arena };
+            var chi: [depth_max]E = undefined;
+            const input: SumcheckInput = .{
+                .point = point,
+                .lambda = .{ .c0 = 17, .c1 = 19, .c2 = 23 },
+                .chi = chi[0..rounds],
+                .shared_spare = shared,
+                .order = order,
+            };
+            const min_r: u64 = if (mode == 0) std.math.maxInt(u64) else 4;
+            const done = sumcheck_two_rounds(&ctx, &trees, input, min_r);
+            if (done < rounds) {
+                var msgs: [trees_count]Message = undefined;
+                {
+                    const m = arena.mark();
+                    defer arena.release(m);
+                    const w = SplitEq.push(&arena, point[done + 1 ..]);
+                    msgs = pass(&pool, &trees, .{ .weights = &w, .fold = null });
+                }
+                for (done..rounds) |r_idx| {
+                    const ch = round_send(&state, &msgs, input.lambda);
+                    const m = arena.mark();
+                    defer arena.release(m);
+                    const wv = if (r_idx + 1 < rounds)
+                        SplitEq.push(&arena, point[r_idx + 2 ..])
+                    else
+                        null;
+                    const wp: ?*const SplitEq = if (wv) |*w| w else null;
+                    msgs = if (r_idx == 0)
+                        fold_round_zero_shared(&pool, &trees, .{
+                            .shared_spare = shared,
+                            .order = order,
+                            .weights = wp,
+                            .r = ch,
+                        })
+                    else
+                        pass(&pool, &trees, .{ .weights = wp, .fold = ch });
+                }
+            }
+            lengths[mode] = state.stream_bytes().len;
+            for (&finals[mode], &trees) |*dst, *tr| dst.* = tr.values[0..4].*;
+        }
+        try std.testing.expectEqualSlices(u8, streams[0][0..lengths[0]], streams[1][0..lengths[1]]);
+        for (0..trees_count) |t| {
+            for (0..4) |c| try std.testing.expect(finals[0][t][c].equal(finals[1][t][c]));
+        }
+        arena.release(.{ .used = 0 });
+    }
 }
 
 test "prover: products_into is the product of each four" {

@@ -200,6 +200,17 @@ pub fn ELanes(comptime count: u32) type {
             return result;
         }
 
+        /// Multiplication by `y` in `K[y] / (y^3 + y + 1)`: one XOR per register.
+        pub fn mul_y(a: *const Lanes) Lanes {
+            var result: Lanes = undefined;
+            for (0..registers) |q| {
+                result.c[0][q] = a.c[2][q];
+                result.c[1][q] = a.c[0][q] ^ a.c[2][q];
+                result.c[2][q] = a.c[1][q];
+            }
+            return result;
+        }
+
         /// The products `a[i] * b[i]`.
         pub fn multiply(a: *const Lanes, b: *const Lanes) Lanes {
             return a.multiply_unreduced(b).reduce();

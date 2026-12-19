@@ -693,23 +693,33 @@ fn fill(block: *const LeafBlock, z0: u64, out: []E) void {
     assert(block.count <= terms_max);
     @memset(out[@intCast(real)..], E.one);
     const terms = block.terms[0..block.count];
+    var has_index = false;
+    var is_unit: [terms_max]bool = undefined;
+    var weights: [terms_max]E8 = undefined;
+    for (terms, 0..) |*term, t| {
+        if (term.kind == .index) has_index = true;
+        is_unit[t] = term.weight.equal(E.one);
+        if (!is_unit[t]) weights[t] = E8.splat(term.weight);
+    }
     const constant = E8.splat(block.constant);
-    var power = primitives_field.g_pow(z0);
+    var power = if (has_index) primitives_field.g_pow(z0) else K.one;
     var z: u64 = 0;
     while (z + lane_rows <= real) : (z += lane_rows) {
         var indexes: [lane_rows]K = undefined;
-        for (&indexes) |*index| {
-            index.* = power;
-            power = primitives_field.multiply_by_g(power);
+        if (has_index) {
+            for (&indexes) |*index| {
+                index.* = power;
+                power = primitives_field.multiply_by_g(power);
+            }
         }
         var sum = Acc8.zero;
         var units = K8.zero;
-        for (terms) |*term| {
+        for (terms, 0..) |*term, t| {
             const value = term_values(term, z0 + z, &indexes);
-            if (term.weight.equal(E.one)) {
+            if (is_unit[t]) {
                 units = units.add(&value);
             } else {
-                sum = sum.add(&E8.splat(term.weight).multiply_k_unreduced(&value));
+                sum = sum.add(&weights[t].multiply_k_unreduced(&value));
             }
         }
         var leaves = sum.reduce().add(&E8.from_k(&units)).add(&constant);
@@ -720,7 +730,7 @@ fn fill(block: *const LeafBlock, z0: u64, out: []E) void {
     while (z < real) : (z += 1) {
         const leaf = leaf_at(block, z0 + z, power);
         out[@intCast(z)] = if (block.onto) out[@intCast(z)].add(leaf) else leaf;
-        power = primitives_field.multiply_by_g(power);
+        if (has_index) power = primitives_field.multiply_by_g(power);
     }
 }
 

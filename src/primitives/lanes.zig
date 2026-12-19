@@ -63,10 +63,10 @@ const interface_k = [_][]const u8{
     "zero", "splat", "from_array", "to_array", "load", "add", "multiply",
 };
 const interface_e = [_][]const u8{
-    "zero",     "splat",              "from_array", "from_k",
-    "to_array", "load",               "store",      "add",
-    "multiply", "multiply_unreduced", "multiply_k", "multiply_k_unreduced",
-    "even_odd",
+    "zero",                 "splat",    "from_array",         "from_k",
+    "to_array",             "load",     "store",              "add",
+    "mul_y",                "multiply", "multiply_unreduced", "multiply_k",
+    "multiply_k_unreduced", "even_odd",
 };
 const interface_acc = [_][]const u8{ "zero", "add", "reduce", "sum" };
 
